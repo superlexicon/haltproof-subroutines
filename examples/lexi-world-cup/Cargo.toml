@@ -1,0 +1,13 @@
+[package]
+name = "lexi-world-cup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lexi World Cup — On-Chain Quantized Fixed-Point Large Soccer Model (LSM) & Threshold-VRF Tournament HPS"
+
+[[bin]]
+name = "lexi_world_cup"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }

@@ -1,0 +1,1187 @@
+//! Lexi World Cup (`lexi-world-cup`) — On-Chain Quantized Fixed-Point Large Soccer Model (`LSM`)
+//! & 1-Block Threshold-VRF Tournament Haltproof Subroutine (HPS).
+
+#![cfg_attr(target_arch = "wasm32", no_std)]
+#![cfg_attr(target_arch = "wasm32", no_main)]
+#![deny(clippy::float_arithmetic)]
+
+pub mod lsm_engine;
+pub mod odds_pricing;
+pub mod pdfs_and_math;
+pub mod rosters_2026;
+pub mod rosters_groups_af;
+pub mod rosters_groups_gl;
+pub mod venues_and_roles;
+
+use hps_sdk::abi::CalldataReader;
+use hps_sdk::call::{self, CallEncoder};
+use hps_sdk::governance::HFS_TYPE_LEXI_WORLD_CUP;
+use hps_sdk::keccak::keccak256;
+use hps_sdk::storage::KeyBuilder;
+use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
+
+use lsm_engine::{
+    create_initial_match_state, lsm_weights_v1_hash, step_match_window_60s, MatchHighlightEvent,
+    MatchState, MAX_MATCH_EVENTS, PHASE_FINISHED,
+};
+use odds_pricing::{compute_live_match_odds, MatchOddsTick, MAX_ODDS_HISTORY_TICKS};
+use rosters_2026::{get_nation, NUM_TEAMS};
+use rosters_groups_af::SQUAD_SIZE;
+
+// ─── Storage Keys & Events ───────────────────────────────────────────────────
+
+const KEY_INIT: &[u8] = b"lwc:init";
+const KEY_ADMIN: &[u8] = b"lwc:admin";
+const KEY_ID_REG: &[u8] = b"lwc:idreg";
+const KEY_VRF_BEACON: &[u8] = b"lwc:beacon";
+const KEY_MIN_VALS: &[u8] = b"lwc:min_v";
+const KEY_TITLE: &[u8] = b"lwc:title";
+const KEY_MATCH_SEQ: &[u8] = b"lwc:m_seq";
+const KEY_TOURN_SEQ: &[u8] = b"lwc:t_seq";
+const KEY_ACTIVE_MATCH: &[u8] = b"lwc:act_m";
+const KEY_GROUP_TABLE: &[u8] = b"lwc:grp_tbl"; // 48 * 10 = 480 bytes
+
+const EV_INITIALIZED: [u8; 32] =
+    event_topic("LexiWorldCupInitialized(address,address,uint64,bytes32)");
+const EV_MATCH_STARTED: [u8; 32] =
+    event_topic("MatchStarted(uint64,uint64,uint64,uint64,bytes32)");
+const EV_WINDOW_STEPPED: [u8; 32] =
+    event_topic("MatchWindowStepped(uint64,uint64,uint64,uint64,uint64,uint64)");
+const EV_MATCH_FINALIZED: [u8; 32] =
+    event_topic("MatchFinalized(uint64,uint64,uint64,uint64,uint64,uint64,uint64,bytes32)");
+
+/// Ring-buffer slot count (`32` active/recent full match states kept in constant storage keys
+/// so slot overwrite gas stays minimal while preserving historical summaries).
+const MATCH_RING_SLOTS: u64 = 32;
+
+fn key_match_state(match_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new()
+        .push(b"lwc:ms:")
+        .push_u64_be(match_id % MATCH_RING_SLOTS)
+}
+
+fn key_match_events(match_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new()
+        .push(b"lwc:me:")
+        .push_u64_be(match_id % MATCH_RING_SLOTS)
+}
+
+fn key_match_odds_history(match_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new()
+        .push(b"lwc:mo:")
+        .push_u64_be(match_id % MATCH_RING_SLOTS)
+}
+
+fn key_vrf_req_to_match(req_id: &[u8; 32]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new().push(b"lwc:req:").push(req_id)
+}
+
+hps_entry! {
+    "initialize(address,address,uint64,string)"                                        => handle_initialize,
+    "startExhibitionMatch(uint64,uint64,uint64,bool)"                                  => handle_start_exhibition_match,
+    "startCustomLineupMatch(uint64,uint64,uint64,bool,bytes,bytes)"                    => handle_start_custom_lineup_match,
+    "startWorldCupSeason()"                                                            => handle_start_world_cup_season,
+    "onVrfFulfilled(bytes32,bytes32,bytes32,uint64,uint64)"                            => handle_on_vrf_fulfilled,
+    "getMatchState(uint64)"                                                            => handle_get_match_state,
+    "getLiveMatchOdds(uint64)"                                                         => handle_get_live_match_odds,
+    "getMatchOddsHistory(uint64)"                                                      => handle_get_match_odds_history,
+    "getMatchHighlights(uint64)"                                                       => handle_get_match_highlights,
+    "getGroupStandings()"                                                              => handle_get_group_standings,
+    "getNationRoster(uint64)"                                                          => handle_get_nation_roster,
+    "lsmWeightsHash()"                                                                 => handle_lsm_weights_hash,
+    "hfsType()"                                                                        => handle_hfs_type,
+}
+
+// ─── Write Handlers ──────────────────────────────────────────────────────────
+
+fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 0 {
+        return Err(-1);
+    }
+    let id_reg = args.address(0).ok_or(-3)?;
+    let vrf_beacon = args.address(1).ok_or(-3)?;
+    let min_vals = args.u64(2).ok_or(-3)?.max(1);
+    let title = args.dynamic_bytes(3).ok_or(-3)?;
+
+    storage::set_u64(KEY_INIT, 1);
+    storage::set(KEY_ADMIN, &context::msg_sender());
+    storage::set(KEY_ID_REG, &id_reg);
+    storage::set(KEY_VRF_BEACON, &vrf_beacon);
+    storage::set_u64(KEY_MIN_VALS, min_vals);
+    storage::set(KEY_TITLE, &title[..title.len().min(96)]);
+
+    let w_hash = lsm_weights_v1_hash();
+    let mut ev = [0u8; 104];
+    ev[12..32].copy_from_slice(&id_reg);
+    ev[44..64].copy_from_slice(&vrf_beacon);
+    ev[64..72].copy_from_slice(&min_vals.to_be_bytes());
+    ev[72..104].copy_from_slice(&w_hash);
+    events::emit(&[EV_INITIALIZED], &ev);
+
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_start_exhibition_match(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 0 {
+        return Err(-2);
+    }
+    let home = (args.u64(0).ok_or(-3)? as usize % NUM_TEAMS) as u8;
+    let mut away = (args.u64(1).ok_or(-3)? as usize % NUM_TEAMS) as u8;
+    if away == home {
+        away = (home + 1) % (NUM_TEAMS as u8);
+    }
+    let venue = (args.u64(2).ok_or(-3)? % 16) as u8;
+    let is_knockout = args.bool(3).ok_or(-3)?;
+
+    let match_id = create_and_kickoff_match(0, 0, is_knockout, home, away, venue, None, None)?;
+    ret::write_u64_word(match_id);
+    Ok(())
+}
+
+fn handle_start_custom_lineup_match(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 0 {
+        return Err(-2);
+    }
+    let home = (args.u64(0).ok_or(-3)? as usize % NUM_TEAMS) as u8;
+    let away = (args.u64(1).ok_or(-3)? as usize % NUM_TEAMS) as u8;
+    let venue = (args.u64(2).ok_or(-3)? % 16) as u8;
+    let is_knockout = args.bool(3).ok_or(-3)?;
+    let h_bytes = args.dynamic_bytes(4).ok_or(-3)?;
+    let a_bytes = args.dynamic_bytes(5).ok_or(-3)?;
+    if h_bytes.len() < 11 || a_bytes.len() < 11 {
+        return Err(-4);
+    }
+    let mut h_xi = [0u8; 11];
+    let mut a_xi = [0u8; 11];
+    h_xi.copy_from_slice(&h_bytes[..11]);
+    a_xi.copy_from_slice(&a_bytes[..11]);
+
+    let match_id = create_and_kickoff_match(
+        0,
+        0,
+        is_knockout,
+        home,
+        away,
+        venue,
+        Some(&h_xi),
+        Some(&a_xi),
+    )?;
+    ret::write_u64_word(match_id);
+    Ok(())
+}
+
+fn handle_start_world_cup_season(_args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 0 {
+        return Err(-2);
+    }
+    let season_id = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
+    storage::set_u64(KEY_TOURN_SEQ, season_id);
+
+    // Initialize clean 48-team group table (`48 * 10 = 480` bytes:
+    // `[team_id, group, played, won, drawn, lost, gf_hi, gf_lo, ga_hi, pts]`)
+    let mut tbl = [0u8; 480];
+    let mut t = 0usize;
+    while t < NUM_TEAMS {
+        let off = t * 10;
+        tbl[off] = t as u8;
+        tbl[off + 1] = (t / 4) as u8;
+        t += 1;
+    }
+    storage::set(KEY_GROUP_TABLE, &tbl);
+
+    // Kick off Opening Match of the World Cup: Group A Host Mexico (`0`) vs South Africa (`1`) at Estadyo Azteka (`0`)!
+    let match_id = create_and_kickoff_match(season_id, 1, false, 0, 1, 0, None, None)?;
+    ret::write_u64_word(match_id);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_and_kickoff_match(
+    tournament_id: u64,
+    stage_code: u8,
+    is_knockout: bool,
+    home: u8,
+    away: u8,
+    venue: u8,
+    custom_home_xi: Option<&[u8; 11]>,
+    custom_away_xi: Option<&[u8; 11]>,
+) -> Result<u64, i32> {
+    let match_id = storage::get_u64(KEY_MATCH_SEQ).saturating_add(1);
+    storage::set_u64(KEY_MATCH_SEQ, match_id);
+
+    let mut ms = create_initial_match_state(
+        match_id,
+        tournament_id,
+        stage_code,
+        is_knockout,
+        home,
+        away,
+        venue,
+        custom_home_xi,
+        custom_away_xi,
+    );
+
+    // Clear highlight buffer & seed pre-kickoff Window #0 odds tick!
+    storage::set(key_match_events(match_id).as_slice(), &[]);
+    let init_odds = compute_live_match_odds(&ms);
+    let mut init_tick_bytes = [0u8; MatchOddsTick::BYTE_LEN];
+    init_odds.to_history_tick(0).encode_into(&mut init_tick_bytes);
+    storage::set(key_match_odds_history(match_id).as_slice(), &init_tick_bytes);
+
+    // Request Window #1 randomness from `vrf-beacon`!
+    let req_id = request_next_vrf_window(&ms)?;
+    ms.pending_vrf_req = req_id;
+    let enc = ms.encode();
+    storage::set(key_match_state(match_id).as_slice(), &enc);
+    storage::set_u64(KEY_ACTIVE_MATCH, match_id);
+    storage::set(
+        key_vrf_req_to_match(&req_id).as_slice(),
+        &match_id.to_be_bytes(),
+    );
+
+    let mut ev = [0u8; 64];
+    ev[0..8].copy_from_slice(&match_id.to_be_bytes());
+    ev[8..16].copy_from_slice(&(home as u64).to_be_bytes());
+    ev[16..24].copy_from_slice(&(away as u64).to_be_bytes());
+    ev[24..32].copy_from_slice(&(venue as u64).to_be_bytes());
+    ev[32..64].copy_from_slice(&req_id);
+    events::emit(&[EV_MATCH_STARTED], &ev);
+
+    Ok(match_id)
+}
+
+fn request_next_vrf_window(ms: &MatchState) -> Result<[u8; 32], i32> {
+    let mut beacon = [0u8; 20];
+    let Some(n) = storage::get_into(KEY_VRF_BEACON, &mut beacon) else {
+        return Err(-10);
+    };
+    if n < 20 {
+        return Err(-10);
+    }
+    let min_vals = storage::get_u64(KEY_MIN_VALS).max(1);
+
+    // Canonical non-malleable VRF seed binding contract address, match_id, window_seq & current state!
+    let mut pre = [0u8; 20 + 20 + 8 + 4 + 32];
+    pre[0..20].copy_from_slice(b"SLX_LWC_VRF_WIN_V01:");
+    pre[20..40].copy_from_slice(&context::self_address());
+    pre[40..48].copy_from_slice(&ms.match_id.to_be_bytes());
+    pre[48..52].copy_from_slice(&ms.window_seq.to_be_bytes());
+    pre[52..84].copy_from_slice(&ms.vrf_chain_root);
+    let seed = keccak256(&pre);
+
+    let enc = CallEncoder::<68>::new(const { selector("requestRandomness(bytes32,uint64)") })
+        .push_bytes32(&seed)
+        .push_u64(min_vals);
+
+    let mut ret_word = [0u8; 32];
+    let rc = call::call_into(&beacon, enc.as_slice(), &mut ret_word).map_err(|_| -11)?;
+    if rc < 32 {
+        return Err(-12);
+    }
+    Ok(ret_word)
+}
+
+/// Autonomous 1-Block VRF Callback: advances `60` match-seconds (`4..8` contested `LSM` events)
+/// and immediately chains the next block's VRF request until `PHASE_FINISHED`!
+fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
+    let mut beacon = [0u8; 20];
+    if storage::get_into(KEY_VRF_BEACON, &mut beacon) != Some(20) {
+        return Err(-10);
+    }
+    if context::msg_sender() != beacon {
+        return Err(-13); // Strictly callable ONLY by the pinned `vrf-beacon` HFS!
+    }
+
+    let req_id = args.bytes32(0).ok_or(-3)?;
+    let random_32 = args.bytes32(1).ok_or(-3)?;
+
+    let mut m_bytes = [0u8; 8];
+    let Some(mn) = storage::get_into(key_vrf_req_to_match(&req_id).as_slice(), &mut m_bytes) else {
+        return Err(-14);
+    };
+    if mn < 8 {
+        return Err(-14);
+    }
+    let match_id = u64::from_be_bytes(m_bytes);
+
+    let mut raw_ms = [0u8; MatchState::BYTE_LEN];
+    let Some(sn) = storage::get_into(key_match_state(match_id).as_slice(), &mut raw_ms) else {
+        return Err(-15);
+    };
+    let Some(mut ms) = MatchState::decode(&raw_ms[..sn]) else {
+        return Err(-15);
+    };
+    if ms.match_id != match_id || ms.pending_vrf_req != req_id {
+        return Err(-16); // Replay / stale request guard!
+    }
+
+    let prev_goals = ms.score_home.saturating_add(ms.score_away);
+    let prev_reds = ms.stats_home.reds.saturating_add(ms.stats_away.reds);
+
+    let mut step_events = [MatchHighlightEvent::default(); 16];
+    let added_evs = step_match_window_60s(&mut ms, &random_32, &mut step_events);
+
+    // Recompute live block-current probabilities & append 12-byte tick to `key_match_odds_history`!
+    let new_goals = ms.score_home.saturating_add(ms.score_away);
+    let new_reds = ms.stats_home.reds.saturating_add(ms.stats_away.reds);
+    let tick_flags = (if new_goals > prev_goals { 1u8 } else { 0u8 })
+        | (if new_reds > prev_reds { 2u8 } else { 0u8 });
+    let live_odds = compute_live_match_odds(&ms);
+    append_odds_history_tick(match_id, &live_odds.to_history_tick(tick_flags));
+
+    // Append new highlight events to bounded `MAX_MATCH_EVENTS` buffer (`<= 1,024` bytes)
+    if added_evs > 0 {
+        let mut ev_blob = [0u8; MAX_MATCH_EVENTS * MatchHighlightEvent::BYTE_LEN];
+        let existing_len = storage::get_into(key_match_events(match_id).as_slice(), &mut ev_blob)
+            .unwrap_or(0);
+        let mut write_pos = existing_len.min(MAX_MATCH_EVENTS * MatchHighlightEvent::BYTE_LEN);
+        let mut k = 0usize;
+        while k < added_evs && write_pos + MatchHighlightEvent::BYTE_LEN <= ev_blob.len() {
+            step_events[k].encode_into(&mut ev_blob[write_pos..write_pos + MatchHighlightEvent::BYTE_LEN]);
+            write_pos += MatchHighlightEvent::BYTE_LEN;
+            k += 1;
+        }
+        storage::set(key_match_events(match_id).as_slice(), &ev_blob[..write_pos]);
+    }
+
+    let mut wev = [0u8; 48];
+    wev[0..8].copy_from_slice(&match_id.to_be_bytes());
+    wev[8..16].copy_from_slice(&(ms.window_seq as u64).to_be_bytes());
+    wev[16..24].copy_from_slice(&((ms.clock_sec / 60) as u64).to_be_bytes());
+    wev[24..32].copy_from_slice(&(ms.phase as u64).to_be_bytes());
+    wev[32..40].copy_from_slice(&(ms.score_home as u64).to_be_bytes());
+    wev[40..48].copy_from_slice(&(ms.score_away as u64).to_be_bytes());
+    events::emit(&[EV_WINDOW_STEPPED], &wev);
+
+    if ms.phase != PHASE_FINISHED {
+        // Daisy-chain the very next block's 60-second VRF window!
+        let next_req = request_next_vrf_window(&ms)?;
+        ms.pending_vrf_req = next_req;
+        storage::set(
+            key_vrf_req_to_match(&next_req).as_slice(),
+            &match_id.to_be_bytes(),
+        );
+    } else {
+        ms.pending_vrf_req = [0u8; 32];
+        if ms.tournament_id > 0 && ms.stage_code == 1 {
+            update_group_standings(&ms);
+        }
+        let mut fev = [0u8; 88];
+        fev[0..8].copy_from_slice(&match_id.to_be_bytes());
+        fev[8..16].copy_from_slice(&(ms.home_team as u64).to_be_bytes());
+        fev[16..24].copy_from_slice(&(ms.away_team as u64).to_be_bytes());
+        fev[24..32].copy_from_slice(&(ms.score_home as u64).to_be_bytes());
+        fev[32..40].copy_from_slice(&(ms.score_away as u64).to_be_bytes());
+        fev[40..48].copy_from_slice(&(ms.pens_home as u64).to_be_bytes());
+        fev[48..56].copy_from_slice(&(ms.pens_away as u64).to_be_bytes());
+        fev[56..88].copy_from_slice(&ms.vrf_chain_root);
+        events::emit(&[EV_MATCH_FINALIZED], &fev);
+    }
+
+    let enc = ms.encode();
+    storage::set(key_match_state(match_id).as_slice(), &enc);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn update_group_standings(ms: &MatchState) {
+    let mut tbl = [0u8; 480];
+    if storage::get_into(KEY_GROUP_TABLE, &mut tbl) != Some(480) {
+        return;
+    }
+    let h = (ms.home_team as usize % NUM_TEAMS) * 10;
+    let a = (ms.away_team as usize % NUM_TEAMS) * 10;
+    tbl[h + 2] = tbl[h + 2].saturating_add(1);
+    tbl[a + 2] = tbl[a + 2].saturating_add(1);
+    tbl[h + 7] = tbl[h + 7].saturating_add(ms.score_home);
+    tbl[h + 8] = tbl[h + 8].saturating_add(ms.score_away);
+    tbl[a + 7] = tbl[a + 7].saturating_add(ms.score_away);
+    tbl[a + 8] = tbl[a + 8].saturating_add(ms.score_home);
+
+    if ms.score_home > ms.score_away {
+        tbl[h + 3] = tbl[h + 3].saturating_add(1);
+        tbl[a + 5] = tbl[a + 5].saturating_add(1);
+        tbl[h + 9] = tbl[h + 9].saturating_add(3);
+    } else if ms.score_away > ms.score_home {
+        tbl[a + 3] = tbl[a + 3].saturating_add(1);
+        tbl[h + 5] = tbl[h + 5].saturating_add(1);
+        tbl[a + 9] = tbl[a + 9].saturating_add(3);
+    } else {
+        tbl[h + 4] = tbl[h + 4].saturating_add(1);
+        tbl[a + 4] = tbl[a + 4].saturating_add(1);
+        tbl[h + 9] = tbl[h + 9].saturating_add(1);
+        tbl[a + 9] = tbl[a + 9].saturating_add(1);
+    }
+    storage::set(KEY_GROUP_TABLE, &tbl);
+}
+
+fn append_odds_history_tick(match_id: u64, tick: &MatchOddsTick) {
+    let mut blob = [0u8; MAX_ODDS_HISTORY_TICKS * MatchOddsTick::BYTE_LEN];
+    let existing = storage::get_into(key_match_odds_history(match_id).as_slice(), &mut blob)
+        .unwrap_or(0);
+    let mut pos = existing.min((MAX_ODDS_HISTORY_TICKS - 1) * MatchOddsTick::BYTE_LEN);
+    // Align to 12-byte boundary
+    pos -= pos % MatchOddsTick::BYTE_LEN;
+    if pos + MatchOddsTick::BYTE_LEN <= blob.len() {
+        tick.encode_into(&mut blob[pos..pos + MatchOddsTick::BYTE_LEN]);
+        pos += MatchOddsTick::BYTE_LEN;
+        storage::set(key_match_odds_history(match_id).as_slice(), &blob[..pos]);
+    }
+}
+
+// ─── Read Handlers ───────────────────────────────────────────────────────────
+
+fn resolve_requested_or_active_match_id(args: &CalldataReader) -> u64 {
+    let req_id = args.u64(0).unwrap_or(0);
+    if req_id == 0 {
+        storage::get_u64(KEY_ACTIVE_MATCH)
+    } else {
+        req_id
+    }
+}
+
+fn handle_get_match_state(args: &CalldataReader) -> Result<(), i32> {
+    let match_id = resolve_requested_or_active_match_id(args);
+    let mut raw = [0u8; MatchState::BYTE_LEN];
+    let n = storage::get_into(key_match_state(match_id).as_slice(), &mut raw).unwrap_or(0);
+    ret::write_abi_bytes(&raw[..n]);
+    Ok(())
+}
+
+fn handle_get_live_match_odds(args: &CalldataReader) -> Result<(), i32> {
+    let match_id = resolve_requested_or_active_match_id(args);
+    let mut raw = [0u8; MatchState::BYTE_LEN];
+    let n = storage::get_into(key_match_state(match_id).as_slice(), &mut raw).unwrap_or(0);
+    if let Some(ms) = MatchState::decode(&raw[..n]) {
+        let odds = compute_live_match_odds(&ms);
+        ret::write_abi_bytes(&odds.encode());
+    } else {
+        ret::write_abi_bytes(&[]);
+    }
+    Ok(())
+}
+
+fn handle_get_match_odds_history(args: &CalldataReader) -> Result<(), i32> {
+    let match_id = resolve_requested_or_active_match_id(args);
+    let mut buf = [0u8; MAX_ODDS_HISTORY_TICKS * MatchOddsTick::BYTE_LEN];
+    let n = storage::get_into(key_match_odds_history(match_id).as_slice(), &mut buf).unwrap_or(0);
+    ret::write_abi_bytes(&buf[..n]);
+    Ok(())
+}
+
+fn handle_get_match_highlights(args: &CalldataReader) -> Result<(), i32> {
+    let match_id = args.u64(0).unwrap_or(0);
+    let mut buf = [0u8; MAX_MATCH_EVENTS * MatchHighlightEvent::BYTE_LEN];
+    let n = storage::get_into(key_match_events(match_id).as_slice(), &mut buf).unwrap_or(0);
+    ret::write_abi_bytes(&buf[..n]);
+    Ok(())
+}
+
+fn handle_get_group_standings(_args: &CalldataReader) -> Result<(), i32> {
+    let mut tbl = [0u8; 480];
+    let n = storage::get_into(KEY_GROUP_TABLE, &mut tbl).unwrap_or(0);
+    ret::write_abi_bytes(&tbl[..n]);
+    Ok(())
+}
+
+fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
+    let team_id = (args.u64(0).unwrap_or(0) as usize % NUM_TEAMS) as u8;
+    let sq = get_nation(team_id);
+
+    // Compact binary roster wire: `[team_id, group, elo_hi, elo_lo, code(4B), nation_name(24B), coach_name(24B), 18 * 32B players]` = `632` bytes
+    let mut out = [0u8; 56 + SQUAD_SIZE * 32];
+    out[0] = sq.id;
+    out[1] = sq.group;
+    out[2..4].copy_from_slice(&sq.fifa_elo.to_be_bytes());
+    let cb = sq.code.as_bytes();
+    out[4..4 + cb.len().min(4)].copy_from_slice(&cb[..cb.len().min(4)]);
+    let nb = sq.name.as_bytes();
+    out[8..8 + nb.len().min(24)].copy_from_slice(&nb[..nb.len().min(24)]);
+    let coach_b = sq.coach.name.as_bytes();
+    out[32..32 + coach_b.len().min(24)].copy_from_slice(&coach_b[..coach_b.len().min(24)]);
+
+    let mut i = 0usize;
+    while i < SQUAD_SIZE {
+        let p = &sq.players[i];
+        let off = 56 + i * 32;
+        let pb = p.name.as_bytes();
+        out[off..off + pb.len().min(24)].copy_from_slice(&pb[..pb.len().min(24)]);
+        out[off + 24..off + 26].copy_from_slice(&p.primary_pos.to_be_bytes());
+        out[off + 26] = p.pref_role;
+        out[off + 27] = p.base_ovr;
+        out[off + 28] = p.height_cm;
+        out[off + 29] = p.weight_kg;
+        out[off + 30] = p.age;
+        out[off + 31] = p.foot;
+        i += 1;
+    }
+    ret::write_abi_bytes(&out);
+    Ok(())
+}
+
+fn handle_lsm_weights_hash(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_word(&lsm_weights_v1_hash());
+    Ok(())
+}
+
+fn handle_hfs_type(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_word(&HFS_TYPE_LEXI_WORLD_CUP);
+    Ok(())
+}
+
+// ─── Comprehensive Unit, Phonetic, PDF, Tactical & FIFA Calibration Suite ────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsm_engine::select_prematch_tactics;
+    use hps_sdk::mock;
+    use pdfs_and_math::*;
+    use venues_and_roles::*;
+
+    fn run_full_simulated_match(
+        match_id: u64,
+        home: u8,
+        away: u8,
+        venue: u8,
+        is_knockout: bool,
+        custom_home_xi: Option<&[u8; 11]>,
+        custom_away_xi: Option<&[u8; 11]>,
+    ) -> MatchState {
+        let mut ms = create_initial_match_state(
+            match_id,
+            1,
+            1,
+            is_knockout,
+            home,
+            away,
+            venue,
+            custom_home_xi,
+            custom_away_xi,
+        );
+        let mut evs = [MatchHighlightEvent::default(); 16];
+        let mut blk = 0u64;
+        while ms.phase != PHASE_FINISHED && blk < 160 {
+            let mut seed_in = [0u8; 16];
+            seed_in[0..8].copy_from_slice(&match_id.to_be_bytes());
+            seed_in[8..16].copy_from_slice(&blk.to_be_bytes());
+            let gamma = keccak256(&seed_in);
+            let _ = step_match_window_60s(&mut ms, &gamma, &mut evs);
+            blk += 1;
+        }
+        assert_eq!(
+            ms.phase, PHASE_FINISHED,
+            "match must finish cleanly within bounded windows: clock={} stop={} h_inj={} a_inj={} h_goals={} a_goals={}",
+            ms.clock_sec, ms.half_stoppage_sec, ms.stats_home.injuries, ms.stats_away.injuries, ms.score_home, ms.score_away
+        );
+        ms
+    }
+
+    #[test]
+    fn test_all_48_nations_rosters_and_zero_exact_real_names() {
+        const FORBIDDEN_EXACT_REAL_NAMES: &[&str] = &[
+            "Carlo Ancelotti",
+            "Walid Regragui",
+            "Thomas Tuchel",
+            "Lionel Scaloni",
+            "Didier Deschamps",
+            "Luis de la Fuente",
+            "Julian Nagelsmann",
+            "Marcelo Bielsa",
+            "Mauricio Pochettino",
+            "Roberto Martinez",
+            "Ronald Koeman",
+            "Hajime Moriyasu",
+            "Hong Myung-bo",
+            "Ralf Rangnick",
+            "Fabio Cannavaro",
+            "Cristiano Ronaldo",
+            "Lionel Messi",
+            "Kylian Mbappe",
+            "Kylian Mbappé",
+            "Vinicius Junior",
+            "Vinícius Júnior",
+            "Erling Haaland",
+            "Harry Kane",
+            "Jude Bellingham",
+            "Bukayo Saka",
+            "Lamine Yamal",
+            "Rodri Hernandez",
+            "Mohamed Salah",
+            "Kevin De Bruyne",
+            "Luka Modric",
+            "Virgil van Dijk",
+            "Frenkie de Jong",
+            "Alphonso Davies",
+            "Jonathan David",
+            "Christian Pulisic",
+            "Son Heung-min",
+            "Kim Min-jae",
+            "Takefusa Kubo",
+            "Kaoru Mitoma",
+            "Achraf Hakimi",
+            "Yassine Bounou",
+            "Jamal Musiala",
+            "Florian Wirtz",
+            "Antonio Rudiger",
+            "Federico Valverde",
+            "Darwin Nunez",
+            "Luis Diaz",
+            "James Rodriguez",
+            "Moises Caicedo",
+            "Alexander Isak",
+            "Viktor Gyokeres",
+            "Granit Xhaka",
+            "Bruno Fernandes",
+            "Bernardo Silva",
+            "Rafael Leao",
+            "Martin Odegaard",
+            "Mehdi Taremi",
+            "Riyad Mahrez",
+            "Sadio Mane",
+            "Chris Wood",
+            "Patrik Schick",
+            "Edin Dzeko",
+            "Scott McTominay",
+            "Andrew Robertson",
+        ];
+
+        let mut group_counts = [0usize; 12];
+        for t_id in 0..48u8 {
+            let sq = get_nation(t_id);
+            assert_eq!(sq.id, t_id);
+            assert!((sq.group as usize) < 12);
+            group_counts[sq.group as usize] += 1;
+
+            let coach_clean = sq.coach.name.trim();
+            assert!(!coach_clean.is_empty() && coach_clean == sq.coach.name);
+            for &real in FORBIDDEN_EXACT_REAL_NAMES {
+                assert!(
+                    !coach_clean.eq_ignore_ascii_case(real),
+                    "Coach {} matched exact real name {}",
+                    coach_clean,
+                    real
+                );
+            }
+
+            // Slot 0 and Slot 11 must be Goalkeepers (`POS_GK`)
+            assert_ne!(sq.players[0].primary_pos & POS_GK, 0, "Team {} slot 0 must be GK", sq.code);
+            assert_ne!(
+                sq.players[11].primary_pos & POS_GK,
+                0,
+                "Team {} slot 11 reserve must be GK",
+                sq.code
+            );
+
+            for (p_idx, p) in sq.players.iter().enumerate() {
+                let p_clean = p.name.trim();
+                assert!(
+                    !p_clean.is_empty() && p_clean == p.name,
+                    "Player {}:{} has leading/trailing whitespace: '{}'",
+                    sq.code,
+                    p_idx,
+                    p.name
+                );
+                for &real in FORBIDDEN_EXACT_REAL_NAMES {
+                    assert!(
+                        !p_clean.eq_ignore_ascii_case(real),
+                        "Player {} matched exact real name {}",
+                        p_clean,
+                        real
+                    );
+                }
+                let prof = p.expand();
+                for &a in &prof.attrs {
+                    assert!((800..=9900).contains(&a));
+                }
+            }
+        }
+        assert_eq!(group_counts, [4; 12], "All 12 Groups A-L must have exact 4 teams");
+    }
+
+    #[test]
+    fn test_all_7_error_pdf_samplers_statistical_properties() {
+        let seed = keccak256(b"PDF_CALIBRATION_SEED_2026");
+        let mut rng = VrfRng::new(&seed, 42, 1);
+
+        // 1. Gumbel(0, 1): theoretical mean ≈ Euler-Mascheroni γ ≈ 0.5772 (37,828 in Q16.16)
+        let mut g_sum: i64 = 0;
+        for _ in 0..8_000 {
+            g_sum += sample_gumbel_q16(&mut rng) as i64;
+        }
+        let g_mean = g_sum / 8_000;
+        assert!(
+            (32_000..=44_000).contains(&g_mean),
+            "Gumbel(0,1) Q16 mean {} outside expected ~37,828",
+            g_mean
+        );
+
+        // 2. Heavy-tailed Student-t(ν=4) vs Standard Normal: Student-t must produce heavier >2.5σ tails!
+        let mut norm_tails = 0usize;
+        let mut stud_tails = 0usize;
+        let thresh = (25 * Q16_ONE) / 10; // 2.5σ
+        for _ in 0..10_000 {
+            if sample_standard_normal_q16(&mut rng).abs() > thresh {
+                norm_tails += 1;
+            }
+            if sample_student_t_q16(4, &mut rng).abs() > thresh {
+                stud_tails += 1;
+            }
+        }
+        assert!(
+            stud_tails > norm_tails * 2,
+            "Student-t(4) tails ({}) must exceed 2x Gaussian tails ({})",
+            stud_tails,
+            norm_tails
+        );
+
+        // 3. Log-Normal: strictly positive
+        for _ in 0..2_000 {
+            assert!(sample_lognormal_q16(0, Q16_ONE / 2, &mut rng) > 0);
+        }
+
+        // 4. Shifted Ex-Gaussian: strictly >= physiological floor τ_min = 150ms
+        let mut exg_sum = 0i64;
+        for _ in 0..4_000 {
+            let rt = sample_shifted_ex_gaussian_ms(150, 60, 25, 90, &mut rng);
+            assert!(rt >= 150);
+            exg_sum += rt as i64;
+        }
+        let exg_mean = exg_sum / 4_000;
+        assert!((270..=335).contains(&exg_mean), "Ex-Gaussian mean {} unexpected", exg_mean);
+
+        // 5. Bounded Beta(min=70, max=130, α=5, β=2): strictly in [70..130] & right-peaked (mean ≈ 70 + 60*5/7 ≈ 112.8)
+        let mut beta_sum = 0i64;
+        for _ in 0..4_000 {
+            let v = sample_bounded_beta(70, 130, 5, 2, &mut rng);
+            assert!((70..=130).contains(&v));
+            beta_sum += v as i64;
+        }
+        let beta_mean = beta_sum / 4_000;
+        assert!((109..=117).contains(&beta_mean), "Beta(5,2) mean {} unexpected", beta_mean);
+
+        // 6. Weibull Hazard: high fatigue load (8500 bps) triggers vastly more pulls than low load (4000 bps)
+        let mut low_inj = 0usize;
+        let mut high_inj = 0usize;
+        for _ in 0..20_000 {
+            if sample_weibull_injury_trigger(4_000, 10_000, 5_000, &mut rng) {
+                low_inj += 1;
+            }
+            if sample_weibull_injury_trigger(9_000, 10_000, 5_000, &mut rng) {
+                high_inj += 1;
+            }
+        }
+        assert!(high_inj > low_inj * 5, "Weibull high-fatigue pulls ({}) must >> low ({})", high_inj, low_inj);
+    }
+
+    #[test]
+    fn test_coach_ai_morocco_vs_brazil_and_ronaldu_cb_mismatch() {
+        // A. Verify Morocco's Coach AI automatically adopts a compact counter-block vs Brazil!
+        let bra = get_nation(8);
+        let mar = get_nation(9);
+        let tac_mar = select_prematch_tactics(mar, bra);
+        let tac_bra = select_prematch_tactics(bra, mar);
+        assert_eq!(tac_mar.formation, FORM_4141_LOW);
+        assert_eq!(tac_mar.in_possession_style, STYLE_DIRECT_COUNTER);
+        assert!(tac_mar.line_height_dm < tac_bra.line_height_dm);
+
+        let mut bra_wins = 0usize;
+        let mut draws = 0usize;
+        let mut mar_upsets = 0usize;
+        let mut mar_poss_sum = 0u64;
+        let mut tot_poss_sum = 0u64;
+        for m in 0..200u64 {
+            let res = run_full_simulated_match(10_000 + m, 8, 9, 5, false, None, None);
+            if res.score_home > res.score_away {
+                bra_wins += 1;
+            } else if res.score_home == res.score_away {
+                draws += 1;
+            } else {
+                mar_upsets += 1;
+            }
+            mar_poss_sum += res.stats_away.poss_events as u64;
+            tot_poss_sum += (res.stats_home.poss_events + res.stats_away.poss_events) as u64;
+        }
+        let mar_poss_pct = (mar_poss_sum * 100) / tot_poss_sum.max(1);
+        println!(
+            "[Tactical Matchup] Brazil vs Morocco (200 sims): BRA={} DRAW={} MAR={} | MAR Poss={}%",
+            bra_wins, draws, mar_upsets, mar_poss_pct
+        );
+        assert!(
+            mar_poss_pct <= 49,
+            "Morocco counter-block should concede majority possession to Brazil (got {}%)",
+            mar_poss_pct
+        );
+        assert!(
+            bra_wins > mar_upsets && mar_upsets >= 14 && draws >= 25,
+            "Unrealistic Brazil/Draw/Morocco distribution: {}/{}/{}",
+            bra_wins,
+            draws,
+            mar_upsets
+        );
+
+        // B. Role-Mismatch Proof: `Kristiano Ronaldu` (Portugal #10) at `PoacherST` vs `StopperCB`!
+        let por = get_nation(40);
+        let ronaldu_prof = por.players[10].expand();
+        let fit_st = evaluate_role_fit(&ronaldu_prof, POS_ST, ROLE_POACHER_ST);
+        let fit_cb = evaluate_role_fit(&ronaldu_prof, POS_CB, ROLE_STOPPER_CB);
+        assert_eq!(fit_st.familiarity_bps, 10_000);
+        assert_eq!(fit_cb.familiarity_bps, 3_500);
+        assert!(fit_st.effective_rating_bps > 8_200);
+        assert!(fit_cb.effective_rating_bps < 2_200);
+        assert!(fit_cb.spatial_drift_dm > fit_st.spatial_drift_dm * 8);
+        assert!(fit_cb.clumsy_foul_mult_bps > 24_000);
+
+        // Compare 200 matches of Portugal vs Spain: Natural XI vs Ronaldu swapped into CB slot #3!
+        let natural_xi: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mismatched_xi: [u8; 11] = [0, 1, 2, 10, 4, 5, 6, 7, 8, 9, 3]; // Ronaldu(#10) at CB, Inasiu(#3) at ST!
+
+        let mut nat_ga = 0u32;
+        let mut nat_gf = 0u32;
+        let mut mis_ga = 0u32;
+        let mut mis_gf = 0u32;
+        for m in 0..200u64 {
+            let r_nat = run_full_simulated_match(20_000 + m, 40, 28, 5, false, Some(&natural_xi), None);
+            let r_mis = run_full_simulated_match(20_000 + m, 40, 28, 5, false, Some(&mismatched_xi), None);
+            nat_gf += r_nat.score_home as u32;
+            nat_ga += r_nat.score_away as u32;
+            mis_gf += r_mis.score_home as u32;
+            mis_ga += r_mis.score_away as u32;
+        }
+        let nat_gd = (nat_gf as i32) - (nat_ga as i32);
+        let mis_gd = (mis_gf as i32) - (mis_ga as i32);
+        println!(
+            "[Role Mismatch] Ronaldu Fit ST={}bps vs CB={}bps (drift={}dm, foul_mult={}bps) | Portugal vs Spain (200 sims): Natural (GF={} GA={} GD={}) vs Ronaldu@CB (GF={} GA={} GD={})",
+            fit_st.effective_rating_bps, fit_cb.effective_rating_bps, fit_cb.spatial_drift_dm, fit_cb.clumsy_foul_mult_bps,
+            nat_gf, nat_ga, nat_gd, mis_gf, mis_ga, mis_gd
+        );
+        assert!(
+            nat_gd > mis_gd + 25,
+            "Swapping Ronaldu into CB must significantly hurt goal difference (Natural GD={} vs Mismatch GD={})",
+            nat_gd,
+            mis_gd
+        );
+    }
+
+    #[test]
+    fn test_fifa_world_cup_macro_statistical_calibration_400_matches() {
+        let n_matches = 400u64;
+        let mut tot_goals = 0u64;
+        let mut tot_draws = 0u64;
+        let mut tot_passes_att = 0u64;
+        let mut tot_passes_cmp = 0u64;
+        let mut tot_shots = 0u64;
+        let mut tot_sot = 0u64;
+        let mut tot_fouls = 0u64;
+        let mut tot_yellows = 0u64;
+        let mut tot_reds = 0u64;
+        let mut tot_corners = 0u64;
+        let mut tot_offsides = 0u64;
+        let mut tot_injuries = 0u64;
+
+        for m in 0..n_matches {
+            let h = ((m * 7) % 48) as u8;
+            let mut a = ((m * 13 + 3) % 48) as u8;
+            if a == h {
+                a = (h + 1) % 48;
+            }
+            let venue = (m % 16) as u8;
+            let ms = run_full_simulated_match(50_000 + m, h, a, venue, false, None, None);
+
+            tot_goals += (ms.score_home + ms.score_away) as u64;
+            if ms.score_home == ms.score_away {
+                tot_draws += 1;
+            }
+            tot_passes_att += (ms.stats_home.passes_att + ms.stats_away.passes_att) as u64;
+            tot_passes_cmp += (ms.stats_home.passes_cmp + ms.stats_away.passes_cmp) as u64;
+            tot_shots += (ms.stats_home.shots + ms.stats_away.shots) as u64;
+            tot_sot += (ms.stats_home.shots_on_target + ms.stats_away.shots_on_target) as u64;
+            tot_fouls += (ms.stats_home.fouls + ms.stats_away.fouls) as u64;
+            tot_yellows += (ms.stats_home.yellows + ms.stats_away.yellows) as u64;
+            tot_reds += (ms.stats_home.reds + ms.stats_away.reds) as u64;
+            tot_corners += (ms.stats_home.corners + ms.stats_away.corners) as u64;
+            tot_offsides += (ms.stats_home.offsides + ms.stats_away.offsides) as u64;
+            tot_injuries += (ms.stats_home.injuries + ms.stats_away.injuries) as u64;
+        }
+
+        let goals_per_match_x100 = (tot_goals * 100) / n_matches;
+        let draw_pct = (tot_draws * 100) / n_matches;
+        let shots_per_match_x10 = (tot_shots * 10) / n_matches;
+        let pass_cmp_pct = (tot_passes_cmp * 100) / tot_passes_att.max(1);
+        let yellows_per_match_x10 = (tot_yellows * 10) / n_matches;
+        let corners_per_match_x10 = (tot_corners * 10) / n_matches;
+        println!(
+            "[FIFA Calibration 400 Matches] Goals/m={}.{:02} | Draw={}% | Shots/m={}.{} (SoT/m={}.{}) | PassCmp={}% | Fouls/m={}.{} | Yellows/m={}.{} | Reds/m=0.{:02} | Corners/m={}.{} | Offsides/m={}.{} | Injuries/m=0.{:02}",
+            goals_per_match_x100 / 100, goals_per_match_x100 % 100,
+            draw_pct,
+            shots_per_match_x10 / 10, shots_per_match_x10 % 10,
+            (tot_sot * 10 / n_matches) / 10, (tot_sot * 10 / n_matches) % 10,
+            pass_cmp_pct,
+            (tot_fouls * 10 / n_matches) / 10, (tot_fouls * 10 / n_matches) % 10,
+            yellows_per_match_x10 / 10, yellows_per_match_x10 % 10,
+            (tot_reds * 100) / n_matches,
+            corners_per_match_x10 / 10, corners_per_match_x10 % 10,
+            (tot_offsides * 10 / n_matches) / 10, (tot_offsides * 10 / n_matches) % 10,
+            (tot_injuries * 100) / n_matches
+        );
+
+        // Assert realistic FIFA World Cup statistical corridors!
+        assert!(
+            (205..=340).contains(&goals_per_match_x100),
+            "Goals/match x100 = {} outside FIFA realistic corridor [2.05..3.40]",
+            goals_per_match_x100
+        );
+        assert!(
+            (17..=34).contains(&draw_pct),
+            "90m Draw % = {}% outside realistic [17%..34%]",
+            draw_pct
+        );
+        assert!(
+            (150..=340).contains(&shots_per_match_x10),
+            "Shots/match x10 = {} outside realistic [15.0..34.0]",
+            shots_per_match_x10
+        );
+        assert!(
+            (72..=92).contains(&pass_cmp_pct),
+            "Pass completion % = {}% outside realistic [72%..92%]",
+            pass_cmp_pct
+        );
+        assert!(tot_sot > 0 && tot_fouls > 0 && yellows_per_match_x10 >= 15 && corners_per_match_x10 >= 45);
+        let _ = (tot_reds, tot_offsides, tot_injuries);
+    }
+
+    #[test]
+    fn test_onchain_hps_vrf_daisy_chain_1_block_cadence() {
+        mock::reset();
+
+        const ADMIN: [u8; 20] = [0xAA; 20];
+        const ID_REG: [u8; 20] = [0xBB; 20];
+        const BEACON: [u8; 20] = [0xCC; 20];
+        const LWC_ADDR: [u8; 20] = [0xDD; 20];
+
+        // Minimal mock `vrf-beacon` handler returning deterministic `req_id` on `requestRandomness`
+        fn mock_vrf_beacon(cd: &[u8]) -> i32 {
+            let sel = selector("requestRandomness(bytes32,uint64)");
+            if cd.len() >= 36 && cd[0..4] == sel {
+                let n = storage::get_u64(b"mock:seq").saturating_add(1);
+                storage::set_u64(b"mock:seq", n);
+                let mut pre = [0u8; 40];
+                pre[0..32].copy_from_slice(&cd[4..36]);
+                pre[32..40].copy_from_slice(&n.to_be_bytes());
+                let req_id = keccak256(&pre);
+                storage::set(b"mock:last_req", &req_id);
+                ret::write_word(&req_id);
+                return 0;
+            }
+            -1
+        }
+
+        mock::register_hps_with_code_hash(BEACON, [0x11; 32], mock_vrf_beacon);
+        mock::register_hps_with_code_hash(LWC_ADDR, [0x22; 32], dispatch_calldata);
+
+        // 1. Initialize `lexi-world-cup`
+        mock::set_self_address(LWC_ADDR);
+        mock::set_sender(ADMIN);
+        mock::set_block_number(100);
+        let init_cd = CallEncoder::<256>::new(selector("initialize(address,address,uint64,string)"))
+            .push_address(&ID_REG)
+            .push_address(&BEACON)
+            .push_u64(4)
+            .push_u64(128)
+            .push_dynamic_bytes_tail(b"Lexi World Cup S01");
+        assert_eq!(dispatch_calldata(init_cd.as_slice()), 0);
+
+        // 2. Start World Cup Knockout Exhibition (`France #32 vs Argentina #36` at `MetLyfe #5`)
+        let start_cd = CallEncoder::<132>::new(selector("startExhibitionMatch(uint64,uint64,uint64,bool)"))
+            .push_u64(32)
+            .push_u64(36)
+            .push_u64(5)
+            .push_bool(true);
+        assert_eq!(dispatch_calldata(start_cd.as_slice()), 0);
+
+        // 3. Step block-by-block (`1` VRF fulfillment per block) until match reaches `PHASE_FINISHED`!
+        let mut block = 101u64;
+        let mut finished = false;
+        while block < 250 {
+            let mut req_id = [0u8; 32];
+            mock::set_self_address(BEACON);
+            assert_eq!(storage::get_into(b"mock:last_req", &mut req_id), Some(32));
+
+            let mut seed_pre = [0u8; 40];
+            seed_pre[0..32].copy_from_slice(&req_id);
+            seed_pre[32..40].copy_from_slice(&block.to_be_bytes());
+            let random_out = keccak256(&seed_pre);
+
+            mock::set_self_address(LWC_ADDR);
+            mock::set_sender(BEACON);
+            mock::set_block_number(block);
+            let ful_cd = CallEncoder::<196>::new(selector(
+                "onVrfFulfilled(bytes32,bytes32,bytes32,uint64,uint64)",
+            ))
+            .push_bytes32(&req_id)
+            .push_bytes32(&random_out)
+            .push_bytes32(&random_out)
+            .push_u64(1)
+            .push_u64(0x0F);
+            assert_eq!(dispatch_calldata(ful_cd.as_slice()), 0);
+
+            // Inspect live `MatchState`
+            let mut raw = [0u8; MatchState::BYTE_LEN];
+            assert_eq!(storage::get_into(key_match_state(1).as_slice(), &mut raw), Some(MatchState::BYTE_LEN));
+            let ms = MatchState::decode(&raw).unwrap();
+            if ms.phase == PHASE_FINISHED {
+                finished = true;
+                // Knockout match MUST determine a winner (either in 90m, 120m ET, or Penalty Shootout!)
+                assert!(
+                    ms.score_home != ms.score_away || ms.pens_home != ms.pens_away,
+                    "Knockout match must produce a decisive winner!"
+                );
+                break;
+            }
+            block += 1;
+        }
+        assert!(finished, "1-block VRF daisy-chain must complete the match within ~92-125 blocks!");
+
+        // Verify `getLiveMatchOdds(1)` & `getMatchOddsHistory(1)` populated every single block!
+        let mut hist_buf = [0u8; MAX_ODDS_HISTORY_TICKS * MatchOddsTick::BYTE_LEN];
+        let hist_n = storage::get_into(key_match_odds_history(1).as_slice(), &mut hist_buf).unwrap_or(0);
+        assert!(
+            hist_n >= 90 * MatchOddsTick::BYTE_LEN,
+            "Expected >= 90 per-block odds ticks stored, got {} bytes",
+            hist_n
+        );
+    }
+
+    #[test]
+    fn test_per_block_live_odds_pricing_and_brier_calibration() {
+        use crate::lsm_engine::SP_PENALTY;
+
+        // 1. Relative Strength & Conservation (`Brazil vs Morocco` vs `Spain vs Curacao`)
+        let ms_bra_mar = create_initial_match_state(1, 0, 0, false, 8, 9, 5, None, None);
+        let odds_bm = compute_live_match_odds(&ms_bra_mar);
+        assert_eq!(
+            odds_bm.p_home_win_90_bps + odds_bm.p_draw_90_bps + odds_bm.p_away_win_90_bps,
+            10_000
+        );
+        assert_eq!(odds_bm.p_home_advance_bps + odds_bm.p_away_advance_bps, 10_000);
+        assert_eq!(
+            odds_bm.p_next_goal_home_bps + odds_bm.p_next_goal_none_bps + odds_bm.p_next_goal_away_bps,
+            10_000
+        );
+        assert!(
+            odds_bm.p_home_win_90_bps > odds_bm.p_away_win_90_bps + 1_200,
+            "Brazil pre-match win prob ({}) must meaningfully exceed Morocco ({})",
+            odds_bm.p_home_win_90_bps,
+            odds_bm.p_away_win_90_bps
+        );
+
+        // 2. Immediate Role-Mismatch Pricing (`Portugal Natural XI` vs `Ronaldu @ Stopper CB` vs Spain)
+        let nat_xi: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mis_xi: [u8; 11] = [0, 1, 2, 10, 4, 5, 6, 7, 8, 9, 3];
+        let ms_por_nat = create_initial_match_state(2, 0, 0, false, 40, 28, 5, Some(&nat_xi), None);
+        let ms_por_mis = create_initial_match_state(3, 0, 0, false, 40, 28, 5, Some(&mis_xi), None);
+        let o_nat = compute_live_match_odds(&ms_por_nat);
+        let o_mis = compute_live_match_odds(&ms_por_mis);
+        println!(
+            "[Live Odds Role-Mismatch @ 00:00] POR vs ESP Natural: POR={}bps DRAW={}bps ESP={}bps (Pwr {}/{}) | Ronaldu@CB: POR={}bps DRAW={}bps ESP={}bps (Pwr {}/{})",
+            o_nat.p_home_win_90_bps, o_nat.p_draw_90_bps, o_nat.p_away_win_90_bps,
+            o_nat.eff_strength_home_bps, o_nat.eff_strength_away_bps,
+            o_mis.p_home_win_90_bps, o_mis.p_draw_90_bps, o_mis.p_away_win_90_bps,
+            o_mis.eff_strength_home_bps, o_mis.eff_strength_away_bps
+        );
+        assert!(
+            o_nat.p_home_win_90_bps > o_mis.p_home_win_90_bps + 1_400,
+            "Pricing engine must slash Portugal win prob when Ronaldu is placed at CB!"
+        );
+
+        // 3. Monotonic Live State Responses: Goal, Red Card, Spotted Penalty, & Late Clock Decay
+        let mut ms_live = ms_bra_mar;
+        ms_live.clock_sec = 55 * 60;
+        ms_live.phase = lsm_engine::PHASE_SECOND_HALF;
+        let o_base = compute_live_match_odds(&ms_live);
+
+        // 3a. Home Goal (`1-0` at `55:00`)
+        let mut ms_goal = ms_live;
+        ms_goal.score_home = 1;
+        let o_goal = compute_live_match_odds(&ms_goal);
+        assert!(o_goal.p_home_win_90_bps > o_base.p_home_win_90_bps + 2_500);
+        assert!(o_goal.p_over_25_bps > o_base.p_over_25_bps + 1_500);
+
+        // 3b. Home Straight Red Card (`10v11` at `0-0`, `55:00`)
+        let mut ms_red = ms_live;
+        ms_red.lineup_home[3].flags |= 2;
+        let o_red = compute_live_match_odds(&ms_red);
+        assert!(o_red.p_home_win_90_bps + 900 < o_base.p_home_win_90_bps);
+        assert!(o_red.p_away_win_90_bps > o_base.p_away_win_90_bps + 800);
+
+        // 3c. Spotted Penalty Kick (`SP_PENALTY` for Home at `0-0`, `55:00` — Anti-Sniping Guard!)
+        let mut ms_pen = ms_live;
+        ms_pen.poss_team = 0;
+        ms_pen.set_piece_kind = SP_PENALTY;
+        let o_pen = compute_live_match_odds(&ms_pen);
+        assert_eq!(o_pen.is_danger_state, 1);
+        assert!(
+            o_pen.p_home_win_90_bps > o_base.p_home_win_90_bps + 1_800,
+            "Spotted penalty must immediately price in +0.78 xG (base={} vs pen={})",
+            o_base.p_home_win_90_bps,
+            o_pen.p_home_win_90_bps
+        );
+
+        // 3d. Clock Decay (`0-0` at `87:00` -> Draw > 65%, Over 2.5 < 6%)
+        let mut ms_late = ms_live;
+        ms_late.clock_sec = 87 * 60;
+        let o_late = compute_live_match_odds(&ms_late);
+        assert!(o_late.p_draw_90_bps > 6_200 && o_late.p_over_25_bps < 600);
+
+        // 4. Empirical Calibration Across 300 Simulated Matches (Predicted vs Realized Win & Over 2.5!)
+        let n_cal = 300u64;
+        let mut pred_home_sum = 0u64;
+        let mut real_home_wins = 0u64;
+        let mut pred_o25_sum = 0u64;
+        let mut real_o25_hits = 0u64;
+
+        for m in 0..n_cal {
+            let h = ((m * 11) % 48) as u8;
+            let mut a = ((m * 17 + 5) % 48) as u8;
+            if a == h {
+                a = (h + 1) % 48;
+            }
+            let venue = (m % 16) as u8;
+            let init_ms = create_initial_match_state(70_000 + m, 0, 0, false, h, a, venue, None, None);
+            let pre_odds = compute_live_match_odds(&init_ms);
+            pred_home_sum += pre_odds.p_home_win_90_bps as u64;
+            pred_o25_sum += pre_odds.p_over_25_bps as u64;
+
+            let fin_ms = run_full_simulated_match(70_000 + m, h, a, venue, false, None, None);
+            if fin_ms.score_home > fin_ms.score_away {
+                real_home_wins += 10_000;
+            }
+            if (fin_ms.score_home + fin_ms.score_away) >= 3 {
+                real_o25_hits += 10_000;
+            }
+            let fin_odds = compute_live_match_odds(&fin_ms);
+            assert_eq!(
+                fin_odds.p_home_win_90_bps + fin_odds.p_draw_90_bps + fin_odds.p_away_win_90_bps,
+                10_000
+            );
+        }
+
+        let mean_pred_h = (pred_home_sum / n_cal) as i32;
+        let mean_real_h = (real_home_wins / n_cal) as i32;
+        let mean_pred_o25 = (pred_o25_sum / n_cal) as i32;
+        let mean_real_o25 = (real_o25_hits / n_cal) as i32;
+        println!(
+            "[Live Odds Calibration 300 Matches] HomeWin Pred={}bps vs Realized={}bps | Over2.5 Pred={}bps vs Realized={}bps",
+            mean_pred_h, mean_real_h, mean_pred_o25, mean_real_o25
+        );
+        assert!(
+            (mean_pred_h - mean_real_h).abs() <= 650 && (mean_pred_o25 - mean_real_o25).abs() <= 750,
+            "Odds pricing must closely match empirical LSM frequencies: H({} vs {}), O2.5({} vs {})",
+            mean_pred_h,
+            mean_real_h,
+            mean_pred_o25,
+            mean_real_o25
+        );
+    }
+}

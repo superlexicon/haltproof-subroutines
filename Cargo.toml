@@ -36,6 +36,9 @@ members = [
     "examples/ride-exchange",
     "examples/jones-blockchain",
     "examples/haltfree-ecosystem",
+    "examples/event-oracle",
+    "examples/betting-exchange",
+    "examples/lexi-world-cup",
 ]
 
 [workspace.package]

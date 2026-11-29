@@ -1,0 +1,13 @@
+[package]
+name = "betting-exchange"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Discrete-Time MEV-Proof Return-per-Dollar Fiat-Cleared Betting Exchange Haltproof Subroutine (HPS)"
+
+[[bin]]
+name = "betting_exchange"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }

@@ -1,0 +1,13 @@
+[package]
+name = "event-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bonded M-of-N Byzantine-Resilient Event Probability & Outcome Oracle Haltproof Subroutine (HPS)"
+
+[[bin]]
+name = "event_oracle"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }
