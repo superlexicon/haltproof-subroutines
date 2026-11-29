@@ -1,0 +1,13 @@
+[package]
+name = "weather-insurance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% Collateralized Parametric Weather Insurance, Cat-Bond Underwriting & Reinsurance CLOB Haltproof Subroutine (HPS)"
+
+[[bin]]
+name = "weather_insurance"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }

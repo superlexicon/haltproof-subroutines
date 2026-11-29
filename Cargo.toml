@@ -39,6 +39,8 @@ members = [
     "examples/event-oracle",
     "examples/betting-exchange",
     "examples/lexi-world-cup",
+    "examples/weather-oracle",
+    "examples/weather-insurance",
 ]
 
 [workspace.package]

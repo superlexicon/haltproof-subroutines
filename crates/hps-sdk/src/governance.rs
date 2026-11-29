@@ -115,6 +115,8 @@ pub const HFS_TYPE_CORPORATE_SOCIAL_GROUP: [u8; 32] = hfs_type_id(b"CORPORATE_SO
 pub const HFS_TYPE_EVENT_ORACLE: [u8; 32] = hfs_type_id(b"EVENT_ORACLE");
 pub const HFS_TYPE_BETTING_EXCHANGE: [u8; 32] = hfs_type_id(b"BETTING_EXCHANGE");
 pub const HFS_TYPE_LEXI_WORLD_CUP: [u8; 32] = hfs_type_id(b"LEXI_WORLD_CUP");
+pub const HFS_TYPE_WEATHER_ORACLE: [u8; 32] = hfs_type_id(b"WEATHER_ORACLE");
+pub const HFS_TYPE_WEATHER_INSURANCE: [u8; 32] = hfs_type_id(b"WEATHER_INSURANCE");
 
 /// Canonical company-wide and developer subgroup slugs on `CorporateCharter`.
 pub const SUBGROUP_ALL_MEMBERS: [u8; 32] = keccak256(b"ALL_MEMBERS");

@@ -1,0 +1,13 @@
+[package]
+name = "weather-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bonded Multi-Agency Meteorological Station Telemetry & Parametric Peril Oracle Haltproof Subroutine (HPS)"
+
+[[bin]]
+name = "weather_oracle"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }
