@@ -167,6 +167,8 @@ hps_entry! {
     "underwritePolicy(bytes32,uint64,uint64)"            => handle_place_ask,
     "assignPolicy(bytes32,uint64,uint64)"                => handle_sell_bought_wager,
     "buyReinsurance(bytes32,uint64,uint64)"              => handle_close_short_liability,
+    "buySecondaryPolicy(bytes32,uint64,uint64)"         => handle_buy_secondary_policy,
+    "underwriteReinsurance(bytes32,uint64,uint64)"      => handle_underwrite_reinsurance,
     "cancelOrder(uint64)"                                => handle_cancel_order,
     "matchPolicyMarket(bytes32)"                         => handle_match_market,
     "matchAllPolicies()"                                 => handle_match_all_markets,
@@ -186,12 +188,17 @@ hps_entry! {
     "hfsRegistry()"                                      => handle_hfs_registry,
 }
 
+const ORDER_MODE_PRIMARY: u8 = 0;
+const ORDER_MODE_CLOSE_ONLY: u8 = 1;
+const ORDER_MODE_TAKEOVER: u8 = 2;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BetOrder {
     pub order_id: u64,
     pub market_idx: u16,
     pub trader: [u8; 20],
     pub side: u8,
+    pub is_takeover: u8,
     pub status: u8,
     pub price_bps: u64,
     pub orig_qty: u64,
@@ -210,6 +217,7 @@ impl BetOrder {
             market_idx: 0,
             trader: [0u8; 20],
             side: 0,
+            is_takeover: 0,
             status: 0,
             price_bps: 0,
             orig_qty: 0,
@@ -712,6 +720,18 @@ fn mkt_trader_idx_key(mkt_idx: u16, t_idx: u64) -> KeyBuilder<32> {
         .push_u64_be(t_idx)
 }
 
+fn mkt_sec_vol_key(mkt_idx: u16) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new()
+        .push(b"bx:svl:")
+        .push(&mkt_idx.to_be_bytes())
+}
+
+fn mkt_cutoff_pruned_key(mkt_idx: u16) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new()
+        .push(b"bx:cpr:")
+        .push(&mkt_idx.to_be_bytes())
+}
+
 fn store_market(m: &MarketState) {
     let k = mkt_state_key(m.market_idx);
     let mut b = [0u8; MARKET_STATE_BYTES];
@@ -921,7 +941,7 @@ fn store_order(ord: &BetOrder) {
     let mut b = [0u8; ORDER_RECORD_BYTES];
     b[0..8].copy_from_slice(&ord.order_id.to_be_bytes());
     b[8..10].copy_from_slice(&ord.market_idx.to_be_bytes());
-    b[10] = ord.side;
+    b[10] = (ord.side & 0x0f) | ((ord.is_takeover & 0x0f) << 4);
     b[11] = ord.status;
     b[12..32].copy_from_slice(&ord.trader);
     b[32..40].copy_from_slice(&ord.price_bps.to_be_bytes());
@@ -949,7 +969,8 @@ fn load_order(order_id: u64) -> Option<BetOrder> {
     Some(BetOrder {
         order_id: u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
         market_idx: u16::from_be_bytes([b[8], b[9]]),
-        side: b[10],
+        side: b[10] & 0x0f,
+        is_takeover: (b[10] >> 4) & 0x0f,
         status: b[11],
         trader,
         price_bps: u64::from_be_bytes([b[32], b[33], b[34], b[35], b[36], b[37], b[38], b[39]]),
@@ -1272,7 +1293,7 @@ fn place_order_core(
     side: u8,
     price_bps: u64,
     lots: u64,
-    close_only: bool,
+    order_mode: u8,
 ) -> Result<u64, i32> {
     let (_registry, caller) = ensure_initialized_and_valid_caller()?;
     if !(PRICE_MIN_BPS..=PRICE_MAX_BPS).contains(&price_bps) || lots == 0 {
@@ -1295,7 +1316,7 @@ fn place_order_core(
         return Err(ERR_MARKET_CLOSED_FOR_TRADING);
     }
     let now_blk = context::block_number();
-    if !close_only && now_blk >= ver.trading_cutoff_block {
+    if order_mode == ORDER_MODE_PRIMARY && now_blk >= ver.trading_cutoff_block {
         return Err(ERR_TRADING_CUTOFF_PASSED);
     }
     if now_blk >= ver.coverage_end_block {
@@ -1328,13 +1349,15 @@ fn place_order_core(
         pos.long_lots
     };
 
-    let close_qty = if close_only {
-        if avail_opp < lots {
-            return Err(ERR_INSUFFICIENT_POSITION_TO_CLOSE);
+    let (close_qty, is_takeover) = match order_mode {
+        ORDER_MODE_CLOSE_ONLY => {
+            if avail_opp < lots {
+                return Err(ERR_INSUFFICIENT_POSITION_TO_CLOSE);
+            }
+            (lots, 0u8)
         }
-        lots
-    } else {
-        lots.min(avail_opp)
+        ORDER_MODE_TAKEOVER => (0u64, 1u8),
+        _ => (lots.min(avail_opp), 0u8),
     };
     let open_qty = lots - close_qty;
 
@@ -1382,6 +1405,7 @@ fn place_order_core(
         market_idx: mkt.market_idx,
         trader: caller,
         side,
+        is_takeover,
         status: STATUS_PENDING,
         price_bps,
         orig_qty: lots,
@@ -1433,7 +1457,7 @@ fn handle_place_bid_by_return(args: &CalldataReader) -> Result<(), i32> {
     let min_net_return_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
     let price_bps = bid_price_from_min_return_bps(min_net_return_bps).ok_or(ERR_INVALID_DEX_ORDER)?;
-    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, false)?;
+    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, ORDER_MODE_PRIMARY)?;
     Ok(())
 }
 
@@ -1442,7 +1466,7 @@ fn handle_place_ask_by_return(args: &CalldataReader) -> Result<(), i32> {
     let max_net_return_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
     let price_bps = ask_price_from_max_return_bps(max_net_return_bps).ok_or(ERR_INVALID_DEX_ORDER)?;
-    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, false)?;
+    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, ORDER_MODE_PRIMARY)?;
     Ok(())
 }
 
@@ -1450,7 +1474,7 @@ fn handle_place_bid(args: &CalldataReader) -> Result<(), i32> {
     let event_id = args.bytes32(0).ok_or(-3)?;
     let price_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
-    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, false)?;
+    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, ORDER_MODE_PRIMARY)?;
     Ok(())
 }
 
@@ -1458,7 +1482,7 @@ fn handle_place_ask(args: &CalldataReader) -> Result<(), i32> {
     let event_id = args.bytes32(0).ok_or(-3)?;
     let price_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
-    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, false)?;
+    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, ORDER_MODE_PRIMARY)?;
     Ok(())
 }
 
@@ -1467,7 +1491,7 @@ fn handle_sell_bought_wager(args: &CalldataReader) -> Result<(), i32> {
     let event_id = args.bytes32(0).ok_or(-3)?;
     let min_sale_price_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
-    let _ = place_order_core(&event_id, SIDE_ASK, min_sale_price_bps, lots, true)?;
+    let _ = place_order_core(&event_id, SIDE_ASK, min_sale_price_bps, lots, ORDER_MODE_CLOSE_ONLY)?;
     Ok(())
 }
 
@@ -1476,7 +1500,25 @@ fn handle_close_short_liability(args: &CalldataReader) -> Result<(), i32> {
     let event_id = args.bytes32(0).ok_or(-3)?;
     let max_buyback_price_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
-    let _ = place_order_core(&event_id, SIDE_BID, max_buyback_price_bps, lots, true)?;
+    let _ = place_order_core(&event_id, SIDE_BID, max_buyback_price_bps, lots, ORDER_MODE_CLOSE_ONLY)?;
+    Ok(())
+}
+
+/// Secondary / Live-Cat Buyer: steps into an already-issued policy being sold via `assignPolicy` (`ΔOI <= 0`).
+fn handle_buy_secondary_policy(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let max_buy_price_bps = args.u64(1).ok_or(-3)?;
+    let lots = args.u64(2).ok_or(-3)?;
+    let _ = place_order_core(&event_id, SIDE_BID, max_buy_price_bps, lots, ORDER_MODE_TAKEOVER)?;
+    Ok(())
+}
+
+/// Secondary / Live-Cat Reinsurer: assumes ceded liability from a `buyReinsurance` insurer (`ΔOI <= 0`).
+fn handle_underwrite_reinsurance(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let min_reins_price_bps = args.u64(1).ok_or(-3)?;
+    let lots = args.u64(2).ok_or(-3)?;
+    let _ = place_order_core(&event_id, SIDE_ASK, min_reins_price_bps, lots, ORDER_MODE_TAKEOVER)?;
     Ok(())
 }
 
@@ -1632,19 +1674,105 @@ fn handle_cancel_order(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn level_qty_breakdown(head_oid: u64) -> (u64, u64, u64) {
+    let mut nt_qty = 0u64;
+    let mut tk_qty = 0u64;
+    let mut cl_qty = 0u64;
+    let mut oid = head_oid;
+    let mut guard = 0usize;
+    while oid != NONE_ORD && guard < MAX_ACTIVE_ORDERS_PER_SIDE {
+        let Some(ord) = load_order(oid) else {
+            break;
+        };
+        cl_qty = cl_qty.saturating_add(ord.rem_close_qty);
+        if ord.is_takeover != 0 {
+            tk_qty = tk_qty.saturating_add(ord.rem_qty);
+        } else {
+            nt_qty = nt_qty.saturating_add(ord.rem_qty);
+        }
+        oid = ord.next_order_id;
+        guard += 1;
+    }
+    (nt_qty, tk_qty, cl_qty)
+}
+
+fn prune_primary_orders_at_cutoff(
+    mkt: &mut MarketState,
+    cutoff_block: u64,
+    quote_ledger: &[u8; 20],
+    escrow_id: &[u8; 20],
+) -> Result<(), i32> {
+    let pk = mkt_cutoff_pruned_key(mkt.market_idx);
+    if storage::get_u64(pk.as_slice()) != 0 {
+        return Ok(());
+    }
+
+    // 1. Prune any pending primary orders submitted before `cutoff_block`
+    let mut p_oid = mkt.pending_head;
+    let mut p_guard = 0usize;
+    while p_oid != NONE_ORD && p_guard < MAX_PENDING_PER_MARKET {
+        let Some(mut ord) = load_order(p_oid) else {
+            break;
+        };
+        let next_oid = ord.next_order_id;
+        if ord.block_number < cutoff_block && ord.rem_close_qty == 0 && ord.is_takeover == 0 {
+            let _ = unlink_and_refund_single_order(mkt, &mut ord, quote_ledger, escrow_id)?;
+        }
+        p_oid = next_oid;
+        p_guard += 1;
+    }
+
+    // 2. Prune any resting primary orders (`rem_close_qty == 0 && is_takeover == 0`) from both trees
+    for is_bid in [true, false] {
+        let mut stale_ids = [0u64; MAX_ACTIVE_ORDERS_PER_SIDE];
+        let mut stale_cnt = 0usize;
+        let tree = load_tree(mkt.market_idx, is_bid);
+        let mut lvl_idx = tree.best_head;
+        let mut l_guard = 0usize;
+        while lvl_idx != NONE_LVL && l_guard < MAX_PRICE_LEVELS {
+            let lvl = tree.node(lvl_idx);
+            let mut oid = lvl.head_order_id;
+            let mut o_guard = 0usize;
+            while oid != NONE_ORD && o_guard < MAX_ACTIVE_ORDERS_PER_SIDE && stale_cnt < MAX_ACTIVE_ORDERS_PER_SIDE {
+                let Some(ord) = load_order(oid) else {
+                    break;
+                };
+                if ord.rem_close_qty == 0 && ord.is_takeover == 0 {
+                    stale_ids[stale_cnt] = ord.order_id;
+                    stale_cnt += 1;
+                }
+                oid = ord.next_order_id;
+                o_guard += 1;
+            }
+            lvl_idx = lvl.next_worse;
+            l_guard += 1;
+        }
+        let mut k = 0usize;
+        while k < stale_cnt {
+            if let Some(mut ord) = load_order(stale_ids[k]) {
+                if ord.status == STATUS_ACTIVE && ord.rem_qty > 0 {
+                    let _ = unlink_and_refund_single_order(mkt, &mut ord, quote_ledger, escrow_id)?;
+                }
+            }
+            k += 1;
+        }
+    }
+
+    storage::set_u64(pk.as_slice(), 1);
+    Ok(())
+}
+
 fn load_crossing_cohorts(
     tree: &PriceLevelArena,
     clearing_price: u64,
-    max_target_volume: u64,
     out_orders: &mut [BetOrder; MAX_ACTIVE_ORDERS_PER_SIDE],
     out_lvl_idxs: &mut [u16; MAX_ACTIVE_ORDERS_PER_SIDE],
 ) -> usize {
     let mut count = 0usize;
-    let mut accum_qty = 0u64;
     let mut lvl_idx = tree.best_head;
     let mut lvl_guard = 0usize;
 
-    while lvl_idx != NONE_LVL && accum_qty < max_target_volume && lvl_guard < MAX_PRICE_LEVELS {
+    while lvl_idx != NONE_LVL && lvl_guard < MAX_PRICE_LEVELS && count < MAX_ACTIVE_ORDERS_PER_SIDE {
         let lvl = tree.node(lvl_idx);
         let crosses = if tree.is_bid {
             lvl.price >= clearing_price
@@ -1656,37 +1784,20 @@ fn load_crossing_cohorts(
         }
 
         let mut oid = lvl.head_order_id;
+        let mut o_guard = 0usize;
         while oid != NONE_ORD
-            && accum_qty < max_target_volume
             && count < MAX_ACTIVE_ORDERS_PER_SIDE
+            && o_guard < MAX_ACTIVE_ORDERS_PER_SIDE
         {
-            let Some(first_ord) = load_order(oid) else {
+            let Some(ord) = load_order(oid) else {
                 break;
             };
-            let cohort_block = first_ord.block_number;
-            let mut cohort_qty = first_ord.rem_qty;
-            let mut next_oid = first_ord.next_order_id;
-            out_orders[count] = first_ord;
+            let next_oid = ord.next_order_id;
+            out_orders[count] = ord;
             out_lvl_idxs[count] = lvl_idx;
             count += 1;
-
-            while next_oid != NONE_ORD && count < MAX_ACTIVE_ORDERS_PER_SIDE {
-                let Some(next_ord) = load_order(next_oid) else {
-                    next_oid = NONE_ORD;
-                    break;
-                };
-                if next_ord.block_number != cohort_block {
-                    break;
-                }
-                cohort_qty = cohort_qty.saturating_add(next_ord.rem_qty);
-                next_oid = next_ord.next_order_id;
-                out_orders[count] = next_ord;
-                out_lvl_idxs[count] = lvl_idx;
-                count += 1;
-            }
-
-            accum_qty = accum_qty.saturating_add(cohort_qty);
             oid = next_oid;
+            o_guard += 1;
         }
 
         lvl_idx = lvl.next_worse;
@@ -1695,18 +1806,13 @@ fn load_crossing_cohorts(
     count
 }
 
-fn allocate_cohort_fills(
+fn allocate_filtered_cohort_pass(
     orders: &[BetOrder; MAX_ACTIVE_ORDERS_PER_SIDE],
     count: usize,
+    want_takeover: bool,
     target_volume: u64,
     fills: &mut [u64; MAX_ACTIVE_ORDERS_PER_SIDE],
 ) -> u64 {
-    let mut z = 0usize;
-    while z < count {
-        fills[z] = 0;
-        z += 1;
-    }
-
     let mut rem_to_fill = target_volume;
     let mut total_filled = 0u64;
     let mut idx = 0usize;
@@ -1726,7 +1832,9 @@ fn allocate_cohort_fills(
         let mut cohort_qty = 0u64;
         let mut k = idx;
         while k < end {
-            cohort_qty = cohort_qty.saturating_add(orders[k].rem_qty);
+            if (orders[k].is_takeover != 0) == want_takeover {
+                cohort_qty = cohort_qty.saturating_add(orders[k].rem_qty);
+            }
             k += 1;
         }
         if cohort_qty == 0 {
@@ -1737,18 +1845,22 @@ fn allocate_cohort_fills(
         if rem_to_fill >= cohort_qty {
             k = idx;
             while k < end {
-                fills[k] = orders[k].rem_qty;
-                total_filled = total_filled.saturating_add(fills[k]);
+                if (orders[k].is_takeover != 0) == want_takeover {
+                    fills[k] = orders[k].rem_qty;
+                    total_filled = total_filled.saturating_add(fills[k]);
+                }
                 k += 1;
             }
             rem_to_fill -= cohort_qty;
         } else {
             k = idx;
             while k < end {
-                let num = (rem_to_fill as u128) * (orders[k].rem_qty as u128);
-                let fl = (num / (cohort_qty as u128)) as u64;
-                fills[k] = fl;
-                total_filled = total_filled.saturating_add(fl);
+                if (orders[k].is_takeover != 0) == want_takeover {
+                    let num = (rem_to_fill as u128) * (orders[k].rem_qty as u128);
+                    let fl = (num / (cohort_qty as u128)) as u64;
+                    fills[k] = fl;
+                    total_filled = total_filled.saturating_add(fl);
+                }
                 k += 1;
             }
             rem_to_fill = 0;
@@ -1756,6 +1868,33 @@ fn allocate_cohort_fills(
         idx = end;
     }
     total_filled
+}
+
+fn allocate_cohort_fills(
+    orders: &[BetOrder; MAX_ACTIVE_ORDERS_PER_SIDE],
+    count: usize,
+    target_volume: u64,
+    fills: &mut [u64; MAX_ACTIVE_ORDERS_PER_SIDE],
+) -> u64 {
+    let mut z = 0usize;
+    let mut nt_avail = 0u64;
+    while z < count {
+        fills[z] = 0;
+        if orders[z].is_takeover == 0 {
+            nt_avail = nt_avail.saturating_add(orders[z].rem_qty);
+        }
+        z += 1;
+    }
+
+    let target_nt = target_volume.min(nt_avail);
+    let filled_nt = allocate_filtered_cohort_pass(orders, count, false, target_nt, fills);
+    let rem_tk = target_volume.saturating_sub(filled_nt);
+    let filled_tk = if rem_tk > 0 {
+        allocate_filtered_cohort_pass(orders, count, true, rem_tk, fills)
+    } else {
+        0
+    };
+    filled_nt.saturating_add(filled_tk)
 }
 
 fn commit_filled_prefix_to_tree(
@@ -1812,9 +1951,7 @@ fn commit_filled_prefix_to_tree(
                 } else {
                     rest_head
                 };
-                if fills[cur_k] > 0 || s == 0 || s + 1 == surv_cnt {
-                    store_order(&orders[cur_k]);
-                }
+                store_order(&orders[cur_k]);
                 s += 1;
             }
 
@@ -1879,6 +2016,14 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
     if ver.status != ORACLE_STATUS_ACTIVE {
         store_market(mkt);
         return Ok(0);
+    }
+
+    let quote_ledger = storage::get_address(KEY_QUOTE_LEDGER).ok_or(-10)?;
+    let escrow_id = storage::get_address(KEY_ESCROW_ID).ok_or(-10)?;
+
+    // Protect resting pre-cutoff primary underwriters & buyers when crossing into the Live-Cat Window!
+    if current_block >= ver.trading_cutoff_block {
+        prune_primary_orders_at_cutoff(mkt, ver.trading_cutoff_block, &quote_ledger, &escrow_id)?;
     }
 
     let mut bid_tree = load_tree(mkt.market_idx, true);
@@ -1949,7 +2094,9 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
     let min_cross_px = ask_tree.node(ask_tree.best_head).price;
 
     let mut cb_prices = [0u64; MAX_PRICE_LEVELS];
-    let mut cb_qtys = [0u64; MAX_PRICE_LEVELS];
+    let mut cb_nt = [0u64; MAX_PRICE_LEVELS];
+    let mut cb_tk = [0u64; MAX_PRICE_LEVELS];
+    let mut cb_cl = [0u64; MAX_PRICE_LEVELS];
     let mut cb_len = 0usize;
     let mut cur = bid_tree.best_head;
     while cur != NONE_LVL && cb_len < MAX_PRICE_LEVELS {
@@ -1957,14 +2104,19 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
         if lvl.price < min_cross_px {
             break;
         }
+        let (nt_q, tk_q, cl_q) = level_qty_breakdown(lvl.head_order_id);
         cb_prices[cb_len] = lvl.price;
-        cb_qtys[cb_len] = lvl.total_qty;
+        cb_nt[cb_len] = nt_q;
+        cb_tk[cb_len] = tk_q;
+        cb_cl[cb_len] = cl_q;
         cb_len += 1;
         cur = lvl.next_worse;
     }
 
     let mut ca_prices = [0u64; MAX_PRICE_LEVELS];
-    let mut ca_qtys = [0u64; MAX_PRICE_LEVELS];
+    let mut ca_nt = [0u64; MAX_PRICE_LEVELS];
+    let mut ca_tk = [0u64; MAX_PRICE_LEVELS];
+    let mut ca_cl = [0u64; MAX_PRICE_LEVELS];
     let mut ca_len = 0usize;
     cur = ask_tree.best_head;
     while cur != NONE_LVL && ca_len < MAX_PRICE_LEVELS {
@@ -1972,8 +2124,11 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
         if lvl.price > max_cross_px {
             break;
         }
+        let (nt_q, tk_q, cl_q) = level_qty_breakdown(lvl.head_order_id);
         ca_prices[ca_len] = lvl.price;
-        ca_qtys[ca_len] = lvl.total_qty;
+        ca_nt[ca_len] = nt_q;
+        ca_tk[ca_len] = tk_q;
+        ca_cl[ca_len] = cl_q;
         ca_len += 1;
         cur = lvl.next_worse;
     }
@@ -2001,13 +2156,19 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
         }
     }
 
-    let mut cum_demand = 0u64;
+    let mut cum_b_nt = 0u64;
+    let mut cum_b_tk = 0u64;
+    let mut cum_b_cl = 0u64;
     let mut k = 0usize;
     while k < cb_len {
-        cum_demand = cum_demand.saturating_add(cb_qtys[k]);
+        cum_b_nt = cum_b_nt.saturating_add(cb_nt[k]);
+        cum_b_tk = cum_b_tk.saturating_add(cb_tk[k]);
+        cum_b_cl = cum_b_cl.saturating_add(cb_cl[k]);
         k += 1;
     }
-    let mut cum_supply = 0u64;
+    let mut cum_a_nt = 0u64;
+    let mut cum_a_tk = 0u64;
+    let mut cum_a_cl = 0u64;
     let mut b_tail = cb_len;
     let mut a_head = 0usize;
 
@@ -2023,22 +2184,29 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
         let p = candidates[ci];
         while b_tail > 0 && cb_prices[b_tail - 1] < p {
             b_tail -= 1;
-            cum_demand = cum_demand.saturating_sub(cb_qtys[b_tail]);
+            cum_b_nt = cum_b_nt.saturating_sub(cb_nt[b_tail]);
+            cum_b_tk = cum_b_tk.saturating_sub(cb_tk[b_tail]);
+            cum_b_cl = cum_b_cl.saturating_sub(cb_cl[b_tail]);
         }
         while a_head < ca_len && ca_prices[a_head] <= p {
-            cum_supply = cum_supply.saturating_add(ca_qtys[a_head]);
+            cum_a_nt = cum_a_nt.saturating_add(ca_nt[a_head]);
+            cum_a_tk = cum_a_tk.saturating_add(ca_tk[a_head]);
+            cum_a_cl = cum_a_cl.saturating_add(ca_cl[a_head]);
             a_head += 1;
         }
-        let vol = cum_demand.min(cum_supply);
+        let eff_demand = cum_b_nt.saturating_add(cum_b_tk.min(cum_a_cl));
+        let eff_supply = cum_a_nt.saturating_add(cum_a_tk.min(cum_b_cl));
+        let non_tk_cap = cum_b_nt.saturating_add(cum_a_nt);
+        let vol = eff_demand.min(eff_supply).min(non_tk_cap);
         if vol > 0 {
-            let imb = cum_demand.abs_diff(cum_supply);
+            let imb = eff_demand.abs_diff(eff_supply);
             if vol > best_vol || (vol == best_vol && imb < best_imbalance) {
                 best_vol = vol;
                 best_imbalance = imb;
                 best_min_price = p;
                 best_max_price = p;
-                best_demand = cum_demand;
-                best_supply = cum_supply;
+                best_demand = eff_demand;
+                best_supply = eff_supply;
             } else if vol == best_vol && imb == best_imbalance {
                 best_max_price = p;
             }
@@ -2064,9 +2232,6 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
         best_min_price + (best_max_price - best_min_price) / 2
     };
 
-    let quote_ledger = storage::get_address(KEY_QUOTE_LEDGER).ok_or(-10)?;
-    let escrow_id = storage::get_address(KEY_ESCROW_ID).ok_or(-10)?;
-
     let matched_vol = with_match_scratch(|ms| -> Result<u64, i32> {
         let b_orders = &mut ms.b_orders;
         let a_orders = &mut ms.a_orders;
@@ -2075,8 +2240,8 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
         let b_fills = &mut ms.b_fills;
         let a_fills = &mut ms.a_fills;
 
-        let b_cnt = load_crossing_cohorts(&bid_tree, clearing_price, best_vol, b_orders, b_lvls);
-        let a_cnt = load_crossing_cohorts(&ask_tree, clearing_price, best_vol, a_orders, a_lvls);
+        let b_cnt = load_crossing_cohorts(&bid_tree, clearing_price, b_orders, b_lvls);
+        let a_cnt = load_crossing_cohorts(&ask_tree, clearing_price, a_orders, a_lvls);
 
         let b_sum = allocate_cohort_fills(b_orders, b_cnt, best_vol, b_fills);
         let a_sum = allocate_cohort_fills(a_orders, a_cnt, best_vol, a_fills);
@@ -2274,6 +2439,16 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
             a_cnt,
             &mut mkt.active_asks,
         );
+
+        let new_primary_oi = total_bid_opened.saturating_sub(total_ask_closed);
+        let sec_vol = mv.saturating_sub(new_primary_oi);
+        if sec_vol > 0 {
+            let sv_key = mkt_sec_vol_key(mkt.market_idx);
+            storage::set_u64(
+                sv_key.as_slice(),
+                storage::get_u64(sv_key.as_slice()).saturating_add(sec_vol),
+            );
+        }
 
         mkt.open_pairs = mkt
             .open_pairs
@@ -2658,9 +2833,14 @@ fn handle_get_policy_snapshot(args: &CalldataReader) -> Result<(), i32> {
         let p_cnt_off = pos;
         pos += 4;
 
+        let mut b_sec = [(0u64, 0u64); 24];
+        let mut a_sec = [(0u64, 0u64); 24];
+
         let mut cur = bid_tree.best_head;
         while cur != NONE_LVL && b_cnt < 24 && pos + 32 <= out.len() {
             let n = bid_tree.node(cur);
+            let (_nt_q, tk_q, cl_q) = level_qty_breakdown(n.head_order_id);
+            b_sec[b_cnt as usize] = (cl_q, tk_q);
             out[pos..pos + 8].copy_from_slice(&n.price.to_be_bytes());
             out[pos + 8..pos + 16].copy_from_slice(&net_return_bps_from_price(n.price).to_be_bytes());
             out[pos + 16..pos + 24].copy_from_slice(&n.total_qty.to_be_bytes());
@@ -2674,6 +2854,8 @@ fn handle_get_policy_snapshot(args: &CalldataReader) -> Result<(), i32> {
         let mut acur = ask_tree.best_head;
         while acur != NONE_LVL && a_cnt < 24 && pos + 32 <= out.len() {
             let n = ask_tree.node(acur);
+            let (_nt_q, tk_q, cl_q) = level_qty_breakdown(n.head_order_id);
+            a_sec[a_cnt as usize] = (cl_q, tk_q);
             out[pos..pos + 8].copy_from_slice(&n.price.to_be_bytes());
             out[pos + 8..pos + 16].copy_from_slice(&net_return_bps_from_price(n.price).to_be_bytes());
             out[pos + 16..pos + 24].copy_from_slice(&n.total_qty.to_be_bytes());
@@ -2689,16 +2871,48 @@ fn handle_get_policy_snapshot(args: &CalldataReader) -> Result<(), i32> {
             let Some(ord) = load_order(p_oid) else {
                 break;
             };
+            let ord_kind = if ord.rem_close_qty > 0 {
+                ORDER_MODE_CLOSE_ONLY
+            } else if ord.is_takeover != 0 {
+                ORDER_MODE_TAKEOVER
+            } else {
+                ORDER_MODE_PRIMARY
+            };
             out[pos..pos + 8].copy_from_slice(&ord.order_id.to_be_bytes());
             out[pos + 8..pos + 28].copy_from_slice(&ord.trader);
             out[pos + 28] = ord.side;
-            out[pos + 29..pos + 32].copy_from_slice(&[0, 0, 0]);
+            out[pos + 29..pos + 32].copy_from_slice(&[ord_kind, 0, 0]);
             out[pos + 32..pos + 40].copy_from_slice(&ord.price_bps.to_be_bytes());
             out[pos + 40..pos + 48].copy_from_slice(&ord.rem_qty.to_be_bytes());
             out[pos + 48..pos + 56].copy_from_slice(&ord.block_number.to_be_bytes());
             pos += 56;
             p_cnt += 1;
             p_oid = ord.next_order_id;
+        }
+
+        // Backward-compatible Secondary & Live-Cat Depth Trailer:
+        // `[bid_close_lots: u64, bid_takeover_lots: u64] * b_cnt`
+        // `[ask_close_lots: u64, ask_takeover_lots: u64] * a_cnt`
+        // `[secondary_matched_lots: u64]`
+        let trailer_bytes = 16 * ((b_cnt as usize) + (a_cnt as usize)) + 8;
+        if pos + trailer_bytes <= out.len() {
+            let mut bi = 0usize;
+            while bi < (b_cnt as usize) {
+                out[pos..pos + 8].copy_from_slice(&b_sec[bi].0.to_be_bytes());
+                out[pos + 8..pos + 16].copy_from_slice(&b_sec[bi].1.to_be_bytes());
+                pos += 16;
+                bi += 1;
+            }
+            let mut ai = 0usize;
+            while ai < (a_cnt as usize) {
+                out[pos..pos + 8].copy_from_slice(&a_sec[ai].0.to_be_bytes());
+                out[pos + 8..pos + 16].copy_from_slice(&a_sec[ai].1.to_be_bytes());
+                pos += 16;
+                ai += 1;
+            }
+            let sec_vol = storage::get_u64(mkt_sec_vol_key(mkt.market_idx).as_slice());
+            out[pos..pos + 8].copy_from_slice(&sec_vol.to_be_bytes());
+            pos += 8;
         }
 
         out[b_cnt_off..b_cnt_off + 2].copy_from_slice(&b_cnt.to_be_bytes());
@@ -2769,7 +2983,7 @@ fn handle_get_account_portfolio(args: &CalldataReader) -> Result<(), i32> {
                     out[pos + 32..pos + 40].copy_from_slice(&ord.order_id.to_be_bytes());
                     out[pos + 40] = ord.side;
                     out[pos + 41] = ord.status;
-                    out[pos + 42..pos + 48].copy_from_slice(&[0; 6]);
+                    out[pos + 42..pos + 48].copy_from_slice(&[ord.is_takeover, 0, 0, 0, 0, 0]);
                     out[pos + 48..pos + 56].copy_from_slice(&ord.price_bps.to_be_bytes());
                     out[pos + 56..pos + 64].copy_from_slice(&ord.orig_qty.to_be_bytes());
                     out[pos + 64..pos + 72].copy_from_slice(&ord.rem_qty.to_be_bytes());
@@ -3113,6 +3327,143 @@ mod tests {
             25_000_000 - 9_200_000 + 3_000_000 + 2_700_000
         );
         assert_eq!(bal(REINSURER_DESK), 25_000_000 - 3_000_000 + 1_800_000);
+        let lr_cd = CallEncoder::<16>::new(selector("lockedReserveUnits()"));
+        let lr_res = mock::transact_as(FARMER_BUYER, INS_EXCH, lr_cd.as_slice()).unwrap();
+        assert_eq!(read_u64_be(&lr_res, 24), 0);
+    }
+
+    #[test]
+    fn test_live_cat_post_cutoff_secondary_assignment_and_reinsurance_takeover() {
+        const DISTRESSED_CAT_FUND: [u8; 20] = [0xD4; 20];
+
+        mock::reset();
+        mock::set_self_address(INS_EXCH);
+        mock::register_hps(REG_ADDR, mock_registry);
+        mock::register_hps(HFS_REG, mock_hfs_reg);
+        mock::register_hps(QUOTE_LED, mock_ledger);
+        mock::register_hps_with_code_hash(ORACLE_ADDR, ORACLE_CODE_HASH, mock_oracle);
+        mock::register_hps(INS_EXCH, dispatch_calldata);
+
+        mint(ESCROW_ID, 300_000_000);
+        mock::set_block_number(10);
+        let init_cd = CallEncoder::<160>::new(selector(
+            "initialize(address,address,address,address)",
+        ))
+        .push_address(&REG_ADDR)
+        .push_address(&HFS_REG)
+        .push_address(&QUOTE_LED)
+        .push_address(&ESCROW_ID);
+        mock::transact_as(ESCROW_ID, INS_EXCH, init_cd.as_slice()).unwrap();
+
+        let claim_cd = CallEncoder::<16>::new(selector("claimDemoTreasury()"));
+        for u in [FARMER_BUYER, INSURER_SYNDICATE, REINSURER_DESK, DISTRESSED_CAT_FUND] {
+            mock::transact_as(u, INS_EXCH, claim_cd.as_slice()).unwrap();
+        }
+
+        let peril_id = keccak256(b"FLORIDA_HURRICANE_CATBOND_LIVECAT_SECONDARY");
+        set_mock_peril(ORACLE_STATUS_ACTIVE, 1_000, 40, 80, 2, 0);
+
+        let list_cd = CallEncoder::<96>::new(selector("listPolicyMarket(bytes32,address)"))
+            .push_bytes32(&peril_id)
+            .push_address(&ORACLE_ADDR);
+        mock::transact_as(INSURER_SYNDICATE, INS_EXCH, list_cd.as_slice()).unwrap();
+
+        // Block 12 (< cutoff 40):
+        // Insurer offers 1,500 primary lots @ 10.00%, Farmer buys 1,000 primary lots @ 10.00%
+        // -> 1,000 lots match in Block 13, leaving 500 unfilled primary Ask lots resting on the book!
+        mock::set_block_number(12);
+        let uw_cd = CallEncoder::<128>::new(selector("underwritePolicy(bytes32,uint64,uint64)"))
+            .push_bytes32(&peril_id)
+            .push_u64(1_000)
+            .push_u64(1_500);
+        mock::transact_as(INSURER_SYNDICATE, INS_EXCH, uw_cd.as_slice()).unwrap();
+
+        let buy_cd = CallEncoder::<128>::new(selector("buyPolicyCoverage(bytes32,uint64,uint64)"))
+            .push_bytes32(&peril_id)
+            .push_u64(1_000)
+            .push_u64(1_000);
+        mock::transact_as(FARMER_BUYER, INS_EXCH, buy_cd.as_slice()).unwrap();
+
+        mock::set_block_number(13);
+        let m_cd = CallEncoder::<64>::new(selector("matchPolicyMarket(bytes32)"))
+            .push_bytes32(&peril_id);
+        let mv1 = read_u64_be(&mock::transact_as(INSURER_SYNDICATE, INS_EXCH, m_cd.as_slice()).unwrap(), 24);
+        assert_eq!(mv1, 1_000);
+        // Insurer paid 1,500 * 9,000 = 13,500,000 units ($1,350.00): 9,000,000 matched + 4,500,000 resting!
+        assert_eq!(bal(INSURER_SYNDICATE), 25_000_000 - 13_500_000);
+
+        // Block 42 (>= cutoff 40, < end 80): Hurricane enters Florida Straits (Hazard jumps to 40.00%)!
+        mock::set_block_number(42);
+        set_mock_peril(ORACLE_STATUS_ACTIVE, 4_000, 40, 80, 2, 0);
+
+        // 1. Primary orders MUST reject after cutoff!
+        assert_eq!(
+            mock::transact_as(DISTRESSED_CAT_FUND, INS_EXCH, buy_cd.as_slice()),
+            Err(ERR_TRADING_CUTOFF_PASSED)
+        );
+
+        // 2. Two fresh non-holders (`buySecondaryPolicy` x `underwriteReinsurance`) trying to mint new OI
+        //    MUST NOT match against each other AND the stale 500-lot pre-cutoff primary Ask MUST auto-refund!
+        let sec_buy_try = CallEncoder::<128>::new(selector("buySecondaryPolicy(bytes32,uint64,uint64)"))
+            .push_bytes32(&peril_id)
+            .push_u64(4_000)
+            .push_u64(200);
+        mock::transact_as(DISTRESSED_CAT_FUND, INS_EXCH, sec_buy_try.as_slice()).unwrap();
+
+        let sec_uw_try = CallEncoder::<128>::new(selector("underwriteReinsurance(bytes32,uint64,uint64)"))
+            .push_bytes32(&peril_id)
+            .push_u64(4_000)
+            .push_u64(300);
+        mock::transact_as(REINSURER_DESK, INS_EXCH, sec_uw_try.as_slice()).unwrap();
+
+        mock::set_block_number(43);
+        let mv_zero = read_u64_be(&mock::transact_as(INSURER_SYNDICATE, INS_EXCH, m_cd.as_slice()).unwrap(), 24);
+        assert_eq!(mv_zero, 0); // Zero new OI minted!
+        // Insurer's 500-lot pre-cutoff primary offer ($450.00 = 4,500,000 units) was automatically refunded!
+        assert_eq!(bal(INSURER_SYNDICATE), 25_000_000 - 9_000_000);
+
+        // 3. Now Farmer assigns 200 lots (`assignPolicy` @ 40.00%, $0 extra cash) AND Insurer cedes
+        //    300 lots (`buyReinsurance` @ 40.00%, $0 extra cash)!
+        let bal_farmer_pre = bal(FARMER_BUYER);
+        let assign_cd = CallEncoder::<128>::new(selector("assignPolicy(bytes32,uint64,uint64)"))
+            .push_bytes32(&peril_id)
+            .push_u64(4_000)
+            .push_u64(200);
+        mock::transact_as(FARMER_BUYER, INS_EXCH, assign_cd.as_slice()).unwrap();
+        assert_eq!(bal(FARMER_BUYER), bal_farmer_pre); // $0.00 extra cash deducted!
+
+        let bal_ins_pre = bal(INSURER_SYNDICATE);
+        let cede_cd = CallEncoder::<128>::new(selector("buyReinsurance(bytes32,uint64,uint64)"))
+            .push_bytes32(&peril_id)
+            .push_u64(4_000)
+            .push_u64(300);
+        mock::transact_as(INSURER_SYNDICATE, INS_EXCH, cede_cd.as_slice()).unwrap();
+        assert_eq!(bal(INSURER_SYNDICATE), bal_ins_pre); // $0.00 extra cash deducted!
+
+        // Block 44: Clear Live-Cat secondary batch -> all 200 assigned lots + 300 ceded lots (= 500 lots)
+        // transfer cleanly to DISTRESSED_CAT_FUND (200 Long) and REINSURER_DESK (300 Short) with ΔOI = 0!
+        mock::set_block_number(44);
+        let mv_sec = read_u64_be(&mock::transact_as(INSURER_SYNDICATE, INS_EXCH, m_cd.as_slice()).unwrap(), 24);
+        assert_eq!(mv_sec, 500);
+        // Farmer received 200 * 4,000 = 800,000 ($80.00 — locking in 4x his $0.10/lot entry cost on 200 lots!)
+        assert_eq!(bal(FARMER_BUYER), bal_farmer_pre + 800_000);
+        // Insurer received 300 * 6,000 = 1,800,000 ($180.00 released reserve)
+        assert_eq!(bal(INSURER_SYNDICATE), bal_ins_pre + 1_800_000);
+        // Open interest strictly unchanged (`1,000` lots)!
+        assert_eq!(load_market(1).unwrap().open_pairs, 1_000);
+        assert_eq!(storage::get_u64(mkt_sec_vol_key(1).as_slice()), 500);
+
+        // Block 82: Storm settles at 70.00% Linear Ramp payout (`7,000` bps)!
+        // Longs: Farmer (800 lots -> $560) + DistressedCatFund (200 lots -> $140)
+        // Shorts: Insurer (700 lots -> $210) + ReinsurerDesk (300 lots -> $90)
+        // Total = $1,000.0000, lockedReserveUnits == 0!
+        mock::set_block_number(82);
+        set_mock_peril(ORACLE_STATUS_FINALIZED, 7_000, 40, 80, 2, 7_000);
+        let set_cd = CallEncoder::<64>::new(selector("settlePolicyMarket(bytes32)"))
+            .push_bytes32(&peril_id);
+        let paid_res = mock::transact_as(FARMER_BUYER, INS_EXCH, set_cd.as_slice()).unwrap();
+        assert_eq!(read_u64_be(&paid_res, 24), 10_000_000);
+
         let lr_cd = CallEncoder::<16>::new(selector("lockedReserveUnits()"));
         let lr_res = mock::transact_as(FARMER_BUYER, INS_EXCH, lr_cd.as_slice()).unwrap();
         assert_eq!(read_u64_be(&lr_res, 24), 0);
