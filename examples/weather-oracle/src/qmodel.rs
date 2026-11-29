@@ -7,7 +7,7 @@
 //! 4. 10-Year (`2015–2024`) ERA5-Ocean Coastal Storm-Wave & Cyclone Surge Archive (`m`)
 //!
 //! Includes `ExternalRegimePrior` plug-in hooks for Copernicus `ECMWF-SEAS5` seasonal ensembles and
-//! licensed institutional forward climate-geosphere feeds (e.g., AbsoluteClimo `G๏TCHA™` / `Clim๏Cats™`),
+//! authorized institutional forward climate-geosphere feeds,
 //! strictly separated from BFT physical post-event claim settlement.
 
 use crate::compute_parametric_payout_bps;
@@ -27,7 +27,7 @@ pub const DOMAIN_COASTAL_SURGE: u8 = 5;
 
 pub const REGIME_SRC_NONE: u8 = 0;
 pub const REGIME_SRC_ECMWF_SEAS5: u8 = 1;
-pub const REGIME_SRC_ABSOLUTECLIMO_GOTCHA: u8 = 2;
+pub const REGIME_SRC_LICENSED_ENSEMBLE: u8 = 2;
 pub const REGIME_SRC_EXTERNAL_CAT_MODEL: u8 = 3;
 
 #[derive(Clone, Copy)]
@@ -672,7 +672,7 @@ fn evaluate_seismic_actuarial_model(
         etas_amp_bps = etas_amp_bps.clamp(10_000, 35_000);
     }
 
-    // Apply optional External Forward Regime Prior (e.g. licensed AbsoluteClimo G๏TCHA 60-mo geosphere stress!)
+    // Apply optional External Forward Regime Prior (e.g. authorized multi-year geosphere stress feed)
     let active_prior = regime_prior.source_kind != REGIME_SRC_NONE
         && current_block <= regime_prior.valid_until_block;
     let reg_scale_bps = if active_prior {
@@ -907,7 +907,7 @@ pub fn evaluate_onchain_actuarial_model_with_regime(
         }
     };
 
-    // Apply External Forward Regime Prior (`ECMWF-SEAS5` Open Seasonal Ensemble or Plug-in `AbsoluteClimo G๏TCHA`)
+    // Apply External Forward Regime Prior (`ECMWF-SEAS5` Open Seasonal Ensemble or Authorized Institutional Feed)
     let active_prior = regime_prior.source_kind != REGIME_SRC_NONE
         && current_block <= regime_prior.valid_until_block;
     let reg_scale_bps = if active_prior {
@@ -1042,7 +1042,7 @@ pub fn evaluate_onchain_actuarial_model_with_regime(
     // Horizon-Aware Bayesian Shrinkage:
     // Short horizon (<= 72h): ~82% live 5-agency NWP + ~18% Climatology/Regime.
     // Beyond 72h -> 30d+ Seasonal Cat Bonds: deterministic NWP skill decays smoothly to 12%,
-    // shifting 88% weight onto Seasonal Climatology + External Regime Prior (`SEAS5` / `G๏TCHA`)!
+    // shifting 88% weight onto Seasonal Climatology + External Regime Prior (`ECMWF-SEAS5` / Institutional)!
     const BLOCKS_PER_14D: u64 = 302_400;
     let w_nwp_bps: u64 = if n == 0 {
         0

@@ -812,7 +812,7 @@ fn handle_get_reporter_bond(args: &CalldataReader) -> Result<(), i32> {
 }
 
 /// Admin-gated registration for external forward-regime catastrophe model providers
-/// (`source_kind`: `1` = Open `ECMWF-SEAS5`, `2` = Licensed `AbsoluteClimo G๏TCHA / Clim๏Cats`,
+/// (`source_kind`: `1` = Open `ECMWF-SEAS5`, `2` = Authorized External Climate Ensemble,
 /// `3` = Institutional Reinsurer Cat-Model; `0` = revoke).
 fn handle_authorize_regime_provider(args: &CalldataReader) -> Result<(), i32> {
     let (registry, caller) = ensure_initialized_and_valid_caller()?;
@@ -1362,7 +1362,7 @@ fn handle_submit_station_telemetry(args: &CalldataReader) -> Result<(), i32> {
 /// Plug-in ready for:
 ///  - `source_kind = 1`: Open Copernicus/ECMWF `SEAS5` 51-member seasonal ensemble (bonded panel reporters
 ///    or authorized regime providers)
-///  - `source_kind = 2`: Licensed `AbsoluteClimo G๏TCHA™ / Clim๏Cats™` enterprise feed (authorized provider)
+///  - `source_kind = 2`: Authorized External Climate Ensemble feed (authorized provider)
 ///  - `source_kind = 3`: Institutional Cat-Model Syndicate feed (authorized provider)
 ///
 /// Strictly separated from post-event `submitFinalMeasurement` / `finalizePeril` claim settlement!
@@ -2400,7 +2400,7 @@ mod tests {
         assert_eq!(q_flood.peril_domain, qmodel::DOMAIN_RIVER_FLOOD);
         assert!(q_flood.wang_technical_bps > 1_500);
 
-        // 3. External Forward-Regime Prior Contract Flow (`ECMWF-SEAS5` + Authorized `AbsoluteClimo G๏TCHA`)
+        // 3. External Forward-Regime Prior Contract Flow (`ECMWF-SEAS5` + Authorized Institutional Ensemble)
         mock::reset();
         mock::set_self_address(ORACLE_ADDR);
         mock::register_hps(REG_ADDR, mock_registry);
@@ -2486,13 +2486,13 @@ mod tests {
         let seas5_wang = read_u64(&r_seas5, 24);
         assert!(seas5_wang > base_seasonal_wang);
 
-        // Admin (`ESCROW_ID`) authorizes `OUTSIDER` as a licensed `AbsoluteClimo G๏TCHA / Clim๏Cats` feed (`tier = 2`)!
+        // Admin (`ESCROW_ID`) authorizes `OUTSIDER` as an external institutional climate ensemble feed (`tier = 2`)!
         let auth_cd = CallEncoder::<96>::new(selector("authorizeRegimeProvider(address,uint64)"))
             .push_address(&OUTSIDER)
             .push_u64(2);
         mock::transact_as(ESCROW_ID, ORACLE_ADDR, auth_cd.as_slice()).unwrap();
 
-        let gotcha_prior = CallEncoder::<256>::new(selector(
+        let ext_prior = CallEncoder::<256>::new(selector(
             "submitRegimePrior(bytes32,uint64,uint64,uint64,uint64,uint64,bytes32)",
         ))
         .push_bytes32(&seasonal_pid)
@@ -2500,11 +2500,11 @@ mod tests {
         .push_u64(14_000) // 1.40x volatility
         .push_u64(1_600)  // +1600 bps tail stress
         .push_u64(900_000)
-        .push_u64(2)      // 2 = AbsoluteClimo G๏TCHA / Clim๏Cats
+        .push_u64(2)      // 2 = Authorized External Climate Ensemble
         .push_bytes32(&[0xAC; 32]);
-        let r_gotcha = mock::transact_as(OUTSIDER, ORACLE_ADDR, gotcha_prior.as_slice()).unwrap();
-        let gotcha_wang = read_u64(&r_gotcha, 24);
-        assert!(gotcha_wang > seas5_wang);
+        let r_ext = mock::transact_as(OUTSIDER, ORACLE_ADDR, ext_prior.as_slice()).unwrap();
+        let ext_wang = read_u64(&r_ext, 24);
+        assert!(ext_wang > seas5_wang);
 
         let ap2 = mock::transact_as(
             OUTSIDER,
@@ -2514,6 +2514,6 @@ mod tests {
                 .as_slice(),
         )
         .unwrap();
-        assert_eq!(ap2[64 + 96], 2); // Active source_kind == 2 (AbsoluteClimo G๏TCHA)
+        assert_eq!(ap2[64 + 96], 2); // Active source_kind == 2 (Authorized External Climate Ensemble)
     }
 }
