@@ -9,7 +9,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP G ═══════════════════════════════
     // 24: Belgium
     NationSquad {
-        id: 24, group: 6, code: pack_bytes("BEL"), name: pack_bytes("Belgium"), fifa_elo: 1930,
+        id: 24, group: 6, code: pack_bytes("BEL"), name: pack_bytes("Belgium"), world_elo: 1930,
         coach: CoachBlueprint { name: pack_bytes("Rudy Garsia"), pref_formation: FORM_433, tactical_acumen: 83, pragmatism: 76, base_aggression: 75, pressing_pref: 74, directness_pref: 56, game_management: 80 },
         players: [
             p!("Koen Kasteeelz", POS_GK, 0, ROLE_SWEEPER_KEEPER, 84, [0,5,1,0,3,6,6], 197, 86, 34, FOOT_LEFT, 0),
@@ -34,7 +34,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 25: Egypt
     NationSquad {
-        id: 25, group: 6, code: pack_bytes("EGY"), name: pack_bytes("Egypt"), fifa_elo: 1760,
+        id: 25, group: 6, code: pack_bytes("EGY"), name: pack_bytes("Egypt"), world_elo: 1760,
         coach: CoachBlueprint { name: pack_bytes("Hossamm Hassann"), pref_formation: FORM_433, tactical_acumen: 77, pragmatism: 82, base_aggression: 84, pressing_pref: 68, directness_pref: 72, game_management: 79 },
         players: [
             p!("Mohamed El-Shennawy", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 78, [0,1,0,0,3,5,7], 191, 86, 37, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -59,7 +59,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 26: IR Iran
     NationSquad {
-        id: 26, group: 6, code: pack_bytes("IRN"), name: pack_bytes("IR Iran"), fifa_elo: 1815,
+        id: 26, group: 6, code: pack_bytes("IRN"), name: pack_bytes("IR Iran"), world_elo: 1815,
         coach: CoachBlueprint { name: pack_bytes("Ameer Ghalenoy"), pref_formation: FORM_442, tactical_acumen: 79, pragmatism: 86, base_aggression: 78, pressing_pref: 66, directness_pref: 72, game_management: 83 },
         players: [
             p!("Alirezah Beiranvandd", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 77, [0,4,0,0,3,6,6], 194, 86, 33, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -84,7 +84,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 27: New Zealand
     NationSquad {
-        id: 27, group: 6, code: pack_bytes("NZL"), name: pack_bytes("New Zealand"), fifa_elo: 1615,
+        id: 27, group: 6, code: pack_bytes("NZL"), name: pack_bytes("New Zealand"), world_elo: 1615,
         coach: CoachBlueprint { name: pack_bytes("Daren Bazeley"), pref_formation: FORM_4231, tactical_acumen: 73, pragmatism: 82, base_aggression: 71, pressing_pref: 65, directness_pref: 74, game_management: 75 },
         players: [
             p!("Maxx Krokombe", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 71, [0,0,0,0,1,4,3], 192, 86, 32, FOOT_RIGHT, 0),
@@ -111,7 +111,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP H ═══════════════════════════════
     // 28: Spain
     NationSquad {
-        id: 28, group: 7, code: pack_bytes("ESP"), name: pack_bytes("Spain"), fifa_elo: 2135,
+        id: 28, group: 7, code: pack_bytes("ESP"), name: pack_bytes("Spain"), world_elo: 2135,
         coach: CoachBlueprint { name: pack_bytes("Luis de la Fwentay"), pref_formation: FORM_433, tactical_acumen: 93, pragmatism: 80, base_aggression: 79, pressing_pref: 86, directness_pref: 36, game_management: 91 },
         players: [
             p!("Unay Symon", POS_GK, 0, ROLE_SWEEPER_KEEPER, 85, [0,7,3,0,5,4,7], 190, 88, 29, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -136,7 +136,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 29: Cabo Verde
     NationSquad {
-        id: 29, group: 7, code: pack_bytes("CPV"), name: pack_bytes("Cabo Verde"), fifa_elo: 1655,
+        id: 29, group: 7, code: pack_bytes("CPV"), name: pack_bytes("Cabo Verde"), world_elo: 1655,
         coach: CoachBlueprint { name: pack_bytes("Bubistah"), pref_formation: FORM_433, tactical_acumen: 77, pragmatism: 82, base_aggression: 72, pressing_pref: 68, directness_pref: 66, game_management: 78 },
         players: [
             p!("Brunu Varelah", POS_GK, 0, ROLE_SWEEPER_KEEPER, 75, [0,3,1,0,4,3,4], 191, 83, 31, FOOT_RIGHT, 0),
@@ -161,7 +161,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 30: Saudi Arabia
     NationSquad {
-        id: 30, group: 7, code: pack_bytes("KSA"), name: pack_bytes("Saudi Arabia"), fifa_elo: 1665,
+        id: 30, group: 7, code: pack_bytes("KSA"), name: pack_bytes("Saudi Arabia"), world_elo: 1665,
         coach: CoachBlueprint { name: pack_bytes("Giorgos Donys"), pref_formation: FORM_433, tactical_acumen: 78, pragmatism: 80, base_aggression: 74, pressing_pref: 72, directness_pref: 56, game_management: 79 },
         players: [
             p!("Mohammed Al-Owayz", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 75, [0,0,0,0,4,2,7], 187, 79, 34, FOOT_LEFT, TRAIT_CLUTCH_BIG_GAME),
@@ -186,7 +186,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 31: Uruguay
     NationSquad {
-        id: 31, group: 7, code: pack_bytes("URU"), name: pack_bytes("Uruguay"), fifa_elo: 1975,
+        id: 31, group: 7, code: pack_bytes("URU"), name: pack_bytes("Uruguay"), world_elo: 1975,
         coach: CoachBlueprint { name: pack_bytes("Marchelo Bielza"), pref_formation: FORM_433, tactical_acumen: 90, pragmatism: 32, base_aggression: 92, pressing_pref: 95, directness_pref: 74, game_management: 68 },
         players: [
             p!("Serjio Rochett", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 81, [0,2,0,0,3,4,6], 190, 84, 33, FOOT_RIGHT, 0),
@@ -213,7 +213,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP I ═══════════════════════════════
     // 32: France
     NationSquad {
-        id: 32, group: 8, code: pack_bytes("FRA"), name: pack_bytes("France"), fifa_elo: 2095,
+        id: 32, group: 8, code: pack_bytes("FRA"), name: pack_bytes("France"), world_elo: 2095,
         coach: CoachBlueprint { name: pack_bytes("Didier Deshamp"), pref_formation: FORM_433, tactical_acumen: 89, pragmatism: 92, base_aggression: 72, pressing_pref: 70, directness_pref: 66, game_management: 94 },
         players: [
             p!("Mayk Maignann", POS_GK, 0, ROLE_SWEEPER_KEEPER, 88, [0,10,4,0,7,6,9], 191, 89, 30, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -238,7 +238,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 33: Senegal
     NationSquad {
-        id: 33, group: 8, code: pack_bytes("SEN"), name: pack_bytes("Senegal"), fifa_elo: 1835,
+        id: 33, group: 8, code: pack_bytes("SEN"), name: pack_bytes("Senegal"), world_elo: 1835,
         coach: CoachBlueprint { name: pack_bytes("Aliu Sissay"), pref_formation: FORM_433, tactical_acumen: 80, pragmatism: 85, base_aggression: 78, pressing_pref: 72, directness_pref: 66, game_management: 83 },
         players: [
             p!("Edouardd Mendy", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 80, [0,2,0,0,3,6,5], 194, 86, 34, FOOT_RIGHT, 0),
@@ -263,7 +263,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 34: Iraq
     NationSquad {
-        id: 34, group: 8, code: pack_bytes("IRQ"), name: pack_bytes("Iraq"), fifa_elo: 1640,
+        id: 34, group: 8, code: pack_bytes("IRQ"), name: pack_bytes("Iraq"), world_elo: 1640,
         coach: CoachBlueprint { name: pack_bytes("Grayam Arnoldd"), pref_formation: FORM_4231, tactical_acumen: 77, pragmatism: 86, base_aggression: 79, pressing_pref: 68, directness_pref: 75, game_management: 80 },
         players: [
             p!("Jalall Hassann", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 72, [0,0,0,0,1,4,5], 188, 85, 35, FOOT_RIGHT, 0),
@@ -288,7 +288,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 35: Norway
     NationSquad {
-        id: 35, group: 8, code: pack_bytes("NOR"), name: pack_bytes("Norway"), fifa_elo: 1855,
+        id: 35, group: 8, code: pack_bytes("NOR"), name: pack_bytes("Norway"), world_elo: 1855,
         coach: CoachBlueprint { name: pack_bytes("Stale Solbaken"), pref_formation: FORM_433, tactical_acumen: 81, pragmatism: 77, base_aggression: 76, pressing_pref: 75, directness_pref: 66, game_management: 78 },
         players: [
             p!("Orjann Nylandd", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 78, [0,2,0,0,3,3,5], 192, 86, 35, FOOT_RIGHT, 0),
@@ -315,7 +315,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP J ═══════════════════════════════
     // 36: Argentina
     NationSquad {
-        id: 36, group: 9, code: pack_bytes("ARG"), name: pack_bytes("Argentina"), fifa_elo: 2140,
+        id: 36, group: 9, code: pack_bytes("ARG"), name: pack_bytes("Argentina"), world_elo: 2140,
         coach: CoachBlueprint { name: pack_bytes("Lyonel Skaloni"), pref_formation: FORM_433, tactical_acumen: 94, pragmatism: 90, base_aggression: 80, pressing_pref: 81, directness_pref: 45, game_management: 95 },
         players: [
             p!("Emilianu Martines", POS_GK, 0, ROLE_SWEEPER_KEEPER, 88, [0,7,3,0,5,8,12], 195, 88, 33, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -340,7 +340,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 37: Algeria
     NationSquad {
-        id: 37, group: 9, code: pack_bytes("ALG"), name: pack_bytes("Algeria"), fifa_elo: 1750,
+        id: 37, group: 9, code: pack_bytes("ALG"), name: pack_bytes("Algeria"), world_elo: 1750,
         coach: CoachBlueprint { name: pack_bytes("Vladymir Petkovik"), pref_formation: FORM_4231, tactical_acumen: 81, pragmatism: 80, base_aggression: 74, pressing_pref: 71, directness_pref: 58, game_management: 81 },
         players: [
             p!("Antoni Mandreah", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 75, [0,1,0,0,3,2,3], 186, 80, 29, FOOT_RIGHT, 0),
@@ -365,7 +365,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 38: Austria
     NationSquad {
-        id: 38, group: 9, code: pack_bytes("AUT"), name: pack_bytes("Austria"), fifa_elo: 1885,
+        id: 38, group: 9, code: pack_bytes("AUT"), name: pack_bytes("Austria"), world_elo: 1885,
         coach: CoachBlueprint { name: pack_bytes("Ralf Rangnik"), pref_formation: FORM_4231, tactical_acumen: 89, pragmatism: 68, base_aggression: 88, pressing_pref: 94, directness_pref: 68, game_management: 81 },
         players: [
             p!("Patrikk Pents", POS_GK, 0, ROLE_SWEEPER_KEEPER, 78, [0,6,2,0,4,1,5], 186, 80, 29, FOOT_LEFT, 0),
@@ -390,7 +390,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 39: Jordan
     NationSquad {
-        id: 39, group: 9, code: pack_bytes("JOR"), name: pack_bytes("Jordan"), fifa_elo: 1650,
+        id: 39, group: 9, code: pack_bytes("JOR"), name: pack_bytes("Jordan"), world_elo: 1650,
         coach: CoachBlueprint { name: pack_bytes("Jamall Sellamy"), pref_formation: FORM_3421, tactical_acumen: 77, pragmatism: 86, base_aggression: 75, pressing_pref: 66, directness_pref: 78, game_management: 80 },
         players: [
             p!("Yazeedd Abulailah", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 73, [0,0,0,0,2,4,4], 190, 84, 33, FOOT_RIGHT, 0),
@@ -417,7 +417,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP K ═══════════════════════════════
     // 40: Portugal
     NationSquad {
-        id: 40, group: 10, code: pack_bytes("POR"), name: pack_bytes("Portugal"), fifa_elo: 2040,
+        id: 40, group: 10, code: pack_bytes("POR"), name: pack_bytes("Portugal"), world_elo: 2040,
         coach: CoachBlueprint { name: pack_bytes("Robertu Martines"), pref_formation: FORM_433, tactical_acumen: 84, pragmatism: 74, base_aggression: 76, pressing_pref: 78, directness_pref: 46, game_management: 80 },
         players: [
             p!("Diogu Kosta", POS_GK, 0, ROLE_SWEEPER_KEEPER, 86, [0,9,3,0,5,5,8], 186, 82, 26, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -442,7 +442,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 41: Congo DR
     NationSquad {
-        id: 41, group: 10, code: pack_bytes("COD"), name: pack_bytes("Congo DR"), fifa_elo: 1695,
+        id: 41, group: 10, code: pack_bytes("COD"), name: pack_bytes("Congo DR"), world_elo: 1695,
         coach: CoachBlueprint { name: pack_bytes("Sebastyen Desabray"), pref_formation: FORM_4231, tactical_acumen: 78, pragmatism: 84, base_aggression: 77, pressing_pref: 70, directness_pref: 70, game_management: 80 },
         players: [
             p!("Dimitry Bertaudd", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 73, [0,1,0,0,4,1,2], 180, 77, 28, FOOT_RIGHT, 0),
@@ -467,7 +467,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 42: Uzbekistan
     NationSquad {
-        id: 42, group: 10, code: pack_bytes("UZB"), name: pack_bytes("Uzbekistan"), fifa_elo: 1715,
+        id: 42, group: 10, code: pack_bytes("UZB"), name: pack_bytes("Uzbekistan"), world_elo: 1715,
         coach: CoachBlueprint { name: pack_bytes("Fabyo Kannavaro"), pref_formation: FORM_3421, tactical_acumen: 79, pragmatism: 87, base_aggression: 76, pressing_pref: 67, directness_pref: 68, game_management: 83 },
         players: [
             p!("Utkir Yusupoff", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 74, [0,0,0,0,2,3,5], 187, 82, 35, FOOT_RIGHT, 0),
@@ -492,7 +492,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 43: Colombia
     NationSquad {
-        id: 43, group: 10, code: pack_bytes("COL"), name: pack_bytes("Colombia"), fifa_elo: 1995,
+        id: 43, group: 10, code: pack_bytes("COL"), name: pack_bytes("Colombia"), world_elo: 1995,
         coach: CoachBlueprint { name: pack_bytes("Nestor Lorenso"), pref_formation: FORM_4231, tactical_acumen: 87, pragmatism: 82, base_aggression: 81, pressing_pref: 78, directness_pref: 58, game_management: 86 },
         players: [
             p!("Kamilo Vargaz", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 81, [0,2,0,0,4,2,8], 185, 81, 37, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -519,7 +519,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP L ═══════════════════════════════
     // 44: England
     NationSquad {
-        id: 44, group: 11, code: pack_bytes("ENG"), name: pack_bytes("England"), fifa_elo: 2065,
+        id: 44, group: 11, code: pack_bytes("ENG"), name: pack_bytes("England"), world_elo: 2065,
         coach: CoachBlueprint { name: pack_bytes("Tomas Tukhel"), pref_formation: FORM_4231, tactical_acumen: 93, pragmatism: 88, base_aggression: 75, pressing_pref: 82, directness_pref: 48, game_management: 91 },
         players: [
             p!("Jordann Pikford", POS_GK, 0, ROLE_SWEEPER_KEEPER, 84, [0,10,3,0,5,3,8], 185, 77, 32, FOOT_LEFT, TRAIT_CLUTCH_BIG_GAME),
@@ -544,7 +544,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 45: Croatia
     NationSquad {
-        id: 45, group: 11, code: pack_bytes("CRO"), name: pack_bytes("Croatia"), fifa_elo: 1890,
+        id: 45, group: 11, code: pack_bytes("CRO"), name: pack_bytes("Croatia"), world_elo: 1890,
         coach: CoachBlueprint { name: pack_bytes("Zlatku Dalik"), pref_formation: FORM_433, tactical_acumen: 86, pragmatism: 88, base_aggression: 70, pressing_pref: 66, directness_pref: 42, game_management: 92 },
         players: [
             p!("Dominikk Livakovik", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 83, [0,2,0,0,5,2,10], 188, 81, 31, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -569,7 +569,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 46: Ghana
     NationSquad {
-        id: 46, group: 11, code: pack_bytes("GHA"), name: pack_bytes("Ghana"), fifa_elo: 1710,
+        id: 46, group: 11, code: pack_bytes("GHA"), name: pack_bytes("Ghana"), world_elo: 1710,
         coach: CoachBlueprint { name: pack_bytes("Ottu Addu"), pref_formation: FORM_4231, tactical_acumen: 76, pragmatism: 77, base_aggression: 76, pressing_pref: 72, directness_pref: 64, game_management: 74 },
         players: [
             p!("Lawrens Ati-Zigy", POS_GK, 0, ROLE_SWEEPER_KEEPER, 75, [0,2,1,0,5,2,2], 188, 84, 29, FOOT_RIGHT, 0),
@@ -594,7 +594,7 @@ pub static TEAMS_GROUPS_GL: [NationSquad; 24] = [
     },
     // 47: Panama
     NationSquad {
-        id: 47, group: 11, code: pack_bytes("PAN"), name: pack_bytes("Panama"), fifa_elo: 1735,
+        id: 47, group: 11, code: pack_bytes("PAN"), name: pack_bytes("Panama"), world_elo: 1735,
         coach: CoachBlueprint { name: pack_bytes("Tomas Kristiansenn"), pref_formation: FORM_3421, tactical_acumen: 82, pragmatism: 84, base_aggression: 75, pressing_pref: 72, directness_pref: 58, game_management: 82 },
         players: [
             p!("Orlandoh Moskerah", POS_GK, 0, ROLE_SWEEPER_KEEPER, 75, [0,3,0,0,3,4,4], 191, 84, 31, FOOT_RIGHT, 0),

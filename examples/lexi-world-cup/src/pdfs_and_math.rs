@@ -215,6 +215,7 @@ pub fn hypot_i32(dx: i32, dy: i32) -> i32 {
 /// Natural logarithm `ln(x_q16)` in `Q16.16` for `x_q16 > 0`.
 /// Normalizes `x = 2^k * m` with `m ∈ [1.0, 2.0)` (`[65536, 131072)`) and evaluates
 /// the high-accuracy Padé/atanh series `ln(m) = 2 * (z + z³/3 + z⁵/5 + z⁷/7)` for `z = (m - 1)/(m + 1)`.
+#[inline(never)]
 pub fn ln_q16(x_q16: i32) -> i32 {
     if x_q16 <= 1 {
         return -16 * LN2_Q16;
@@ -238,6 +239,7 @@ pub fn ln_q16(x_q16: i32) -> i32 {
 }
 
 /// Exponential `exp(x_q16)` in `Q16.16`, clamped cleanly to `[1, i32::MAX / 2]`.
+#[inline(never)]
 pub fn exp_q16(x_q16: i32) -> i32 {
     let xc = clamp_i32(x_q16, -12 * LN2_Q16, 13 * LN2_Q16);
     // Split xc = k * ln(2) + r where r ∈ [-ln(2)/2, +ln(2)/2]
@@ -364,6 +366,7 @@ pub fn sample_gumbel_q16(rng: &mut VrfRng) -> i32 {
     clamp_i32(-ln_q16(e1), -6 * Q16_ONE, 10 * Q16_ONE)
 }
 
+#[inline(never)]
 pub fn gumbel_max_select(utilities_q16: &[i32], temp_bps: i32, rng: &mut VrfRng) -> usize {
     let temp = clamp_i32(temp_bps, 800, 30_000) as i64;
     let mut best_idx = 0usize;
@@ -383,7 +386,7 @@ pub fn gumbel_max_select(utilities_q16: &[i32], temp_bps: i32, rng: &mut VrfRng)
 }
 
 /// Exact integer Box-Muller `Normal(0, 1)` draw in `Q16.16`: `Z = √(2 * Exp(1)) * cos(2π U)`.
-#[inline]
+#[inline(never)]
 pub fn sample_standard_normal_q16(rng: &mut VrfRng) -> i32 {
     let two_e = (sample_exp1_q16(rng) as u64) * 2; // Q16.16
     // √(two_e_q16) in Q16.16 = isqrt(two_e << 16)
@@ -396,6 +399,7 @@ pub fn sample_standard_normal_q16(rng: &mut VrfRng) -> i32 {
 /// **PDF #2 — Heavy-Tailed `Student-t(ν)` Sampler (`Q16.16`):**
 /// Exact analytical ratio `T_ν = Z / √(χ²_ν / ν)` where `χ²_{2m} = 2 * Σ_{j=1}^m Exp_j(1)`.
 /// Models tight elite passing/shooting precision with authentic heavy-tail shanks & screamers.
+#[inline(never)]
 pub fn sample_student_t_q16(dof_nu: u8, rng: &mut VrfRng) -> i32 {
     let z_q16 = sample_standard_normal_q16(rng);
     let pairs = clamp_i32((dof_nu as i32) / 2, 2, 6) as usize;
@@ -413,7 +417,7 @@ pub fn sample_student_t_q16(dof_nu: u8, rng: &mut VrfRng) -> i32 {
 
 /// **PDF #3 — Right-Skewed `Log-Normal(μ, σ)` Sampler (Strictly `> 0`, in `Q16.16`):**
 /// Models first-touch cushion distance and trap spill radius (`≥ 0m`).
-#[inline]
+#[inline(never)]
 pub fn sample_lognormal_q16(mu_q16: i32, sigma_q16: i32, rng: &mut VrfRng) -> i32 {
     let z = sample_standard_normal_q16(rng);
     let exponent = mu_q16.saturating_add(mul_q16(sigma_q16, z));
@@ -423,7 +427,7 @@ pub fn sample_lognormal_q16(mu_q16: i32, sigma_q16: i32, rng: &mut VrfRng) -> i3
 /// **PDF #4 — `Shifted Ex-Gaussian(τ_min, μ, σ, λ_tail)` Reaction Latency (in milliseconds):**
 /// `τ = τ_min + max(0, μ + σ * Z) + mean_tail_ms * Exp(1)`
 /// Models GK save reaction, defender turn-inertia delay, and offside run timing.
-#[inline]
+#[inline(never)]
 pub fn sample_shifted_ex_gaussian_ms(
     tau_min_ms: i32,
     mu_ms: i32,
@@ -441,6 +445,7 @@ pub fn sample_shifted_ex_gaussian_ms(
 /// **PDF #5 — `4-Parameter Bounded Beta(min_val, max_val, α, β)` Sampler:**
 /// Uses exact Gamma-sum ratio `G_α / (G_α + G_β)` to guarantee hard biomechanical bounds
 /// `[min_val, max_val]` while supporting left-skewed, symmetric, or right-skewed profiles.
+#[inline(never)]
 pub fn sample_bounded_beta(
     min_val: i32,
     max_val: i32,
@@ -494,7 +499,7 @@ pub fn sample_weibull_injury_trigger(
     (rng.range_u32(100_000) as i64) < haz_100k
 }
 
-/// **PDF #7 — `Ordered Logistic (Proportional Odds)` Threshold Classifier:**
+/// **PDF #7 — `Ordered Logistic (Cumulative Logit)` Threshold Classifier:**
 /// Adds exact `Logistic(0, 1)` shock `ε = ln(U / (1 - U))` in `Q16.16` to latent severity
 /// `latent_xi_q16` and returns category `0..=cutpoints.len()` (e.g. `0=Clean, 1=Foul, 2=YC, 3=RC`).
 pub fn sample_ordered_logistic(latent_xi_q16: i32, cutpoints_q16: &[i32], rng: &mut VrfRng) -> usize {

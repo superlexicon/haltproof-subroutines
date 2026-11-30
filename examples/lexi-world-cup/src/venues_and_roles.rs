@@ -6,7 +6,7 @@
 
 use crate::pdfs_and_math::{clamp_i32, VrfRng};
 
-/// Standard FIFA pitch dimensions in decimeters (`1 dm = 0.1 m`): `105.0m × 68.0m`.
+/// Standard international pitch dimensions in decimeters (`1 dm = 0.1 m`): `105.0m × 68.0m`.
 pub const PITCH_LEN_DM: i32 = 1_050;
 pub const PITCH_WID_DM: i32 = 680;
 pub const GOAL_Y_CENTER_DM: i32 = 340;
@@ -102,9 +102,9 @@ pub const ATTR_GK_DISTRIBUTION: usize = 33;
 
 pub const NUM_ATTRS: usize = 34;
 
-/// Packs a UTF-8 player name into a fixed `16`-byte inline array (aligned on UTF-8 char boundaries)
-/// and packs all positional masks, traits, anthropometric fields, and 7 skill offsets (`-12..+19`,
-/// exact 5 bits each = 35 bits = 5 bytes) into a zero-padding `31`-byte `PlayerBlueprint`.
+/// Packs a UTF-8 player name into a fixed `13`-byte inline array (aligned on UTF-8 char boundaries)
+/// and losslessly packs all positional masks, traits, anthropometric fields, and 7 skill offsets
+/// into a zero-padding `26`-byte `PlayerBlueprint`.
 #[allow(clippy::too_many_arguments)]
 pub const fn pack_player_36(
     s: &str,
@@ -120,50 +120,54 @@ pub const fn pack_player_36(
     tr: u16,
 ) -> PlayerBlueprint {
     let sb = s.as_bytes();
-    let mut len = if sb.len() <= 16 { sb.len() } else { 16 };
+    let mut len = if sb.len() <= 13 { sb.len() } else { 13 };
     while len > 0 && len < sb.len() && (sb[len] & 0xC0) == 0x80 {
         len -= 1;
     }
     while len > 0 && sb[len - 1] == b' ' {
         len -= 1;
     }
-    let mut out = [0u8; 31];
+    let mut out = [0u8; 26];
     let mut i = 0;
     while i < len {
         out[i] = sb[i];
         i += 1;
     }
-    out[16] = (p1 >> 4) as u8;
-    out[17] = (((p1 & 0x0f) << 4) | ((p2 >> 8) & 0x0f)) as u8;
-    out[18] = (p2 & 0xff) as u8;
-    out[19] = (tr >> 8) as u8;
-    out[20] = (tr & 0xff) as u8;
-    out[21] = ((foot & 0x07) << 5) | (role & 0x1f);
-    out[22] = ovr;
-    out[23] = h;
-    out[24] = w;
-    out[25] = age;
 
-    // Pack 7 signed offsets (`-12..+19`, 5 bits each = 35 bits) into `out[26..31]`
-    let mut acc: u64 = 0;
+    let lo: u64 = ((p1 as u64) & 0xfff)
+        | (((p2 as u64) & 0xfff) << 12)
+        | (((tr as u64) & 0xfff) << 24)
+        | (((role as u64) & 0x1f) << 36)
+        | (((foot as u64) & 0x07) << 41)
+        | (((ovr.saturating_sub(64) as u64) & 0x1f) << 44)
+        | (((h.saturating_sub(155) as u64) & 0x3f) << 49)
+        | (((w.saturating_sub(55) as u64) & 0x3f) << 55);
+
+    let mut b = 0;
+    while b < 8 {
+        out[13 + b] = ((lo >> (b * 8)) & 0xff) as u8;
+        b += 1;
+    }
+
+    let mut hi: u64 = ((age.saturating_sub(16) as u64) & 0x1f) << 35;
     let mut k = 0;
     while k < 7 {
         let u = ((offs[k] as i16 + 12) as u64) & 0x1f;
-        acc |= u << (k * 5);
+        hi |= u << (k * 5);
         k += 1;
     }
-    out[26] = (acc & 0xff) as u8;
-    out[27] = ((acc >> 8) & 0xff) as u8;
-    out[28] = ((acc >> 16) & 0xff) as u8;
-    out[29] = ((acc >> 24) & 0xff) as u8;
-    out[30] = ((acc >> 32) & 0xff) as u8;
+    out[21] = (hi & 0xff) as u8;
+    out[22] = ((hi >> 8) & 0xff) as u8;
+    out[23] = ((hi >> 16) & 0xff) as u8;
+    out[24] = ((hi >> 24) & 0xff) as u8;
+    out[25] = ((hi >> 32) & 0xff) as u8;
     PlayerBlueprint(out)
 }
 
-/// Compact `31`-byte `align(1)` static player definition in `.rodata`.
+/// Compact `26`-byte `align(1)` static player definition in `.rodata`.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub struct PlayerBlueprint(pub [u8; 31]);
+pub struct PlayerBlueprint(pub [u8; 26]);
 
 /// Expanded in-memory 34-attribute + anthropometric + psychological profile for a player.
 #[derive(Clone, Copy)]
@@ -188,8 +192,23 @@ pub struct PlayerProfile {
 
 impl PlayerBlueprint {
     #[inline]
+    fn lo_u64(&self) -> u64 {
+        u64::from_le_bytes([
+            self.0[13], self.0[14], self.0[15], self.0[16],
+            self.0[17], self.0[18], self.0[19], self.0[20],
+        ])
+    }
+    #[inline]
+    fn hi_u64(&self) -> u64 {
+        (self.0[21] as u64)
+            | ((self.0[22] as u64) << 8)
+            | ((self.0[23] as u64) << 16)
+            | ((self.0[24] as u64) << 24)
+            | ((self.0[25] as u64) << 32)
+    }
+    #[inline]
     pub fn name_bytes(&self) -> &[u8] {
-        let mut end = 16;
+        let mut end = 13;
         while end > 0 && self.0[end - 1] == 0 {
             end -= 1;
         }
@@ -197,39 +216,39 @@ impl PlayerBlueprint {
     }
     #[inline]
     pub fn primary_pos(&self) -> u16 {
-        ((self.0[16] as u16) << 4) | ((self.0[17] as u16) >> 4)
+        (self.lo_u64() & 0xfff) as u16
     }
     #[inline]
     pub fn secondary_pos(&self) -> u16 {
-        (((self.0[17] & 0x0f) as u16) << 8) | (self.0[18] as u16)
+        ((self.lo_u64() >> 12) & 0xfff) as u16
     }
     #[inline]
     pub fn traits(&self) -> u16 {
-        u16::from_be_bytes([self.0[19], self.0[20]])
+        ((self.lo_u64() >> 24) & 0xfff) as u16
     }
     #[inline]
     pub fn pref_role(&self) -> u8 {
-        self.0[21] & 0x1f
+        ((self.lo_u64() >> 36) & 0x1f) as u8
     }
     #[inline]
     pub fn foot(&self) -> u8 {
-        self.0[21] >> 5
+        ((self.lo_u64() >> 41) & 0x07) as u8
     }
     #[inline]
     pub fn base_ovr(&self) -> u8 {
-        self.0[22]
+        (((self.lo_u64() >> 44) & 0x1f) as u8) + 64
     }
     #[inline]
     pub fn height_cm(&self) -> u8 {
-        self.0[23]
+        (((self.lo_u64() >> 49) & 0x3f) as u8) + 155
     }
     #[inline]
     pub fn weight_kg(&self) -> u8 {
-        self.0[24]
+        (((self.lo_u64() >> 55) & 0x3f) as u8) + 55
     }
     #[inline]
     pub fn age(&self) -> u8 {
-        self.0[25]
+        (((self.hi_u64() >> 35) & 0x1f) as u8) + 16
     }
 
     #[inline(never)]
@@ -246,11 +265,7 @@ impl PlayerBlueprint {
         let is_mid = (p_pos & (POS_DM | POS_CM | POS_AM)) != 0;
         let is_fwd = (p_pos & (POS_LW | POS_RW | POS_SS | POS_ST)) != 0;
 
-        let acc = (self.0[26] as u64)
-            | ((self.0[27] as u64) << 8)
-            | ((self.0[28] as u64) << 16)
-            | ((self.0[29] as u64) << 24)
-            | ((self.0[30] as u64) << 32);
+        let acc = self.hi_u64();
         let u_off = |k: usize| -> i32 { ((((acc >> (k * 5)) & 0x1f) as i32) - 12) * 100 };
 
         let fin = u_off(0);
@@ -483,7 +498,7 @@ pub struct RoleTemplate {
     pub natural_zones: u16,
     pub compatible_zones: u16,
     /// Top-6 weighted attributes `(attr_idx, weight_pct)` summing to `100`.
-    pub weights: [(usize, u8); 6],
+    pub weights: [(u8, u8); 6],
     /// Action logit priors in `Q16.16 / 256` (`[-512..+512]`centi-logits) across `NUM_CARRIER_ACTIONS`.
     pub action_priors: [i16; NUM_CARRIER_ACTIONS],
     /// Forward/backward phase shift in decimeters `(att_dx_dm, def_dx_dm, pressing_leash_dm)`.
@@ -499,12 +514,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_GK,
         compatible_zones: 0,
         weights: [
-            (ATTR_GK_REFLEXES, 32),
-            (ATTR_GK_POSITIONING, 26),
-            (ATTR_GK_HANDLING, 18),
-            (ATTR_GK_COMMAND_AREA, 12),
-            (ATTR_GK_ONE_ON_ONES, 8),
-            (ATTR_DECISIONS, 4),
+            (ATTR_GK_REFLEXES as u8, 32),
+            (ATTR_GK_POSITIONING as u8, 26),
+            (ATTR_GK_HANDLING as u8, 18),
+            (ATTR_GK_COMMAND_AREA as u8, 12),
+            (ATTR_GK_ONE_ON_ONES as u8, 8),
+            (ATTR_DECISIONS as u8, 4),
         ],
         action_priors: [40, 80, 110, -220, 160, -350, -500],
         att_dx_dm: 20,
@@ -517,12 +532,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_GK,
         compatible_zones: 0,
         weights: [
-            (ATTR_GK_REFLEXES, 24),
-            (ATTR_GK_ONE_ON_ONES, 22),
-            (ATTR_GK_DISTRIBUTION, 18),
-            (ATTR_GK_POSITIONING, 16),
-            (ATTR_ANTICIPATION, 12),
-            (ATTR_ACCELERATION, 8),
+            (ATTR_GK_REFLEXES as u8, 24),
+            (ATTR_GK_ONE_ON_ONES as u8, 22),
+            (ATTR_GK_DISTRIBUTION as u8, 18),
+            (ATTR_GK_POSITIONING as u8, 16),
+            (ATTR_ANTICIPATION as u8, 12),
+            (ATTR_ACCELERATION as u8, 8),
         ],
         action_priors: [30, 50, 180, -40, 120, -250, -500],
         att_dx_dm: 85,
@@ -535,12 +550,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_CB,
         compatible_zones: POS_DM | POS_LB | POS_RB,
         weights: [
-            (ATTR_STANDING_TACKLE, 26),
-            (ATTR_MARKING, 22),
-            (ATTR_DEF_POSITIONING, 18),
-            (ATTR_STRENGTH, 14),
-            (ATTR_HEADING, 12),
-            (ATTR_AGGRESSION, 8),
+            (ATTR_STANDING_TACKLE as u8, 26),
+            (ATTR_MARKING as u8, 22),
+            (ATTR_DEF_POSITIONING as u8, 18),
+            (ATTR_STRENGTH as u8, 14),
+            (ATTR_HEADING as u8, 12),
+            (ATTR_AGGRESSION as u8, 8),
         ],
         action_priors: [140, 60, 150, -140, 90, -180, -320],
         att_dx_dm: 90,
@@ -553,12 +568,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_CB,
         compatible_zones: POS_DM | POS_LB | POS_RB,
         weights: [
-            (ATTR_DEF_POSITIONING, 26),
-            (ATTR_ANTICIPATION, 22),
-            (ATTR_STANDING_TACKLE, 18),
-            (ATTR_SPRINT_SPEED, 16),
-            (ATTR_INTERCEPTIONS, 10),
-            (ATTR_COMPOSURE, 8),
+            (ATTR_DEF_POSITIONING as u8, 26),
+            (ATTR_ANTICIPATION as u8, 22),
+            (ATTR_STANDING_TACKLE as u8, 18),
+            (ATTR_SPRINT_SPEED as u8, 16),
+            (ATTR_INTERCEPTIONS as u8, 10),
+            (ATTR_COMPOSURE as u8, 8),
         ],
         action_priors: [150, 70, 160, -120, 75, -190, -340],
         att_dx_dm: 70,
@@ -571,12 +586,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_CB,
         compatible_zones: POS_DM,
         weights: [
-            (ATTR_DEF_POSITIONING, 22),
-            (ATTR_STANDING_TACKLE, 20),
-            (ATTR_LONG_PASSING, 18),
-            (ATTR_SHORT_PASSING, 14),
-            (ATTR_COMPOSURE, 14),
-            (ATTR_VISION, 12),
+            (ATTR_DEF_POSITIONING as u8, 22),
+            (ATTR_STANDING_TACKLE as u8, 20),
+            (ATTR_LONG_PASSING as u8, 18),
+            (ATTR_SHORT_PASSING as u8, 14),
+            (ATTR_COMPOSURE as u8, 14),
+            (ATTR_VISION as u8, 12),
         ],
         action_priors: [90, 50, 175, 45, 130, -80, -290],
         att_dx_dm: 120,
@@ -589,12 +604,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_LB | POS_RB,
         compatible_zones: POS_CB | POS_WB,
         weights: [
-            (ATTR_STANDING_TACKLE, 24),
-            (ATTR_MARKING, 22),
-            (ATTR_DEF_POSITIONING, 18),
-            (ATTR_ACCELERATION, 14),
-            (ATTR_SPRINT_SPEED, 12),
-            (ATTR_STAMINA, 10),
+            (ATTR_STANDING_TACKLE as u8, 24),
+            (ATTR_MARKING as u8, 22),
+            (ATTR_DEF_POSITIONING as u8, 18),
+            (ATTR_ACCELERATION as u8, 14),
+            (ATTR_SPRINT_SPEED as u8, 12),
+            (ATTR_STAMINA as u8, 10),
         ],
         action_priors: [120, 65, 155, -80, 85, -60, -260],
         att_dx_dm: 110,
@@ -607,12 +622,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_WB | POS_LB | POS_RB,
         compatible_zones: POS_LW | POS_RW,
         weights: [
-            (ATTR_STAMINA, 20),
-            (ATTR_SPRINT_SPEED, 20),
-            (ATTR_CROSSING, 20),
-            (ATTR_ACCELERATION, 14),
-            (ATTR_DRIBBLING, 14),
-            (ATTR_STANDING_TACKLE, 12),
+            (ATTR_STAMINA as u8, 20),
+            (ATTR_SPRINT_SPEED as u8, 20),
+            (ATTR_CROSSING as u8, 20),
+            (ATTR_ACCELERATION as u8, 14),
+            (ATTR_DRIBBLING as u8, 14),
+            (ATTR_STANDING_TACKLE as u8, 12),
         ],
         action_priors: [40, 20, 120, 35, 185, 110, -80],
         att_dx_dm: 260,
@@ -625,12 +640,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_LB | POS_RB,
         compatible_zones: POS_DM | POS_CM | POS_WB,
         weights: [
-            (ATTR_SHORT_PASSING, 22),
-            (ATTR_DEF_POSITIONING, 20),
-            (ATTR_INTERCEPTIONS, 18),
-            (ATTR_VISION, 14),
-            (ATTR_STANDING_TACKLE, 14),
-            (ATTR_COMPOSURE, 12),
+            (ATTR_SHORT_PASSING as u8, 22),
+            (ATTR_DEF_POSITIONING as u8, 20),
+            (ATTR_INTERCEPTIONS as u8, 18),
+            (ATTR_VISION as u8, 14),
+            (ATTR_STANDING_TACKLE as u8, 14),
+            (ATTR_COMPOSURE as u8, 12),
         ],
         action_priors: [95, 55, 185, 70, 65, -20, -180],
         att_dx_dm: 165,
@@ -643,12 +658,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_DM,
         compatible_zones: POS_CB | POS_CM,
         weights: [
-            (ATTR_DEF_POSITIONING, 26),
-            (ATTR_INTERCEPTIONS, 24),
-            (ATTR_STANDING_TACKLE, 20),
-            (ATTR_DECISIONS, 12),
-            (ATTR_STRENGTH, 10),
-            (ATTR_SHORT_PASSING, 8),
+            (ATTR_DEF_POSITIONING as u8, 26),
+            (ATTR_INTERCEPTIONS as u8, 24),
+            (ATTR_STANDING_TACKLE as u8, 20),
+            (ATTR_DECISIONS as u8, 12),
+            (ATTR_STRENGTH as u8, 10),
+            (ATTR_SHORT_PASSING as u8, 8),
         ],
         action_priors: [130, 80, 190, -30, 40, -110, -220],
         att_dx_dm: 75,
@@ -661,12 +676,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_DM | POS_CM,
         compatible_zones: POS_AM,
         weights: [
-            (ATTR_VISION, 24),
-            (ATTR_LONG_PASSING, 22),
-            (ATTR_SHORT_PASSING, 22),
-            (ATTR_COMPOSURE, 14),
-            (ATTR_FIRST_TOUCH, 10),
-            (ATTR_DECISIONS, 8),
+            (ATTR_VISION as u8, 24),
+            (ATTR_LONG_PASSING as u8, 22),
+            (ATTR_SHORT_PASSING as u8, 22),
+            (ATTR_COMPOSURE as u8, 14),
+            (ATTR_FIRST_TOUCH as u8, 10),
+            (ATTR_DECISIONS as u8, 8),
         ],
         action_priors: [80, 60, 175, 145, 165, -10, -110],
         att_dx_dm: 120,
@@ -679,12 +694,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_CM,
         compatible_zones: POS_DM | POS_AM,
         weights: [
-            (ATTR_STAMINA, 22),
-            (ATTR_WORK_RATE, 20),
-            (ATTR_SHORT_PASSING, 16),
-            (ATTR_STANDING_TACKLE, 16),
-            (ATTR_OFF_THE_BALL, 14),
-            (ATTR_LONG_SHOTS, 12),
+            (ATTR_STAMINA as u8, 22),
+            (ATTR_WORK_RATE as u8, 20),
+            (ATTR_SHORT_PASSING as u8, 16),
+            (ATTR_STANDING_TACKLE as u8, 16),
+            (ATTR_OFF_THE_BALL as u8, 14),
+            (ATTR_LONG_SHOTS as u8, 12),
         ],
         action_priors: [55, 40, 150, 85, 75, 75, 55],
         att_dx_dm: 210,
@@ -697,12 +712,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_CM | POS_AM,
         compatible_zones: POS_LW | POS_RW,
         weights: [
-            (ATTR_DRIBBLING, 22),
-            (ATTR_VISION, 20),
-            (ATTR_SHORT_PASSING, 18),
-            (ATTR_ACCELERATION, 16),
-            (ATTR_OFF_THE_BALL, 14),
-            (ATTR_FINISHING, 10),
+            (ATTR_DRIBBLING as u8, 22),
+            (ATTR_VISION as u8, 20),
+            (ATTR_SHORT_PASSING as u8, 18),
+            (ATTR_ACCELERATION as u8, 16),
+            (ATTR_OFF_THE_BALL as u8, 14),
+            (ATTR_FINISHING as u8, 10),
         ],
         action_priors: [20, 20, 130, 135, 95, 130, 80],
         att_dx_dm: 235,
@@ -715,12 +730,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_AM | POS_CM,
         compatible_zones: POS_SS | POS_LW | POS_RW,
         weights: [
-            (ATTR_VISION, 26),
-            (ATTR_SHORT_PASSING, 20),
-            (ATTR_BALL_CONTROL, 18),
-            (ATTR_DRIBBLING, 14),
-            (ATTR_DECISIONS, 12),
-            (ATTR_OFF_THE_BALL, 10),
+            (ATTR_VISION as u8, 26),
+            (ATTR_SHORT_PASSING as u8, 20),
+            (ATTR_BALL_CONTROL as u8, 18),
+            (ATTR_DRIBBLING as u8, 14),
+            (ATTR_DECISIONS as u8, 12),
+            (ATTR_OFF_THE_BALL as u8, 10),
         ],
         action_priors: [25, 30, 145, 195, 110, 115, 75],
         att_dx_dm: 180,
@@ -733,12 +748,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_LW | POS_RW,
         compatible_zones: POS_WB | POS_AM,
         weights: [
-            (ATTR_SPRINT_SPEED, 22),
-            (ATTR_ACCELERATION, 22),
-            (ATTR_DRIBBLING, 22),
-            (ATTR_CROSSING, 20),
-            (ATTR_AGILITY_BALANCE, 8),
-            (ATTR_OFF_THE_BALL, 6),
+            (ATTR_SPRINT_SPEED as u8, 22),
+            (ATTR_ACCELERATION as u8, 22),
+            (ATTR_DRIBBLING as u8, 22),
+            (ATTR_CROSSING as u8, 20),
+            (ATTR_AGILITY_BALANCE as u8, 8),
+            (ATTR_OFF_THE_BALL as u8, 6),
         ],
         action_priors: [-20, 10, 80, 60, 205, 175, 55],
         att_dx_dm: 215,
@@ -751,12 +766,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_LW | POS_RW,
         compatible_zones: POS_SS | POS_ST | POS_AM,
         weights: [
-            (ATTR_DRIBBLING, 22),
-            (ATTR_FINISHING, 22),
-            (ATTR_ACCELERATION, 20),
-            (ATTR_OFF_THE_BALL, 16),
-            (ATTR_SPRINT_SPEED, 12),
-            (ATTR_CURVE_SET_PIECES, 8),
+            (ATTR_DRIBBLING as u8, 22),
+            (ATTR_FINISHING as u8, 22),
+            (ATTR_ACCELERATION as u8, 20),
+            (ATTR_OFF_THE_BALL as u8, 16),
+            (ATTR_SPRINT_SPEED as u8, 12),
+            (ATTR_CURVE_SET_PIECES as u8, 8),
         ],
         action_priors: [-30, 5, 85, 80, 65, 185, 175],
         att_dx_dm: 225,
@@ -769,12 +784,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_ST,
         compatible_zones: POS_SS,
         weights: [
-            (ATTR_HEADING, 26),
-            (ATTR_STRENGTH, 24),
-            (ATTR_JUMPING_REACH, 20),
-            (ATTR_BALL_CONTROL, 12),
-            (ATTR_FINISHING, 12),
-            (ATTR_COMPOSURE, 6),
+            (ATTR_HEADING as u8, 26),
+            (ATTR_STRENGTH as u8, 24),
+            (ATTR_JUMPING_REACH as u8, 20),
+            (ATTR_BALL_CONTROL as u8, 12),
+            (ATTR_FINISHING as u8, 12),
+            (ATTR_COMPOSURE as u8, 6),
         ],
         action_priors: [65, 155, 120, 35, -30, 10, 180],
         att_dx_dm: 160,
@@ -787,12 +802,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_ST,
         compatible_zones: POS_SS | POS_LW | POS_RW,
         weights: [
-            (ATTR_FINISHING, 32),
-            (ATTR_OFF_THE_BALL, 26),
-            (ATTR_COMPOSURE, 18),
-            (ATTR_ACCELERATION, 12),
-            (ATTR_FIRST_TOUCH, 8),
-            (ATTR_HEADING, 4),
+            (ATTR_FINISHING as u8, 32),
+            (ATTR_OFF_THE_BALL as u8, 26),
+            (ATTR_COMPOSURE as u8, 18),
+            (ATTR_ACCELERATION as u8, 12),
+            (ATTR_FIRST_TOUCH as u8, 8),
+            (ATTR_HEADING as u8, 4),
         ],
         action_priors: [-40, 15, 70, 20, -40, 85, 235],
         att_dx_dm: 195,
@@ -805,12 +820,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_ST | POS_SS,
         compatible_zones: POS_LW | POS_RW | POS_AM,
         weights: [
-            (ATTR_WORK_RATE, 24),
-            (ATTR_STAMINA, 18),
-            (ATTR_FINISHING, 20),
-            (ATTR_ACCELERATION, 16),
-            (ATTR_AGGRESSION, 12),
-            (ATTR_OFF_THE_BALL, 10),
+            (ATTR_WORK_RATE as u8, 24),
+            (ATTR_STAMINA as u8, 18),
+            (ATTR_FINISHING as u8, 20),
+            (ATTR_ACCELERATION as u8, 16),
+            (ATTR_AGGRESSION as u8, 12),
+            (ATTR_OFF_THE_BALL as u8, 10),
         ],
         action_priors: [-10, 40, 105, 55, 20, 110, 185],
         att_dx_dm: 185,
@@ -823,12 +838,12 @@ pub const ROLE_TEMPLATES: [RoleTemplate; NUM_ROLES] = [
         natural_zones: POS_SS | POS_ST,
         compatible_zones: POS_AM | POS_LW | POS_RW,
         weights: [
-            (ATTR_VISION, 22),
-            (ATTR_DRIBBLING, 22),
-            (ATTR_BALL_CONTROL, 20),
-            (ATTR_SHORT_PASSING, 16),
-            (ATTR_FINISHING, 12),
-            (ATTR_OFF_THE_BALL, 8),
+            (ATTR_VISION as u8, 22),
+            (ATTR_DRIBBLING as u8, 22),
+            (ATTR_BALL_CONTROL as u8, 20),
+            (ATTR_SHORT_PASSING as u8, 16),
+            (ATTR_FINISHING as u8, 12),
+            (ATTR_OFF_THE_BALL as u8, 8),
         ],
         action_priors: [35, 55, 150, 175, 55, 145, 130],
         att_dx_dm: 110,
@@ -1027,7 +1042,7 @@ pub fn evaluate_role_fit(player: &PlayerProfile, slot_zone: u16, role_id: u8) ->
     let mut i = 0;
     while i < 6 {
         let (attr_idx, wt) = r.weights[i];
-        weighted_sum += (player.attrs[attr_idx] as i32) * (wt as i32);
+        weighted_sum += (player.attrs[attr_idx as usize] as i32) * (wt as i32);
         i += 1;
     }
     let raw_skill = clamp_i32(weighted_sum / 100, 800, 9_900);

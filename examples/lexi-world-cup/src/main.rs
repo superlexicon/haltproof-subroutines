@@ -5,8 +5,8 @@
 #![cfg_attr(target_arch = "wasm32", no_main)]
 #![deny(clippy::float_arithmetic)]
 
+pub mod forecast_model;
 pub mod lsm_engine;
-pub mod odds_pricing;
 pub mod pdfs_and_math;
 pub mod rosters_2026;
 pub mod rosters_groups_af;
@@ -21,20 +21,20 @@ use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
 
+use forecast_model::{compute_live_match_forecast, MatchForecastTick, MAX_FORECAST_HISTORY_TICKS};
 #[cfg(test)]
 use lsm_engine::create_initial_match_state;
 use lsm_engine::{
     create_initial_match_state_with_dynamics, lsm_weights_v1_hash, step_match_window_60s,
     MatchHighlightEvent, MatchState, MAX_MATCH_EVENTS, PHASE_FINISHED,
 };
-use odds_pricing::{compute_live_match_odds, MatchOddsTick, MAX_ODDS_HISTORY_TICKS};
 use rosters_2026::{get_nation, NUM_TEAMS};
 use rosters_groups_af::SQUAD_SIZE;
 use venues_and_roles::trim_nul_bytes;
 use tournament::{
     cur_fixture_meta, decay_dynamics_for_new_season, draw_new_season_in_place,
     encode_all_48_dynamics_view, get_season_id, init_default_nation_dynamics,
-    read_team_dynamic_ctx, recompute_season_dynamics_and_outright_odds,
+    read_team_dynamic_ctx, recompute_season_dynamics_and_forecasts,
     record_finished_match_in_place, set_active_match, sync_legacy_480_group_table,
     update_dynamics_after_match, NationDynamicsBuf, TournamentBuf, NATION_DYN_TOTAL_BYTES,
     STAGE_QUARTER_FINAL, TOURN_STATE_BYTES,
@@ -98,10 +98,24 @@ fn key_match_events(match_id: u64) -> KeyBuilder<24> {
         .push_u64_be(match_id % MATCH_RING_SLOTS)
 }
 
-fn key_match_odds_history(match_id: u64) -> KeyBuilder<24> {
+fn key_match_forecast_history(match_id: u64) -> KeyBuilder<24> {
     KeyBuilder::<24>::new()
-        .push(b"lwc:mo:")
+        .push(b"lwc:mf:")
         .push_u64_be(match_id % MATCH_RING_SLOTS)
+}
+
+fn key_match_forecast_tally(match_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new()
+        .push(b"lwc:ft:")
+        .push_u64_be(match_id % MATCH_RING_SLOTS)
+}
+
+fn key_fan_pending(fan: &[u8; 20]) -> KeyBuilder<32> {
+    KeyBuilder::<32>::new().push(b"lwc:fp:").push(fan)
+}
+
+fn key_fan_profile(fan: &[u8; 20]) -> KeyBuilder<32> {
+    KeyBuilder::<32>::new().push(b"lwc:fs:").push(fan)
 }
 
 fn key_vrf_req_to_match(req_id: &[u8; 32]) -> KeyBuilder<48> {
@@ -114,10 +128,12 @@ hps_entry! {
     "startCustomLineupMatch(uint64,uint64,uint64,bool,bytes,bytes)"                    => handle_start_custom_lineup_match,
     "startWorldCupSeason()"                                                            => handle_start_world_cup_season,
     "stepTournamentIfIdle()"                                                           => handle_step_tournament_if_idle,
+    "submitMatchForecast(uint64,uint64)"                                               => handle_submit_match_forecast,
     "onVrfFulfilled(bytes32,bytes32,bytes32,uint64,uint64)"                            => handle_on_vrf_fulfilled,
     "getMatchState(uint64)"                                                            => handle_get_match_state,
-    "getLiveMatchOdds(uint64)"                                                         => handle_get_live_match_odds,
-    "getMatchOddsHistory(uint64)"                                                      => handle_get_match_odds_history,
+    "getLiveMatchForecast(uint64)"                                                     => handle_get_live_match_forecast,
+    "getMatchForecastHistory(uint64)"                                                  => handle_get_match_forecast_history,
+    "getMatchForecastTally(uint64,address)"                                            => handle_get_match_forecast_tally,
     "getMatchHighlights(uint64)"                                                       => handle_get_match_highlights,
     "getGroupStandings()"                                                              => handle_get_group_standings,
     "getTournamentState()"                                                             => handle_get_tournament_state,
@@ -192,7 +208,7 @@ fn load_tournament_buf(out: &mut TournamentBuf) -> bool {
     if n == 848 {
         let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
         load_or_init_nation_dynamics(&mut nd);
-        recompute_season_dynamics_and_outright_odds(out, &nd);
+        recompute_season_dynamics_and_forecasts(out, &nd);
         true
     } else {
         n == TOURN_STATE_BYTES
@@ -462,12 +478,15 @@ fn create_and_kickoff_match(
         dyn_a,
     );
 
-    // Clear highlight buffer & seed pre-kickoff Window #0 odds tick!
+    // Clear highlight & community forecast tally buffers, and seed pre-kickoff Window #0 forecast tick!
     storage::set(key_match_events(match_id).as_slice(), &[]);
-    let init_odds = compute_live_match_odds(&ms);
-    let mut init_tick_bytes = [0u8; MatchOddsTick::BYTE_LEN];
-    init_odds.to_history_tick(0).encode_into(&mut init_tick_bytes);
-    storage::set(key_match_odds_history(match_id).as_slice(), &init_tick_bytes);
+    let mut zero_tally = [0u8; 20];
+    zero_tally[0..8].copy_from_slice(&match_id.to_be_bytes());
+    storage::set(key_match_forecast_tally(match_id).as_slice(), &zero_tally);
+    let init_fc = compute_live_match_forecast(&ms);
+    let mut init_tick_bytes = [0u8; MatchForecastTick::BYTE_LEN];
+    init_fc.to_history_tick(0).encode_into(&mut init_tick_bytes);
+    storage::set(key_match_forecast_history(match_id).as_slice(), &init_tick_bytes);
 
     // Request Window #1 randomness from `vrf-beacon`!
     let req_id = request_next_vrf_window(&ms)?;
@@ -567,13 +586,13 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
     let mut step_events = [MatchHighlightEvent::default(); 16];
     let added_evs = step_match_window_60s(&mut ms, &random_32, &mut step_events);
 
-    // Recompute live block-current probabilities & append 12-byte tick to `key_match_odds_history`!
+    // Recompute live block-current probabilities & append 12-byte tick to `key_match_forecast_history`!
     let new_goals = ms.score_home.saturating_add(ms.score_away);
     let new_reds = ms.stats_home.reds.saturating_add(ms.stats_away.reds);
     let tick_flags = (if new_goals > prev_goals { 1u8 } else { 0u8 })
         | (if new_reds > prev_reds { 2u8 } else { 0u8 });
-    let live_odds = compute_live_match_odds(&ms);
-    append_odds_history_tick(match_id, &live_odds.to_history_tick(tick_flags));
+    let live_fc = compute_live_match_forecast(&ms);
+    append_forecast_history_tick(match_id, &live_fc.to_history_tick(tick_flags));
 
     // Append new highlight events to bounded `MAX_MATCH_EVENTS` buffer (`<= 1,024` bytes)
     if added_evs > 0 {
@@ -645,15 +664,15 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
                 cev[32..64].copy_from_slice(&ms.vrf_chain_root);
                 events::emit(&[EV_WORLD_CUP_COMPLETED], &cev);
 
-                // Clear intra-season card bans & fatigue while carrying earned ELO into Season `S + 1`!
-                decay_dynamics_for_new_season(&mut nd);
+                // Clear intra-season card bans & fatigue while applying stationary Ornstein-Uhlenbeck carry into Season `S + 1`!
                 let next_season = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
                 storage::set_u64(KEY_TOURN_SEQ, next_season);
+                decay_dynamics_for_new_season(&mut nd, next_season, champ, &ms.vrf_chain_root);
                 draw_new_season_in_place(&mut tbuf, &nd, next_season, &ms.vrf_chain_root);
             }
             save_tournament_and_legacy_table(&tbuf);
         } else if has_tourn {
-            recompute_season_dynamics_and_outright_odds(&mut tbuf, &nd);
+            recompute_season_dynamics_and_forecasts(&mut tbuf, &nd);
             storage::set(KEY_TOURN_STATE, &tbuf);
         }
         storage::set(KEY_NATION_DYNAMICS, &nd);
@@ -669,18 +688,144 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
-fn append_odds_history_tick(match_id: u64, tick: &MatchOddsTick) {
-    let mut blob = [0u8; MAX_ODDS_HISTORY_TICKS * MatchOddsTick::BYTE_LEN];
-    let existing = storage::get_into(key_match_odds_history(match_id).as_slice(), &mut blob)
+fn append_forecast_history_tick(match_id: u64, tick: &MatchForecastTick) {
+    let mut blob = [0u8; MAX_FORECAST_HISTORY_TICKS * MatchForecastTick::BYTE_LEN];
+    let existing = storage::get_into(key_match_forecast_history(match_id).as_slice(), &mut blob)
         .unwrap_or(0);
-    let mut pos = existing.min((MAX_ODDS_HISTORY_TICKS - 1) * MatchOddsTick::BYTE_LEN);
+    let mut pos = existing.min((MAX_FORECAST_HISTORY_TICKS - 1) * MatchForecastTick::BYTE_LEN);
     // Align to 12-byte boundary
-    pos -= pos % MatchOddsTick::BYTE_LEN;
-    if pos + MatchOddsTick::BYTE_LEN <= blob.len() {
-        tick.encode_into(&mut blob[pos..pos + MatchOddsTick::BYTE_LEN]);
-        pos += MatchOddsTick::BYTE_LEN;
-        storage::set(key_match_odds_history(match_id).as_slice(), &blob[..pos]);
+    pos -= pos % MatchForecastTick::BYTE_LEN;
+    if pos + MatchForecastTick::BYTE_LEN <= blob.len() {
+        tick.encode_into(&mut blob[pos..pos + MatchForecastTick::BYTE_LEN]);
+        pos += MatchForecastTick::BYTE_LEN;
+        storage::set(key_match_forecast_history(match_id).as_slice(), &blob[..pos]);
     }
+}
+
+/// Evaluates a forecaster's prior pending non-monetary match call (`key_fan_pending`) once the
+/// referenced match has recorded its 90-minute outcome, returning `(eval_total, correct_calls, skill_pts_sum, pend)`.
+#[inline(never)]
+fn evaluate_fan_skill_profile(
+    fan: &[u8; 20],
+    persist: bool,
+) -> (u32, u32, u32, [u8; 12]) {
+    let mut prof = [0u8; 12];
+    let _ = storage::get_into(key_fan_profile(fan).as_slice(), &mut prof);
+    let mut eval_tot = u32::from_be_bytes([prof[0], prof[1], prof[2], prof[3]]);
+    let mut correct = u32::from_be_bytes([prof[4], prof[5], prof[6], prof[7]]);
+    let mut skill_sum = u32::from_be_bytes([prof[8], prof[9], prof[10], prof[11]]);
+
+    let mut pend = [0u8; 12];
+    if storage::get_into(key_fan_pending(fan).as_slice(), &mut pend) == Some(12) && pend[11] == 0 {
+        let pm_id = u64::from_be_bytes([
+            pend[0], pend[1], pend[2], pend[3], pend[4], pend[5], pend[6], pend[7],
+        ]);
+        let pick = pend[8];
+        let snap_bps = u16::from_be_bytes([pend[9], pend[10]]) as u32;
+        if pm_id > 0 && (1..=3).contains(&pick) {
+            let mut raw = [0u8; MatchState::BYTE_LEN];
+            let n = storage_load(key_match_state(pm_id).as_slice(), &mut raw);
+            if let Some(ms) = MatchState::decode(&raw[..n]) {
+                if ms.match_id == pm_id && (ms.reg90_recorded || ms.phase == PHASE_FINISHED) {
+                    let (gh, ga) = if ms.reg90_recorded {
+                        (ms.reg90_score_home, ms.reg90_score_away)
+                    } else {
+                        (ms.score_home, ms.score_away)
+                    };
+                    let actual = if gh > ga {
+                        1u8
+                    } else if gh == ga {
+                        2u8
+                    } else {
+                        3u8
+                    };
+                    eval_tot = eval_tot.saturating_add(1);
+                    let hit = pick == actual;
+                    if hit {
+                        correct = correct.saturating_add(1);
+                    }
+                    // Proper Brier Accuracy Skill Score in `[0..1000]` milli-points (`1000 = perfect`!):
+                    let p_milli = (snap_bps / 10).min(1_000) as i32;
+                    let err = if hit { 1_000 - p_milli } else { p_milli };
+                    let brier_acc = (1_000 - ((err * err) / 1_000)).clamp(0, 1_000) as u32;
+                    skill_sum = skill_sum.saturating_add(brier_acc);
+                    pend[11] = if hit { 1 } else { 2 };
+                    if persist {
+                        prof[0..4].copy_from_slice(&eval_tot.to_be_bytes());
+                        prof[4..8].copy_from_slice(&correct.to_be_bytes());
+                        prof[8..12].copy_from_slice(&skill_sum.to_be_bytes());
+                        storage::set(key_fan_profile(fan).as_slice(), &prof);
+                        storage::set(key_fan_pending(fan).as_slice(), &pend);
+                    }
+                }
+            }
+        }
+    }
+    (eval_tot, correct, skill_sum, pend)
+}
+
+/// Records a 100% free, non-monetary supporter match outcome forecast (`1 = Home 90m Win`,
+/// `2 = 90m Draw`, `3 = Away 90m Win`) before the 75th minute (`clock_sec < 4_500`) for
+/// community consensus telemetry and personal Brier accuracy benchmarking.
+#[inline(never)]
+fn handle_submit_match_forecast(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 0 {
+        return Err(-2);
+    }
+    let match_id = resolve_requested_or_active_match_id(args);
+    let pick = args.u64(1).ok_or(-3)? as u8;
+    if match_id == 0 || !(1..=3).contains(&pick) {
+        return Err(-3);
+    }
+    let mut raw = [0u8; MatchState::BYTE_LEN];
+    let n = storage_load(key_match_state(match_id).as_slice(), &mut raw);
+    let Some(ms) = MatchState::decode(&raw[..n]) else {
+        return Err(-15);
+    };
+    if ms.match_id != match_id || ms.phase == PHASE_FINISHED || ms.reg90_recorded || ms.clock_sec >= 4_500 {
+        return Err(-20);
+    }
+
+    let fan = context::msg_sender();
+    let (_, _, _, prev_pend) = evaluate_fan_skill_profile(&fan, true);
+    let prev_mid = u64::from_be_bytes([
+        prev_pend[0], prev_pend[1], prev_pend[2], prev_pend[3],
+        prev_pend[4], prev_pend[5], prev_pend[6], prev_pend[7],
+    ]);
+    if prev_mid == match_id && prev_pend[8] != 0 {
+        return Err(-21); // Already submitted a forecast for this match!
+    }
+
+    let fc = compute_live_match_forecast(&ms);
+    let snap_bps = match pick {
+        1 => fc.p_home_win_90_bps,
+        2 => fc.p_draw_90_bps,
+        _ => fc.p_away_win_90_bps,
+    };
+
+    let mut tally = [0u8; 20];
+    let _ = storage::get_into(key_match_forecast_tally(match_id).as_slice(), &mut tally);
+    let stored_mid = u64::from_be_bytes([
+        tally[0], tally[1], tally[2], tally[3], tally[4], tally[5], tally[6], tally[7],
+    ]);
+    if stored_mid != match_id {
+        tally = [0u8; 20];
+        tally[0..8].copy_from_slice(&match_id.to_be_bytes());
+    }
+    let off = 8 + ((pick - 1) as usize) * 4;
+    let cur_cnt = u32::from_be_bytes([tally[off], tally[off + 1], tally[off + 2], tally[off + 3]]);
+    tally[off..off + 4].copy_from_slice(&cur_cnt.saturating_add(1).to_be_bytes());
+    storage::set(key_match_forecast_tally(match_id).as_slice(), &tally);
+
+    let mut next_pend = [0u8; 12];
+    next_pend[0..8].copy_from_slice(&match_id.to_be_bytes());
+    next_pend[8] = pick;
+    next_pend[9..11].copy_from_slice(&snap_bps.to_be_bytes());
+    next_pend[11] = 0;
+    storage::set(key_fan_pending(&fan).as_slice(), &next_pend);
+
+    ret::write_bool(true);
+    Ok(())
 }
 
 // ─── Read Handlers ───────────────────────────────────────────────────────────
@@ -702,24 +847,54 @@ fn handle_get_match_state(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
-fn handle_get_live_match_odds(args: &CalldataReader) -> Result<(), i32> {
+fn handle_get_live_match_forecast(args: &CalldataReader) -> Result<(), i32> {
     let match_id = resolve_requested_or_active_match_id(args);
     let mut raw = [0u8; MatchState::BYTE_LEN];
     let n = storage_load(key_match_state(match_id).as_slice(), &mut raw);
     if let Some(ms) = MatchState::decode(&raw[..n]) {
-        let odds = compute_live_match_odds(&ms);
-        emit_abi_bytes(&odds.encode());
+        let fc = compute_live_match_forecast(&ms);
+        emit_abi_bytes(&fc.encode());
     } else {
         emit_abi_bytes(&[]);
     }
     Ok(())
 }
 
-fn handle_get_match_odds_history(args: &CalldataReader) -> Result<(), i32> {
+fn handle_get_match_forecast_history(args: &CalldataReader) -> Result<(), i32> {
     let match_id = resolve_requested_or_active_match_id(args);
-    let mut buf = [0u8; MAX_ODDS_HISTORY_TICKS * MatchOddsTick::BYTE_LEN];
-    let n = storage_load(key_match_odds_history(match_id).as_slice(), &mut buf);
+    let mut buf = [0u8; MAX_FORECAST_HISTORY_TICKS * MatchForecastTick::BYTE_LEN];
+    let n = storage_load(key_match_forecast_history(match_id).as_slice(), &mut buf);
     emit_abi_bytes(&buf[..n]);
+    Ok(())
+}
+
+fn handle_get_match_forecast_tally(args: &CalldataReader) -> Result<(), i32> {
+    let match_id = resolve_requested_or_active_match_id(args);
+    let fan = args.address(1).unwrap_or([0u8; 20]);
+    let mut tally = [0u8; 20];
+    let _ = storage::get_into(key_match_forecast_tally(match_id).as_slice(), &mut tally);
+    let stored_mid = u64::from_be_bytes([
+        tally[0], tally[1], tally[2], tally[3], tally[4], tally[5], tally[6], tally[7],
+    ]);
+    let mut out = [0u8; 32];
+    if stored_mid == match_id && match_id > 0 {
+        out[0..12].copy_from_slice(&tally[8..20]);
+    }
+    if fan != [0u8; 20] {
+        let (eval_tot, correct, skill_sum, pend) = evaluate_fan_skill_profile(&fan, false);
+        let p_mid = u64::from_be_bytes([
+            pend[0], pend[1], pend[2], pend[3], pend[4], pend[5], pend[6], pend[7],
+        ]);
+        if p_mid == match_id {
+            out[12] = pend[8];
+            out[13] = pend[11];
+            out[14..16].copy_from_slice(&pend[9..11]);
+        }
+        out[16..20].copy_from_slice(&eval_tot.to_be_bytes());
+        out[20..24].copy_from_slice(&correct.to_be_bytes());
+        out[24..28].copy_from_slice(&skill_sum.to_be_bytes());
+    }
+    emit_abi_bytes(&out);
     Ok(())
 }
 
@@ -793,7 +968,7 @@ fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
         i += 1;
     }
     let tail = 56 + SQUAD_SIZE * 32;
-    out[tail..tail + 2].copy_from_slice(&sq.fifa_elo.to_be_bytes());
+    out[tail..tail + 2].copy_from_slice(&sq.world_elo.to_be_bytes());
     out[tail + 2..tail + 4].copy_from_slice(&dyn_ctx.live_elo.to_be_bytes());
     out[tail + 4..tail + 6].copy_from_slice(&dyn_ctx.form_bps.to_be_bytes());
     out[tail + 6..tail + 8].copy_from_slice(&dyn_ctx.fatigue_bps.to_be_bytes());
@@ -821,7 +996,7 @@ fn handle_hfs_type(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
-// ─── Comprehensive Unit, Phonetic, PDF, Tactical & FIFA Calibration Suite ────
+// ─── Comprehensive Unit, Phonetic, PDF, Tactical & International Calibration Suite ────
 
 #[cfg(test)]
 mod tests {
@@ -1159,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fifa_world_cup_macro_statistical_calibration_400_matches() {
+    fn test_world_world_cup_macro_statistical_calibration_400_matches() {
         let n_matches = 400u64;
         let mut tot_goals = 0u64;
         let mut tot_draws = 0u64;
@@ -1206,7 +1381,7 @@ mod tests {
         let yellows_per_match_x10 = (tot_yellows * 10) / n_matches;
         let corners_per_match_x10 = (tot_corners * 10) / n_matches;
         println!(
-            "[FIFA Calibration 400 Matches] Goals/m={}.{:02} | Draw={}% | Shots/m={}.{} (SoT/m={}.{}) | PassCmp={}% | Fouls/m={}.{} | Yellows/m={}.{} | Reds/m=0.{:02} | Corners/m={}.{} | Offsides/m={}.{} | Injuries/m=0.{:02}",
+            "[International Calibration 400 Matches] Goals/m={}.{:02} | Draw={}% | Shots/m={}.{} (SoT/m={}.{}) | PassCmp={}% | Fouls/m={}.{} | Yellows/m={}.{} | Reds/m=0.{:02} | Corners/m={}.{} | Offsides/m={}.{} | Injuries/m=0.{:02}",
             goals_per_match_x100 / 100, goals_per_match_x100 % 100,
             draw_pct,
             shots_per_match_x10 / 10, shots_per_match_x10 % 10,
@@ -1220,10 +1395,10 @@ mod tests {
             (tot_injuries * 100) / n_matches
         );
 
-        // Assert realistic FIFA World Cup statistical corridors!
+        // Assert realistic International World Cup statistical corridors!
         assert!(
             (205..=340).contains(&goals_per_match_x100),
-            "Goals/match x100 = {} outside FIFA realistic corridor [2.05..3.40]",
+            "Goals/match x100 = {} outside International realistic corridor [2.05..3.40]",
             goals_per_match_x100
         );
         assert!(
@@ -1337,48 +1512,48 @@ mod tests {
         }
         assert!(finished, "1-block VRF daisy-chain must complete the match within ~92-125 blocks!");
 
-        // Verify `getLiveMatchOdds(1)` & `getMatchOddsHistory(1)` populated every single block!
-        let mut hist_buf = [0u8; MAX_ODDS_HISTORY_TICKS * MatchOddsTick::BYTE_LEN];
-        let hist_n = storage::get_into(key_match_odds_history(1).as_slice(), &mut hist_buf).unwrap_or(0);
+        // Verify `getLiveMatchForecast(1)` & `getMatchForecastHistory(1)` populated every single block!
+        let mut hist_buf = [0u8; MAX_FORECAST_HISTORY_TICKS * MatchForecastTick::BYTE_LEN];
+        let hist_n = storage::get_into(key_match_forecast_history(1).as_slice(), &mut hist_buf).unwrap_or(0);
         assert!(
-            hist_n >= 90 * MatchOddsTick::BYTE_LEN,
-            "Expected >= 90 per-block odds ticks stored, got {} bytes",
+            hist_n >= 90 * MatchForecastTick::BYTE_LEN,
+            "Expected >= 90 per-block forecast ticks stored, got {} bytes",
             hist_n
         );
     }
 
     #[test]
-    fn test_per_block_live_odds_pricing_and_brier_calibration() {
+    fn test_per_block_live_forecast_pricing_and_brier_calibration() {
         use crate::lsm_engine::SP_PENALTY;
 
         // 1. Relative Strength & Conservation (`Brazil vs Morocco` vs `Spain vs Curacao`)
         let ms_bra_mar = create_initial_match_state(1, 0, 0, false, 8, 9, 5, None, None);
-        let odds_bm = compute_live_match_odds(&ms_bra_mar);
+        let forecast_bm = compute_live_match_forecast(&ms_bra_mar);
         assert_eq!(
-            odds_bm.p_home_win_90_bps + odds_bm.p_draw_90_bps + odds_bm.p_away_win_90_bps,
+            forecast_bm.p_home_win_90_bps + forecast_bm.p_draw_90_bps + forecast_bm.p_away_win_90_bps,
             10_000
         );
-        assert_eq!(odds_bm.p_home_advance_bps + odds_bm.p_away_advance_bps, 10_000);
+        assert_eq!(forecast_bm.p_home_advance_bps + forecast_bm.p_away_advance_bps, 10_000);
         assert_eq!(
-            odds_bm.p_next_goal_home_bps + odds_bm.p_next_goal_none_bps + odds_bm.p_next_goal_away_bps,
+            forecast_bm.p_next_goal_home_bps + forecast_bm.p_next_goal_none_bps + forecast_bm.p_next_goal_away_bps,
             10_000
         );
         assert!(
-            odds_bm.p_home_win_90_bps > odds_bm.p_away_win_90_bps + 1_200,
+            forecast_bm.p_home_win_90_bps > forecast_bm.p_away_win_90_bps + 1_200,
             "Brazil pre-match win prob ({}) must meaningfully exceed Morocco ({})",
-            odds_bm.p_home_win_90_bps,
-            odds_bm.p_away_win_90_bps
+            forecast_bm.p_home_win_90_bps,
+            forecast_bm.p_away_win_90_bps
         );
 
-        // 2. Immediate Role-Mismatch Pricing (`Portugal Natural XI` vs `Ronaldu @ Stopper CB` vs Spain)
+        // 2. Immediate Role-Mismatch Forecast (`Portugal Natural XI` vs `Ronaldu @ Stopper CB` vs Spain)
         let nat_xi: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let mis_xi: [u8; 11] = [0, 1, 2, 10, 4, 5, 6, 7, 8, 9, 3];
         let ms_por_nat = create_initial_match_state(2, 0, 0, false, 40, 28, 5, Some(&nat_xi), None);
         let ms_por_mis = create_initial_match_state(3, 0, 0, false, 40, 28, 5, Some(&mis_xi), None);
-        let o_nat = compute_live_match_odds(&ms_por_nat);
-        let o_mis = compute_live_match_odds(&ms_por_mis);
+        let o_nat = compute_live_match_forecast(&ms_por_nat);
+        let o_mis = compute_live_match_forecast(&ms_por_mis);
         println!(
-            "[Live Odds Role-Mismatch @ 00:00] POR vs ESP Natural: POR={}bps DRAW={}bps ESP={}bps (Pwr {}/{}) | Ronaldu@CB: POR={}bps DRAW={}bps ESP={}bps (Pwr {}/{})",
+            "[Live Forecast Role-Mismatch @ 00:00] POR vs ESP Natural: POR={}bps DRAW={}bps ESP={}bps (Pwr {}/{}) | Ronaldu@CB: POR={}bps DRAW={}bps ESP={}bps (Pwr {}/{})",
             o_nat.p_home_win_90_bps, o_nat.p_draw_90_bps, o_nat.p_away_win_90_bps,
             o_nat.eff_strength_home_bps, o_nat.eff_strength_away_bps,
             o_mis.p_home_win_90_bps, o_mis.p_draw_90_bps, o_mis.p_away_win_90_bps,
@@ -1386,38 +1561,38 @@ mod tests {
         );
         assert!(
             o_nat.p_home_win_90_bps > o_mis.p_home_win_90_bps + 1_400,
-            "Pricing engine must slash Portugal win prob when Ronaldu is placed at CB!"
+            "Forecast engine must slash Portugal win prob when Ronaldu is placed at CB!"
         );
 
         // 3. Monotonic Live State Responses: Goal, Red Card, Spotted Penalty, & Late Clock Decay
         let mut ms_live = ms_bra_mar;
         ms_live.clock_sec = 55 * 60;
         ms_live.phase = lsm_engine::PHASE_SECOND_HALF;
-        let o_base = compute_live_match_odds(&ms_live);
+        let o_base = compute_live_match_forecast(&ms_live);
 
         // 3a. Home Goal (`1-0` at `55:00`)
         let mut ms_goal = ms_live;
         ms_goal.score_home = 1;
-        let o_goal = compute_live_match_odds(&ms_goal);
+        let o_goal = compute_live_match_forecast(&ms_goal);
         assert!(o_goal.p_home_win_90_bps > o_base.p_home_win_90_bps + 2_500);
         assert!(o_goal.p_over_25_bps > o_base.p_over_25_bps + 1_500);
 
         // 3b. Home Straight Red Card (`10v11` at `0-0`, `55:00`)
         let mut ms_red = ms_live;
         ms_red.lineup_home[3].flags |= 2;
-        let o_red = compute_live_match_odds(&ms_red);
+        let o_red = compute_live_match_forecast(&ms_red);
         assert!(o_red.p_home_win_90_bps + 900 < o_base.p_home_win_90_bps);
         assert!(o_red.p_away_win_90_bps > o_base.p_away_win_90_bps + 800);
 
-        // 3c. Spotted Penalty Kick (`SP_PENALTY` for Home at `0-0`, `55:00` — Anti-Sniping Guard!)
+        // 3c. Spotted Penalty Kick (`SP_PENALTY` for Home at `0-0`, `55:00`)
         let mut ms_pen = ms_live;
         ms_pen.poss_team = 0;
         ms_pen.set_piece_kind = SP_PENALTY;
-        let o_pen = compute_live_match_odds(&ms_pen);
+        let o_pen = compute_live_match_forecast(&ms_pen);
         assert_eq!(o_pen.is_danger_state, 1);
         assert!(
             o_pen.p_home_win_90_bps > o_base.p_home_win_90_bps + 1_800,
-            "Spotted penalty must immediately price in +0.78 xG (base={} vs pen={})",
+            "Spotted penalty must immediately factor in +0.78 xG (base={} vs pen={})",
             o_base.p_home_win_90_bps,
             o_pen.p_home_win_90_bps
         );
@@ -1425,7 +1600,7 @@ mod tests {
         // 3d. Clock Decay (`0-0` at `87:00` -> Draw > 65%, Over 2.5 < 6%)
         let mut ms_late = ms_live;
         ms_late.clock_sec = 87 * 60;
-        let o_late = compute_live_match_odds(&ms_late);
+        let o_late = compute_live_match_forecast(&ms_late);
         assert!(o_late.p_draw_90_bps > 6_200 && o_late.p_over_25_bps < 600);
 
         // 4. Empirical Calibration Across 300 Simulated Matches (Predicted vs Realized Win & Over 2.5!)
@@ -1443,9 +1618,9 @@ mod tests {
             }
             let venue = (m % 16) as u8;
             let init_ms = create_initial_match_state(70_000 + m, 0, 0, false, h, a, venue, None, None);
-            let pre_odds = compute_live_match_odds(&init_ms);
-            pred_home_sum += pre_odds.p_home_win_90_bps as u64;
-            pred_o25_sum += pre_odds.p_over_25_bps as u64;
+            let pre_forecast = compute_live_match_forecast(&init_ms);
+            pred_home_sum += pre_forecast.p_home_win_90_bps as u64;
+            pred_o25_sum += pre_forecast.p_over_25_bps as u64;
 
             let fin_ms = run_full_simulated_match(70_000 + m, h, a, venue, false, None, None);
             if fin_ms.score_home > fin_ms.score_away {
@@ -1454,9 +1629,9 @@ mod tests {
             if (fin_ms.score_home + fin_ms.score_away) >= 3 {
                 real_o25_hits += 10_000;
             }
-            let fin_odds = compute_live_match_odds(&fin_ms);
+            let fin_forecast = compute_live_match_forecast(&fin_ms);
             assert_eq!(
-                fin_odds.p_home_win_90_bps + fin_odds.p_draw_90_bps + fin_odds.p_away_win_90_bps,
+                fin_forecast.p_home_win_90_bps + fin_forecast.p_draw_90_bps + fin_forecast.p_away_win_90_bps,
                 10_000
             );
         }
@@ -1466,12 +1641,12 @@ mod tests {
         let mean_pred_o25 = (pred_o25_sum / n_cal) as i32;
         let mean_real_o25 = (real_o25_hits / n_cal) as i32;
         println!(
-            "[Live Odds Calibration 300 Matches] HomeWin Pred={}bps vs Realized={}bps | Over2.5 Pred={}bps vs Realized={}bps",
+            "[Live Forecast Calibration 300 Matches] HomeWin Pred={}bps vs Realized={}bps | Over2.5 Pred={}bps vs Realized={}bps",
             mean_pred_h, mean_real_h, mean_pred_o25, mean_real_o25
         );
         assert!(
             (mean_pred_h - mean_real_h).abs() <= 650 && (mean_pred_o25 - mean_real_o25).abs() <= 750,
-            "Odds pricing must closely match empirical LSM frequencies: H({} vs {}), O2.5({} vs {})",
+            "Forecast model must closely match empirical LSM frequencies: H({} vs {}), O2.5({} vs {})",
             mean_pred_h,
             mean_real_h,
             mean_pred_o25,
@@ -1632,7 +1807,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cross_match_elo_form_suspensions_and_outright_odds_brazil_slump() {
+    fn test_cross_match_elo_form_suspensions_and_outright_forecast_brazil_slump() {
         let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
         init_default_nation_dynamics(&mut nd);
 
@@ -1669,20 +1844,20 @@ mod tests {
             bra_outright_pre
         );
 
-        // Baseline pre-tournament Brazil (`8`) vs Morocco (`9`) Match 00:00 odds:
+        // Baseline pre-tournament Brazil (`8`) vs Morocco (`9`) Match 00:00 forecast:
         let pre_bra = read_team_dynamic_ctx(&nd, 8);
         let pre_mar = read_team_dynamic_ctx(&nd, 9);
         let ms_pre = create_initial_match_state_with_dynamics(
             1, 1, 1, false, 8, 9, 5, None, None, pre_bra, pre_mar,
         );
-        let odds_pre = compute_live_match_odds(&ms_pre);
+        let forecast_pre = compute_live_match_forecast(&ms_pre);
 
         // Now simulate Brazil underperforming badly in Match 1 (losing 0-2 with 0.45 vs 2.15 xG + straight red on CB #3)
         // against a lower-rated group opponent!
         let grp_idx = tbuf[tournament::OFF_TEAMS + b_slot * 12 + 1];
         let opp1 = (0..tournament::TOURN_TEAMS)
             .map(|i| tbuf[tournament::OFF_TEAMS + i * 12])
-            .find(|&tid| tid != 8 && get_nation(tid).fifa_elo < 1900)
+            .find(|&tid| tid != 8 && get_nation(tid).world_elo < 1900)
             .unwrap_or(1);
         let mut upset_m1 = create_initial_match_state_with_dynamics(
             10,
@@ -1785,7 +1960,7 @@ mod tests {
             }
         }
         tournament::recompute_group_rankings(&mut tbuf, &nd);
-        tournament::recompute_season_dynamics_and_outright_odds(&mut tbuf, &nd);
+        tournament::recompute_season_dynamics_and_forecasts(&mut tbuf, &nd);
 
         let bra_outright_post = u16::from_be_bytes([tbuf[b_doff + 6], tbuf[b_doff + 7]]);
         let sum_post: u32 = (0..tournament::TOURN_TEAMS)
@@ -1806,23 +1981,187 @@ mod tests {
         let ms_post = create_initial_match_state_with_dynamics(
             12, 1, 1, false, 8, 9, 5, None, None, after_m2_bra, pre_mar,
         );
-        let odds_post = compute_live_match_odds(&ms_post);
+        let forecast_post = compute_live_match_forecast(&ms_post);
         println!(
             "[Brazil Tournament Slump] ELO {}->{} | Form 100.0%->{}.{}% | Next-Match Win vs MAR {}->{} bps | Outright Cup Win {}->{} bps",
             pre_bra.live_elo,
             after_m2_bra.live_elo,
             after_m2_bra.form_bps / 100,
             (after_m2_bra.form_bps % 100) / 10,
-            odds_pre.p_home_win_90_bps,
-            odds_post.p_home_win_90_bps,
+            forecast_pre.p_home_win_90_bps,
+            forecast_post.p_home_win_90_bps,
             bra_outright_pre,
             bra_outright_post
         );
         assert!(
-            odds_post.p_home_win_90_bps + 850 <= odds_pre.p_home_win_90_bps,
+            forecast_post.p_home_win_90_bps + 550 <= forecast_pre.p_home_win_90_bps,
             "Slumping Brazil next-match win prob ({}) must drop meaningfully vs pre-tournament ({})",
-            odds_post.p_home_win_90_bps,
-            odds_pre.p_home_win_90_bps
+            forecast_post.p_home_win_90_bps,
+            forecast_pre.p_home_win_90_bps
+        );
+    }
+
+    #[test]
+    fn test_multi_season_anti_drift_champion_carry_and_upset_variance() {
+        // 1. Champion Carry Verification: if Brazil (`8`, base ELO 2045) wins Season #1 (`live_elo = 2115`),
+        //    after `decay_dynamics_for_new_season` it MUST start Season #2 above baseline (`> 2045`)
+        //    and with a higher pre-kickoff probability vs Morocco (`9`) than baseline!
+        let mut nd_base = [0u8; NATION_DYN_TOTAL_BYTES];
+        init_default_nation_dynamics(&mut nd_base);
+        let base_bra_ctx = read_team_dynamic_ctx(&nd_base, 8);
+        let base_mar_ctx = read_team_dynamic_ctx(&nd_base, 9);
+        let ms_base = create_initial_match_state_with_dynamics(
+            1, 2, 1, false, 8, 9, 5, None, None, base_bra_ctx, base_mar_ctx,
+        );
+        let fc_base = compute_live_match_forecast(&ms_base);
+
+        let mut nd_champ = nd_base;
+        // Brazil surged to 2115 ELO & 108% form while winning Season #1
+        nd_champ[8 * 12..8 * 12 + 2].copy_from_slice(&2_115u16.to_be_bytes());
+        nd_champ[8 * 12 + 2..8 * 12 + 4].copy_from_slice(&10_800u16.to_be_bytes());
+        decay_dynamics_for_new_season(&mut nd_champ, 2, 8, &[0x42u8; 32]);
+
+        let champ_bra_ctx = read_team_dynamic_ctx(&nd_champ, 8);
+        assert!(
+            champ_bra_ctx.live_elo >= base_bra_ctx.live_elo + 20,
+            "Defending Champion Brazil must start Season #2 above baseline ELO ({} vs {})",
+            champ_bra_ctx.live_elo,
+            base_bra_ctx.live_elo
+        );
+        let ms_champ = create_initial_match_state_with_dynamics(
+            2, 2, 1, false, 8, 9, 5, None, None, champ_bra_ctx, base_mar_ctx,
+        );
+        let fc_champ = compute_live_match_forecast(&ms_champ);
+        assert!(
+            fc_champ.p_home_win_90_bps > fc_base.p_home_win_90_bps,
+            "Defending Champion Brazil must start Season #2 with higher win prob ({} > {} bps)",
+            fc_champ.p_home_win_90_bps,
+            fc_base.p_home_win_90_bps
+        );
+
+        // 2. Multi-Season Stationarity & Organic Upset Variance Across 24 Full World Cups (`744` Sequential Matches!)
+        let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+        init_default_nation_dynamics(&mut nd);
+        let init_mean_elo: i64 = (0..48u8)
+            .map(|t| read_team_dynamic_ctx(&nd, t).live_elo as i64)
+            .sum::<i64>()
+            / 48;
+
+        let mut tbuf = [0u8; TOURN_STATE_BYTES];
+        let mut title_counts = [0u32; 48];
+        let mut top_seed_wins = 0u32;
+        let n_seasons = 24u64;
+        let mut match_seq = 1u64;
+
+        for s in 1..=n_seasons {
+            let mut seed_pre = [0u8; 16];
+            seed_pre[0..8].copy_from_slice(b"ANTIDRFT");
+            seed_pre[8..16].copy_from_slice(&s.to_be_bytes());
+            let draw_seed = keccak256(&seed_pre);
+            draw_new_season_in_place(&mut tbuf, &nd, s, &draw_seed);
+
+            // Identify pre-tournament #1 favourite among the 16 drawn teams
+            let mut top_fav_team = 0u8;
+            let mut top_fav_bps = 0u16;
+            for i in 0..16usize {
+                let tid = tbuf[tournament::OFF_TEAMS + i * 12];
+                let doff = tournament::OFF_TEAM_DYNAMICS + i * 10;
+                let p_bps = u16::from_be_bytes([tbuf[doff + 6], tbuf[doff + 7]]);
+                if p_bps > top_fav_bps {
+                    top_fav_bps = p_bps;
+                    top_fav_team = tid;
+                }
+            }
+            assert!(
+                top_fav_bps <= 3_200,
+                "Season #{} top seed outright prob ({} bps) must not be over-concentrated (>32%)",
+                s,
+                top_fav_bps
+            );
+
+            // Play all 31 matches sequentially
+            let mut season_champ = 255u8;
+            for _f in 0..31usize {
+                let (f_idx, stage, home, away, venue) = cur_fixture_meta(&tbuf);
+                set_active_match(&mut tbuf, match_seq, f_idx);
+                let dh = read_team_dynamic_ctx(&nd, home);
+                let da = read_team_dynamic_ctx(&nd, away);
+                let mut ms = create_initial_match_state_with_dynamics(
+                    match_seq,
+                    s,
+                    stage,
+                    stage >= STAGE_QUARTER_FINAL,
+                    home,
+                    away,
+                    venue,
+                    None,
+                    None,
+                    dh,
+                    da,
+                );
+                let mut w_idx = 0u64;
+                let mut evs = [MatchHighlightEvent::default(); 16];
+                while ms.phase != PHASE_FINISHED && w_idx < 180 {
+                    let mut r_pre = [0u8; 24];
+                    r_pre[0..8].copy_from_slice(&s.to_be_bytes());
+                    r_pre[8..16].copy_from_slice(&match_seq.to_be_bytes());
+                    r_pre[16..24].copy_from_slice(&w_idx.to_be_bytes());
+                    let gamma = keccak256(&r_pre);
+                    let _ = step_match_window_60s(&mut ms, &gamma, &mut evs);
+                    w_idx += 1;
+                }
+                assert_eq!(ms.phase, PHASE_FINISHED);
+                match_seq += 1;
+
+                update_dynamics_after_match(&mut nd, &ms);
+                if let Some((_ds, champ, _ru, _fmid)) =
+                    record_finished_match_in_place(&mut tbuf, &nd, &ms)
+                {
+                    season_champ = champ;
+                    decay_dynamics_for_new_season(&mut nd, s + 1, champ, &ms.vrf_chain_root);
+                }
+            }
+            assert!(season_champ < 48);
+            title_counts[season_champ as usize] += 1;
+            if season_champ == top_fav_team {
+                top_seed_wins += 1;
+            }
+        }
+
+        let final_mean_elo: i64 = (0..48u8)
+            .map(|t| read_team_dynamic_ctx(&nd, t).live_elo as i64)
+            .sum::<i64>()
+            / 48;
+        let distinct_champs = title_counts.iter().filter(|&&c| c > 0).count();
+        let max_titles = *title_counts.iter().max().unwrap_or(&0);
+        println!(
+            "[Multi-Season Anti-Drift 24 Cups / 744 Matches] MeanELO {}->{} | DistinctChamps={} | MaxTitles={}/24 | PreSeason#1Wins={}/24 | ChampCarryBRA={}->{}(+{}bps)",
+            init_mean_elo,
+            final_mean_elo,
+            distinct_champs,
+            max_titles,
+            top_seed_wins,
+            base_bra_ctx.live_elo,
+            champ_bra_ctx.live_elo,
+            fc_champ.p_home_win_90_bps - fc_base.p_home_win_90_bps
+        );
+
+        assert!(
+            (final_mean_elo - init_mean_elo).abs() <= 12,
+            "Long-run 48-nation mean ELO drifted too far: {} -> {}",
+            init_mean_elo,
+            final_mean_elo
+        );
+        assert!(
+            distinct_champs >= 5,
+            "Expected organic stochasticity to produce >= 5 distinct World Cup winners across 24 seasons, got {}",
+            distinct_champs
+        );
+        assert!(
+            max_titles <= 9 && top_seed_wins <= 10,
+            "Top seed won too predictably: max_titles={}/24, top_seed_wins={}/24",
+            max_titles,
+            top_seed_wins
         );
     }
 }

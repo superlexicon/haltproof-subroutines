@@ -359,7 +359,7 @@ pub struct MatchState {
     pub kickoff_second_half_team: u8,
     pub window_seq: u32,
     pub clock_sec: u16,          // Seconds elapsed (`0..7800`)
-    pub half_stoppage_sec: u16,  // Dynamic FIFA stoppage time accumulated this period
+    pub half_stoppage_sec: u16,  // Dynamic stoppage time accumulated this period
     pub score_home: u8,
     pub score_away: u8,
     pub pens_home: u8,
@@ -367,7 +367,7 @@ pub struct MatchState {
     pub reg90_recorded: bool,
     pub reg90_score_home: u8,
     pub reg90_score_away: u8,
-    pub market_state_epoch: u16,
+    pub telemetry_epoch: u16,
     pub poss_team: u8,           // 0=Home, 1=Away
     pub carrier_slot: u8,        // 0..10 within `poss_team`
     pub last_passer_slot: u8,    // 255 if none
@@ -417,7 +417,7 @@ pub struct TeamDynamicCtx {
 impl TeamDynamicCtx {
     pub fn from_nation(team_id: u8) -> Self {
         Self {
-            live_elo: get_nation(team_id).fifa_elo,
+            live_elo: get_nation(team_id).world_elo,
             form_bps: 10_000,
             fatigue_bps: 0,
             suspended_mask: 0,
@@ -491,7 +491,7 @@ impl MatchState {
         b[112..116].copy_from_slice(&self.bench_used_home.to_be_bytes());
         b[116..120].copy_from_slice(&self.bench_used_away.to_be_bytes());
         b[120..122].copy_from_slice(&self.event_count.to_be_bytes());
-        b[122..124].copy_from_slice(&self.market_state_epoch.to_be_bytes());
+        b[122..124].copy_from_slice(&self.telemetry_epoch.to_be_bytes());
 
         // Stats Home (24B: 124..148) & Away (24B: 148..172)
         b[124..148].copy_from_slice(&self.stats_home.encode_arr());
@@ -583,7 +583,7 @@ impl MatchState {
             reg90_recorded: b[23] != 0,
             reg90_score_home: b[66],
             reg90_score_away: b[67],
-            market_state_epoch: u16::from_be_bytes([b[122], b[123]]),
+            telemetry_epoch: u16::from_be_bytes([b[122], b[123]]),
             poss_team: b[36],
             carrier_slot: b[37],
             last_passer_slot: b[38],
@@ -628,11 +628,11 @@ impl MatchState {
             pending_vrf_req,
             live_elo_home: {
                 let v = u16::from_be_bytes([b[944], b[945]]);
-                if v > 0 { v } else { get_nation(b[19]).fifa_elo }
+                if v > 0 { v } else { get_nation(b[19]).world_elo }
             },
             live_elo_away: {
                 let v = u16::from_be_bytes([b[946], b[947]]);
-                if v > 0 { v } else { get_nation(b[20]).fifa_elo }
+                if v > 0 { v } else { get_nation(b[20]).world_elo }
             },
             form_home_bps: {
                 let v = u16::from_be_bytes([b[948], b[949]]);
@@ -681,7 +681,7 @@ fn decode_tactics(b: &[u8]) -> TeamTactics {
 // ─── Sub-Model 5: Pre-Match & Live In-Match Coach Tactical Optimizer ─────────
 
 pub fn select_prematch_tactics(own: &NationSquad, opp: &NationSquad) -> TeamTactics {
-    select_prematch_tactics_dyn(own, opp, own.fifa_elo, opp.fifa_elo, 10_000)
+    select_prematch_tactics_dyn(own, opp, own.world_elo, opp.world_elo, 10_000)
 }
 
 #[inline(never)]
@@ -762,10 +762,13 @@ pub fn build_starting_eleven_dyn(
 ) -> ([ActivePlayerSlot; 11], u32) {
     let slots = &FORMATIONS[(formation as usize) % NUM_FORMATIONS];
     let mut out = [ActivePlayerSlot::default(); 11];
+    // Bounded deterministic sharpness anchor (`±8%` max) so carried ELO & tournament form
+    // nudge probabilities realistically without swamping match-day stochastic variance!
     let sharp_anchor = clamp_i32(
-        (dyn_ctx.form_bps as i32) + ((dyn_ctx.live_elo as i32 - squad.fifa_elo as i32) * 4),
-        8_400,
-        11_600,
+        10_000 + ((dyn_ctx.form_bps as i32 - 10_000) / 2)
+            + ((dyn_ctx.live_elo as i32 - squad.world_elo as i32) * 2),
+        9_200,
+        10_800,
     ) as u16;
     let cap_init = clamp_i32(
         (46_000 * (10_000 - (dyn_ctx.fatigue_bps.min(2_500) as i32))) / 10_000,
@@ -972,7 +975,7 @@ pub fn create_initial_match_state_with_dynamics(
         reg90_recorded: false,
         reg90_score_home: 0,
         reg90_score_away: 0,
-        market_state_epoch: 1,
+        telemetry_epoch: 1,
         poss_team: 0,
         carrier_slot: 10,
         last_passer_slot: 255,
@@ -1090,6 +1093,11 @@ pub fn step_match_window_60s(
         ms.ball_x_dm = 525;
         ms.ball_y_dm = 340;
 
+        // Sample BOTH shared match-day team tactical/rhythm execution shocks (`σ ≈ 4.5%`) AND
+        // individual player match-day sharpness shocks (`σ ≈ 4.3%`) so underdogs retain realistic
+        // match-day upset potential and deterministic rating carry never causes predictable drift!
+        let team_rhythm_h = (sample_standard_normal_q16(&mut rng) * 450) >> 16;
+        let team_rhythm_a = (sample_standard_normal_q16(&mut rng) * 450) >> 16;
         let mut i = 0;
         while i < 11 {
             let z_h = sample_standard_normal_q16(&mut rng);
@@ -1097,9 +1105,9 @@ pub fn step_match_window_60s(
             let anch_h = ms.lineup_home[i].day_sharpness_bps as i32;
             let anch_a = ms.lineup_away[i].day_sharpness_bps as i32;
             ms.lineup_home[i].day_sharpness_bps =
-                clamp_i32(anch_h + ((z_h * 340) >> 16), 8_200, 11_800) as u16;
+                clamp_i32(anch_h + team_rhythm_h + ((z_h * 430) >> 16), 8_000, 12_000) as u16;
             ms.lineup_away[i].day_sharpness_bps =
-                clamp_i32(anch_a + ((z_a * 340) >> 16), 8_200, 11_800) as u16;
+                clamp_i32(anch_a + team_rhythm_a + ((z_a * 430) >> 16), 8_000, 12_000) as u16;
             i += 1;
         }
         push_ev(ms, new_events, &mut ev_len, EVT_KICKOFF, ko_team, 6, 255, 0);
@@ -1111,7 +1119,7 @@ pub fn step_match_window_60s(
         return ev_len;
     }
 
-    // Check FIFA Hydration / Cooling Breaks at 30' and 75' in humid 33C heat!
+    // Check Official Hydration / Cooling Breaks at 30' and 75' in humid 33C heat!
     let cur_min = ms.clock_sec / 60;
     if ms.env.requires_cooling_break {
         if cur_min >= 30 && (ms.cooling_breaks_done & 1) == 0 && ms.phase == PHASE_FIRST_HALF {
@@ -1224,7 +1232,7 @@ fn check_period_transitions(
             ms.reg90_recorded = true;
             ms.reg90_score_home = ms.score_home;
             ms.reg90_score_away = ms.score_away;
-            ms.market_state_epoch = ms.market_state_epoch.saturating_add(1);
+            ms.telemetry_epoch = ms.telemetry_epoch.saturating_add(1);
             if ms.is_knockout && ms.score_home == ms.score_away {
                 ms.phase = PHASE_EXTRA_TIME_1;
                 ms.clock_sec = 90 * 60;
@@ -1779,7 +1787,7 @@ fn step_single_lsm_event(
     };
     let eff_press_bps = (press_density_bps + final_third_squeeze).min(9_600);
 
-    // Baseline ball-circulation priors (in real FIFA matches ~75% of on-ball events are ground passes!)
+    // Baseline ball-circulation priors (in international soccer ~75% of on-ball events are ground passes!)
     act_logits[ACT_SHORT_PASS] += 84_000;
     act_logits[ACT_RECYCLE_BACK] += 36_000;
     act_logits[ACT_THROUGH_BALL] -= 22_000;
@@ -2215,7 +2223,7 @@ fn handle_player_injury(
             ms.lineup_away[slot_idx].flags |= 4;
             ms.lineup_away[slot_idx].knock_rem_events = 6;
         }
-        ms.market_state_epoch = ms.market_state_epoch.saturating_add(1);
+        ms.telemetry_epoch = ms.telemetry_epoch.saturating_add(1);
     add_stoppage_sec(ms, 30);
         if *ev_len < 16 {
             new_events[*ev_len] = MatchHighlightEvent {
@@ -2782,7 +2790,7 @@ fn resolve_foul_and_referee(
         }
         add_stoppage_sec(ms, 45);
         ms.set_piece_kind = SP_PENALTY;
-        ms.market_state_epoch = ms.market_state_epoch.saturating_add(1);
+        ms.telemetry_epoch = ms.telemetry_epoch.saturating_add(1);
     } else if att_ball_x >= 735 {
         ms.set_piece_kind = SP_DIRECT_FK;
     }
@@ -2805,7 +2813,7 @@ fn issue_card(
     let sq_idx = slot.squad_idx;
     let ev_kind = if direct_red {
         slot.flags |= 2;
-        ms.market_state_epoch = ms.market_state_epoch.saturating_add(1);
+        ms.telemetry_epoch = ms.telemetry_epoch.saturating_add(1);
         slot.rating_centi = slot.rating_centi.saturating_sub(220).max(300);
         if side == 0 {
             ms.stats_home.reds = ms.stats_home.reds.saturating_add(1);
@@ -2815,7 +2823,7 @@ fn issue_card(
         EVT_DIRECT_RED
     } else if slot.has_yellow() {
         slot.flags |= 2;
-        ms.market_state_epoch = ms.market_state_epoch.saturating_add(1);
+        ms.telemetry_epoch = ms.telemetry_epoch.saturating_add(1);
         slot.rating_centi = slot.rating_centi.saturating_sub(180).max(300);
         if side == 0 {
             ms.stats_home.yellows = ms.stats_home.yellows.saturating_add(1);
@@ -3687,7 +3695,7 @@ fn record_goal(
         (ms.lineup_away[scorer_slot].squad_idx, a_sq)
     };
 
-    ms.market_state_epoch = ms.market_state_epoch.saturating_add(1);
+    ms.telemetry_epoch = ms.telemetry_epoch.saturating_add(1);
     add_stoppage_sec(ms, 30);
     if *ev_len < 16 {
         new_events[*ev_len] = MatchHighlightEvent {

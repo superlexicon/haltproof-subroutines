@@ -1,7 +1,7 @@
 //! Sub-Model 8: Per-Block State-Conditioned Dixon-Coles / Time-Inhomogeneous Bivariate Poisson
-//! Live Probability & Fair-Odds Engine (`odds_pricing.rs`).
+//! Live Probabilistic Match Forecast & Telemetry Engine (`forecast_model.rs`).
 //!
-//! Recalculates exact, arbitrage-free (`sum == 10,000` bps) live probabilities after EVERY block
+//! Recalculates normalized (`sum == 10,000` bps) live match outcome probabilities after EVERY block
 //! from the full `MatchState` in 100% deterministic `Q16.16` integer arithmetic (`#![deny(clippy::float_arithmetic)]`):
 //!  1. Live Role-Adjusted On-Pitch XI Strength (`evaluate_role_fit` × `effort_bps` × `day_sharpness_bps`)
 //!     across Goalkeeper, Defense, Midfield, and Attack (immediately reflecting `Ronaldu @ CB`, subs, & knocks)
@@ -23,15 +23,15 @@ use crate::rosters_2026::get_nation;
 use crate::rosters_groups_af::SQUAD_SIZE;
 use crate::venues_and_roles::*;
 
-/// Maximum historical per-block odds ticks stored per match (`0'` pre-kickoff through `125'` FT).
-pub const MAX_ODDS_HISTORY_TICKS: usize = 148;
+/// Maximum historical per-block probability ticks stored per match (`0'` pre-kickoff through `125'` FT).
+pub const MAX_FORECAST_HISTORY_TICKS: usize = 148;
 
-/// Compact 12-byte per-block historical odds snapshot stored in `key_match_odds_history(match_id)`.
+/// Compact 12-byte per-block historical probability snapshot stored in `key_match_forecast_history(match_id)`.
 #[derive(Clone, Copy, Default)]
-pub struct MatchOddsTick {
+pub struct MatchForecastTick {
     pub window_seq: u16,
     pub minute: u8,
-    /// Bit 0: Goal occurred this window, Bit 1: Red card, Bit 2: Penalty pending, Bit 3: Reg90/FT settled
+    /// Bit 0: Goal occurred this window, Bit 1: Red card, Bit 2: Penalty pending, Bit 3: Reg90/FT completed
     pub flags: u8,
     pub p_home_win_90_bps: u16,
     pub p_draw_90_bps: u16,
@@ -39,7 +39,7 @@ pub struct MatchOddsTick {
     pub p_over_25_bps: u16,
 }
 
-impl MatchOddsTick {
+impl MatchForecastTick {
     pub const BYTE_LEN: usize = 12;
 
     pub fn encode_into(&self, out: &mut [u8]) {
@@ -53,24 +53,23 @@ impl MatchOddsTick {
     }
 }
 
-/// Complete 48-byte instantaneous live pricing & team-strength output for block `w`.
+/// Complete 48-byte instantaneous live match probability & team-strength telemetry for block `w`.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LiveMatchOdds {
+pub struct LiveMatchForecast {
     pub match_id: u64,
     pub window_seq: u32,
     pub clock_sec: u16,
-    /// Monotonically increments on discontinuous jump events (Goal, Red Card, Penalty, Reg90/FT)
-    /// so `BettingExchange` & market-makers can auto-invalidate stale pre-goal resting quotes!
-    pub market_state_epoch: u16,
+    /// Monotonically increments on discontinuous jump events (Goal, Red Card, Penalty, Reg90/FT).
+    pub telemetry_epoch: u16,
     /// 90-minute + stoppage `1X2` probabilities (`p_home + p_draw + p_away == 10_000` bps guaranteed).
     pub p_home_win_90_bps: u16,
     pub p_draw_90_bps: u16,
     pub p_away_win_90_bps: u16,
     /// Tie Winner / To-Advance (`p_home_adv + p_away_adv == 10_000` bps; includes ET + Pens in knockout,
-    /// or Draw-No-Bet conditional probability in group stage).
+    /// or conditional decisive-winner probability in group stage).
     pub p_home_advance_bps: u16,
     pub p_away_advance_bps: u16,
-    /// 90-minute + stoppage Total Goals `Over 2.5` (`0..10_000` bps).
+    /// 90-minute + stoppage Total Goals `3+` (`0..10_000` bps).
     pub p_over_25_bps: u16,
     /// 90-minute + stoppage Both Teams To Score `YES` (`0..10_000` bps).
     pub p_btts_yes_bps: u16,
@@ -89,7 +88,7 @@ pub struct LiveMatchOdds {
     pub phase: u8,
 }
 
-impl LiveMatchOdds {
+impl LiveMatchForecast {
     pub const BYTE_LEN: usize = 48;
 
     pub fn encode(&self) -> [u8; Self::BYTE_LEN] {
@@ -97,7 +96,7 @@ impl LiveMatchOdds {
         b[0..8].copy_from_slice(&self.match_id.to_be_bytes());
         b[8..12].copy_from_slice(&self.window_seq.to_be_bytes());
         b[12..14].copy_from_slice(&self.clock_sec.to_be_bytes());
-        b[14..16].copy_from_slice(&self.market_state_epoch.to_be_bytes());
+        b[14..16].copy_from_slice(&self.telemetry_epoch.to_be_bytes());
         b[16..18].copy_from_slice(&self.p_home_win_90_bps.to_be_bytes());
         b[18..20].copy_from_slice(&self.p_draw_90_bps.to_be_bytes());
         b[20..22].copy_from_slice(&self.p_away_win_90_bps.to_be_bytes());
@@ -117,8 +116,8 @@ impl LiveMatchOdds {
         b
     }
 
-    pub fn to_history_tick(&self, event_flags: u8) -> MatchOddsTick {
-        MatchOddsTick {
+    pub fn to_history_tick(&self, event_flags: u8) -> MatchForecastTick {
+        MatchForecastTick {
             window_seq: (self.window_seq.min(65_535)) as u16,
             minute: (self.clock_sec / 60).min(250) as u8,
             flags: event_flags
@@ -215,17 +214,17 @@ fn evaluate_side_live_power(ms: &MatchState, side: u8) -> SideLivePower {
     let mid_avg = if mid_cnt > 0 { mid_sum / mid_cnt } else { 4_500 };
     let att_avg = if att_cnt > 0 { att_sum / att_cnt } else { 4_500 };
 
-    // Blend live on-pitch role-adjusted ratings with live dynamic World Cup Elo, Form & Fatigue!
+    // Blend live on-pitch role-adjusted ratings with live dynamic World Cup Elo & Fatigue
+    // (without double-counting `form_bps`, which already modulates `day_sharpness_bps` on pitch!)
     let live_elo = if side == 0 { ms.live_elo_home } else { ms.live_elo_away };
-    let eff_elo = if live_elo > 0 { live_elo as i32 } else { sq.fifa_elo as i32 };
-    let raw_form = if side == 0 { ms.form_home_bps } else { ms.form_away_bps };
-    let eff_form = if raw_form > 0 { raw_form as i32 } else { 10_000 };
+    let base_elo = sq.world_elo as i32;
+    let eff_elo = if live_elo > 0 { live_elo as i32 } else { base_elo };
     let fat_bps = if side == 0 {
         ms.fatigue_home_bps as i32
     } else {
         ms.fatigue_away_bps as i32
     };
-    let elo_adj = (eff_elo - 1_850) * 5 + ((eff_form - 10_000) * 3) / 5 - (fat_bps * 2) / 5;
+    let elo_adj = (base_elo - 1_850) * 4 + (eff_elo - base_elo) * 3 - (fat_bps * 2) / 5;
     let venue = &VENUES_2026[(ms.venue_id as usize) % 16];
     let host_bonus = if venue.host_nation_id == team_id {
         220
@@ -467,7 +466,7 @@ fn convolve_dixon_coles_bps(
 
 /// Evaluates complete live block-current probabilities & team power telemetry for `ms`.
 #[inline(never)]
-pub fn compute_live_match_odds(ms: &MatchState) -> LiveMatchOdds {
+pub fn compute_live_match_forecast(ms: &MatchState) -> LiveMatchForecast {
     let ph = evaluate_side_live_power(ms, 0);
     let pa = evaluate_side_live_power(ms, 1);
     let (lam_h_per90, lam_a_per90) = compute_instantaneous_per90_rates_milli(ms, &ph, &pa);
@@ -502,15 +501,15 @@ pub fn compute_live_match_odds(ms: &MatchState) -> LiveMatchOdds {
         }
     }
 
-    // ── A. 90-Minute Regulation Markets (`1X2`, `Over 2.5`, `BTTS`) ──
-    let reg_settled = ms.reg90_recorded || ms.phase >= PHASE_EXTRA_TIME_1;
+    // ── A. 90-Minute Regulation Outcomes (`1X2`, `3+ Goals`, `BTTS`) ──
+    let reg_concluded = ms.reg90_recorded || ms.phase >= PHASE_EXTRA_TIME_1;
     let (reg_gh, reg_ga) = if ms.reg90_recorded {
         (ms.reg90_score_home, ms.reg90_score_away)
     } else {
         (ms.score_home, ms.score_away)
     };
 
-    let (p_home_90, p_draw_90, p_away_90, p_over_25, p_btts_yes, rem_90_h, rem_90_a) = if reg_settled
+    let (p_home_90, p_draw_90, p_away_90, p_over_25, p_btts_yes, rem_90_h, rem_90_a) = if reg_concluded
         || ms.phase == PHASE_FINISHED
     {
         let (wh, d, wa) = if reg_gh > reg_ga {
@@ -588,7 +587,7 @@ pub fn compute_live_match_odds(ms: &MatchState) -> LiveMatchOdds {
         let ha = (p_home_90 as i32 + (((p_draw_90 as i32) * p_win_if_draw) / 10_000)).clamp(1, 9_999) as u16;
         (ha, 10_000 - ha, rem_90_h as u16, rem_90_a as u16)
     } else {
-        // Group / Friendly Draw-No-Bet conditional probability
+        // Group / Exhibition conditional decisive-winner probability
         let non_draw = (p_home_90 + p_away_90).max(1) as i32;
         let ha = if p_home_90 + p_away_90 == 0 {
             5_000
@@ -611,11 +610,11 @@ pub fn compute_live_match_odds(ms: &MatchState) -> LiveMatchOdds {
         (nh, p_none, na)
     };
 
-    LiveMatchOdds {
+    LiveMatchForecast {
         match_id: ms.match_id,
         window_seq: ms.window_seq,
         clock_sec: ms.clock_sec,
-        market_state_epoch: ms.market_state_epoch,
+        telemetry_epoch: ms.telemetry_epoch,
         p_home_win_90_bps: p_home_90,
         p_draw_90_bps: p_draw_90,
         p_away_win_90_bps: p_away_90,

@@ -14,7 +14,7 @@ pub struct NationSquad {
     pub group: u8, // 0='A' .. 11='L'
     pub code: [u8; 3],
     pub name: [u8; 22],
-    pub fifa_elo: u16,
+    pub world_elo: u16,
     pub coach: CoachBlueprint,
     pub players: [PlayerBlueprint; SQUAD_SIZE],
 }
@@ -46,7 +46,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP A ═══════════════════════════════
     // 0: Mexico
     NationSquad {
-        id: 0, group: 0, code: pack_bytes("MEX"), name: pack_bytes("Mexico"), fifa_elo: 1825,
+        id: 0, group: 0, code: pack_bytes("MEX"), name: pack_bytes("Mexico"), world_elo: 1825,
         coach: CoachBlueprint { name: pack_bytes("Javyer Agirre"), pref_formation: FORM_4231, tactical_acumen: 81, pragmatism: 84, base_aggression: 76, pressing_pref: 72, directness_pref: 62, game_management: 83 },
         players: [
             p!("Gilyermo Ochoah", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 79, [0,0,0,0,2,0,8], 185, 78, 40, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -72,7 +72,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 1: South Africa
     NationSquad {
-        id: 1, group: 0, code: pack_bytes("RSA"), name: pack_bytes("South Africa"), fifa_elo: 1645,
+        id: 1, group: 0, code: pack_bytes("RSA"), name: pack_bytes("South Africa"), world_elo: 1645,
         coach: CoachBlueprint { name: pack_bytes("Hugu Brooz"), pref_formation: FORM_4231, tactical_acumen: 77, pragmatism: 85, base_aggression: 66, pressing_pref: 64, directness_pref: 68, game_management: 80 },
         players: [
             p!("Ronwenn Wilyams", POS_GK, 0, ROLE_SWEEPER_KEEPER, 78, [0,6,2,0,4,2,8], 184, 79, 34, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -97,7 +97,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 2: Korea Republic
     NationSquad {
-        id: 2, group: 0, code: pack_bytes("KOR"), name: pack_bytes("Korea Republic"), fifa_elo: 1835,
+        id: 2, group: 0, code: pack_bytes("KOR"), name: pack_bytes("Korea Republic"), world_elo: 1835,
         coach: CoachBlueprint { name: pack_bytes("Hong Myung-boh"), pref_formation: FORM_4231, tactical_acumen: 79, pragmatism: 78, base_aggression: 72, pressing_pref: 78, directness_pref: 56, game_management: 78 },
         players: [
             p!("Jo Hyeon-wuh", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 79, [0,-2,0,0,5,0,5], 189, 76, 34, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -122,7 +122,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 3: Czechia
     NationSquad {
-        id: 3, group: 0, code: pack_bytes("CZE"), name: pack_bytes("Czechia"), fifa_elo: 1795,
+        id: 3, group: 0, code: pack_bytes("CZE"), name: pack_bytes("Czechia"), world_elo: 1795,
         coach: CoachBlueprint { name: pack_bytes("Miroslaf Koubek"), pref_formation: FORM_3421, tactical_acumen: 79, pragmatism: 82, base_aggression: 75, pressing_pref: 74, directness_pref: 72, game_management: 79 },
         players: [
             p!("Matey Kovar", POS_GK, 0, ROLE_SWEEPER_KEEPER, 79, [0,6,2,0,3,3,4], 196, 88, 26, FOOT_RIGHT, 0),
@@ -149,7 +149,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP B ═══════════════════════════════
     // 4: Canada
     NationSquad {
-        id: 4, group: 1, code: pack_bytes("CAN"), name: pack_bytes("Canada"), fifa_elo: 1815,
+        id: 4, group: 1, code: pack_bytes("CAN"), name: pack_bytes("Canada"), world_elo: 1815,
         coach: CoachBlueprint { name: pack_bytes("Jessy Marsh"), pref_formation: FORM_442, tactical_acumen: 79, pragmatism: 62, base_aggression: 86, pressing_pref: 91, directness_pref: 76, game_management: 72 },
         players: [
             p!("Maxym Krepeau", POS_GK, 0, ROLE_SWEEPER_KEEPER, 77, [0,2,0,0,5,1,6], 185, 82, 32, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -174,7 +174,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 5: Bosnia and Herzegovina
     NationSquad {
-        id: 5, group: 1, code: pack_bytes("BIH"), name: pack_bytes("Bosnia and Herzegovina"), fifa_elo: 1660,
+        id: 5, group: 1, code: pack_bytes("BIH"), name: pack_bytes("Bosnia and Herzegovina"), world_elo: 1660,
         coach: CoachBlueprint { name: pack_bytes("Sergei Barbares"), pref_formation: FORM_352, tactical_acumen: 74, pragmatism: 79, base_aggression: 77, pressing_pref: 63, directness_pref: 72, game_management: 75 },
         players: [
             p!("Nikolah Vasily", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 77, [0,1,0,0,2,3,4], 193, 86, 30, FOOT_RIGHT, 0),
@@ -199,7 +199,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 6: Qatar
     NationSquad {
-        id: 6, group: 1, code: pack_bytes("QAT"), name: pack_bytes("Qatar"), fifa_elo: 1650,
+        id: 6, group: 1, code: pack_bytes("QAT"), name: pack_bytes("Qatar"), world_elo: 1650,
         coach: CoachBlueprint { name: pack_bytes("Julenn Lopetegi"), pref_formation: FORM_433, tactical_acumen: 82, pragmatism: 76, base_aggression: 62, pressing_pref: 68, directness_pref: 38, game_management: 81 },
         players: [
             p!("Meshal Barshamm", POS_GK, 0, ROLE_SWEEPER_KEEPER, 75, [0,3,1,0,5,-2,4], 180, 74, 28, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -224,7 +224,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 7: Switzerland
     NationSquad {
-        id: 7, group: 1, code: pack_bytes("SUI"), name: pack_bytes("Switzerland"), fifa_elo: 1875,
+        id: 7, group: 1, code: pack_bytes("SUI"), name: pack_bytes("Switzerland"), world_elo: 1875,
         coach: CoachBlueprint { name: pack_bytes("Muratt Yakinn"), pref_formation: FORM_3421, tactical_acumen: 84, pragmatism: 85, base_aggression: 70, pressing_pref: 75, directness_pref: 52, game_management: 85 },
         players: [
             p!("Gregor Kobell", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 86, [0,2,0,0,4,6,6], 195, 88, 28, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -251,7 +251,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP C ═══════════════════════════════
     // 8: Brazil
     NationSquad {
-        id: 8, group: 2, code: pack_bytes("BRA"), name: pack_bytes("Brazil"), fifa_elo: 2045,
+        id: 8, group: 2, code: pack_bytes("BRA"), name: pack_bytes("Brazil"), world_elo: 2045,
         coach: CoachBlueprint { name: pack_bytes("Karlo Anchelotti"), pref_formation: FORM_4231, tactical_acumen: 94, pragmatism: 86, base_aggression: 74, pressing_pref: 72, directness_pref: 55, game_management: 95 },
         players: [
             p!("Alisson Bekker", POS_GK, 0, ROLE_SWEEPER_KEEPER, 89, [0,8,4,0,6,6,10], 193, 91, 33, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -276,7 +276,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 9: Morocco
     NationSquad {
-        id: 9, group: 2, code: pack_bytes("MAR"), name: pack_bytes("Morocco"), fifa_elo: 1895,
+        id: 9, group: 2, code: pack_bytes("MAR"), name: pack_bytes("Morocco"), world_elo: 1895,
         coach: CoachBlueprint { name: pack_bytes("Waleed Regragi"), pref_formation: FORM_4141_LOW, tactical_acumen: 88, pragmatism: 93, base_aggression: 72, pressing_pref: 64, directness_pref: 76, game_management: 90 },
         players: [
             p!("Yassinn Bounu", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 85, [0,3,0,0,5,4,10], 195, 82, 35, FOOT_LEFT, TRAIT_CLUTCH_BIG_GAME),
@@ -301,7 +301,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 10: Haiti
     NationSquad {
-        id: 10, group: 2, code: pack_bytes("HAI"), name: pack_bytes("Haiti"), fifa_elo: 1540,
+        id: 10, group: 2, code: pack_bytes("HAI"), name: pack_bytes("Haiti"), world_elo: 1540,
         coach: CoachBlueprint { name: pack_bytes("Sebastyen Mignay"), pref_formation: FORM_442, tactical_acumen: 71, pragmatism: 83, base_aggression: 76, pressing_pref: 62, directness_pref: 80, game_management: 73 },
         players: [
             p!("Johny Plaside", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 71, [0,0,0,0,1,2,4], 181, 81, 38, FOOT_RIGHT, 0),
@@ -326,7 +326,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 11: Scotland
     NationSquad {
-        id: 11, group: 2, code: pack_bytes("SCO"), name: pack_bytes("Scotland"), fifa_elo: 1765,
+        id: 11, group: 2, code: pack_bytes("SCO"), name: pack_bytes("Scotland"), world_elo: 1765,
         coach: CoachBlueprint { name: pack_bytes("Steev Klarke"), pref_formation: FORM_541_BUS, tactical_acumen: 79, pragmatism: 89, base_aggression: 80, pressing_pref: 65, directness_pref: 74, game_management: 81 },
         players: [
             p!("Anguz Gunnn", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 77, [0,1,0,0,2,4,3], 196, 86, 30, FOOT_RIGHT, 0),
@@ -353,7 +353,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP D ═══════════════════════════════
     // 12: United States
     NationSquad {
-        id: 12, group: 3, code: pack_bytes("USA"), name: pack_bytes("United States"), fifa_elo: 1840,
+        id: 12, group: 3, code: pack_bytes("USA"), name: pack_bytes("United States"), world_elo: 1840,
         coach: CoachBlueprint { name: pack_bytes("Maurisio Pokettino"), pref_formation: FORM_4231, tactical_acumen: 86, pragmatism: 74, base_aggression: 81, pressing_pref: 86, directness_pref: 56, game_management: 80 },
         players: [
             p!("Matty Turnarr", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 77, [0,-3,-2,0,4,3,4], 191, 84, 32, FOOT_RIGHT, 0),
@@ -378,7 +378,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 13: Paraguay
     NationSquad {
-        id: 13, group: 3, code: pack_bytes("PAR"), name: pack_bytes("Paraguay"), fifa_elo: 1805,
+        id: 13, group: 3, code: pack_bytes("PAR"), name: pack_bytes("Paraguay"), world_elo: 1805,
         coach: CoachBlueprint { name: pack_bytes("Gustavu Alfaru"), pref_formation: FORM_442, tactical_acumen: 82, pragmatism: 91, base_aggression: 84, pressing_pref: 66, directness_pref: 78, game_management: 88 },
         players: [
             p!("Robertu Fernandesh", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 77, [0,0,0,0,2,3,6], 191, 84, 38, FOOT_RIGHT, 0),
@@ -403,7 +403,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 14: Australia
     NationSquad {
-        id: 14, group: 3, code: pack_bytes("AUS"), name: pack_bytes("Australia"), fifa_elo: 1755,
+        id: 14, group: 3, code: pack_bytes("AUS"), name: pack_bytes("Australia"), world_elo: 1755,
         coach: CoachBlueprint { name: pack_bytes("Toni Popovik"), pref_formation: FORM_3421, tactical_acumen: 79, pragmatism: 86, base_aggression: 79, pressing_pref: 70, directness_pref: 71, game_management: 82 },
         players: [
             p!("Matyew Ryann", POS_GK, 0, ROLE_SWEEPER_KEEPER, 77, [0,6,2,0,4,1,7], 184, 82, 34, FOOT_RIGHT, 0),
@@ -428,7 +428,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 15: Türkiye
     NationSquad {
-        id: 15, group: 3, code: pack_bytes("TUR"), name: pack_bytes("Turkiye"), fifa_elo: 1845,
+        id: 15, group: 3, code: pack_bytes("TUR"), name: pack_bytes("Turkiye"), world_elo: 1845,
         coach: CoachBlueprint { name: pack_bytes("Vinchenzo Montela"), pref_formation: FORM_4231, tactical_acumen: 83, pragmatism: 75, base_aggression: 79, pressing_pref: 77, directness_pref: 58, game_management: 78 },
         players: [
             p!("Mertt Gunokk", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 79, [0,3,0,0,2,4,6], 196, 90, 37, FOOT_RIGHT, TRAIT_CLUTCH_BIG_GAME),
@@ -455,7 +455,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP E ═══════════════════════════════
     // 16: Germany
     NationSquad {
-        id: 16, group: 4, code: pack_bytes("GER"), name: pack_bytes("Germany"), fifa_elo: 2015,
+        id: 16, group: 4, code: pack_bytes("GER"), name: pack_bytes("Germany"), world_elo: 2015,
         coach: CoachBlueprint { name: pack_bytes("Julyan Nagelsman"), pref_formation: FORM_4231, tactical_acumen: 91, pragmatism: 73, base_aggression: 84, pressing_pref: 88, directness_pref: 46, game_management: 83 },
         players: [
             p!("Mark-Andray ter Stegenn", POS_GK, 0, ROLE_SWEEPER_KEEPER, 87, [0,11,5,0,4,4,8], 187, 85, 34, FOOT_EITHER, 0),
@@ -480,7 +480,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 17: Curaçao
     NationSquad {
-        id: 17, group: 4, code: pack_bytes("CUW"), name: pack_bytes("Curacao"), fifa_elo: 1555,
+        id: 17, group: 4, code: pack_bytes("CUW"), name: pack_bytes("Curacao"), world_elo: 1555,
         coach: CoachBlueprint { name: pack_bytes("Dikk Advokat"), pref_formation: FORM_4141_LOW, tactical_acumen: 80, pragmatism: 88, base_aggression: 68, pressing_pref: 58, directness_pref: 72, game_management: 85 },
         players: [
             p!("Eloy Roomm", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 72, [0,1,0,0,1,3,5], 188, 83, 37, FOOT_RIGHT, 0),
@@ -505,7 +505,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 18: Côte d'Ivoire
     NationSquad {
-        id: 18, group: 4, code: pack_bytes("CIV"), name: pack_bytes("Cote d'Ivoire"), fifa_elo: 1810,
+        id: 18, group: 4, code: pack_bytes("CIV"), name: pack_bytes("Cote d'Ivoire"), world_elo: 1810,
         coach: CoachBlueprint { name: pack_bytes("Emerz Faey"), pref_formation: FORM_433, tactical_acumen: 80, pragmatism: 81, base_aggression: 76, pressing_pref: 74, directness_pref: 62, game_management: 80 },
         players: [
             p!("Yahia Fofannah", POS_GK, 0, ROLE_SWEEPER_KEEPER, 78, [0,3,1,0,5,4,4], 194, 86, 25, FOOT_RIGHT, 0),
@@ -530,7 +530,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 19: Ecuador
     NationSquad {
-        id: 19, group: 4, code: pack_bytes("ECU"), name: pack_bytes("Ecuador"), fifa_elo: 1885,
+        id: 19, group: 4, code: pack_bytes("ECU"), name: pack_bytes("Ecuador"), world_elo: 1885,
         coach: CoachBlueprint { name: pack_bytes("Sebastyan Bekasese"), pref_formation: FORM_3421, tactical_acumen: 82, pragmatism: 77, base_aggression: 83, pressing_pref: 84, directness_pref: 64, game_management: 78 },
         players: [
             p!("Ernan Galindez", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 76, [0,0,0,0,3,3,6], 189, 85, 39, FOOT_RIGHT, 0),
@@ -557,7 +557,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     // ═══════════════════════════════ GROUP F ═══════════════════════════════
     // 20: Netherlands
     NationSquad {
-        id: 20, group: 5, code: pack_bytes("NED"), name: pack_bytes("Netherlands"), fifa_elo: 1965,
+        id: 20, group: 5, code: pack_bytes("NED"), name: pack_bytes("Netherlands"), world_elo: 1965,
         coach: CoachBlueprint { name: pack_bytes("Ronaldd Koemann"), pref_formation: FORM_433, tactical_acumen: 85, pragmatism: 79, base_aggression: 75, pressing_pref: 78, directness_pref: 52, game_management: 83 },
         players: [
             p!("Bartt Verbruggenn", POS_GK, 0, ROLE_SWEEPER_KEEPER, 82, [0,7,2,0,5,4,5], 194, 86, 23, FOOT_RIGHT, 0),
@@ -582,7 +582,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 21: Japan
     NationSquad {
-        id: 21, group: 5, code: pack_bytes("JPN"), name: pack_bytes("Japan"), fifa_elo: 1895,
+        id: 21, group: 5, code: pack_bytes("JPN"), name: pack_bytes("Japan"), world_elo: 1895,
         coach: CoachBlueprint { name: pack_bytes("Hajimay Moriyasu"), pref_formation: FORM_3421, tactical_acumen: 86, pragmatism: 84, base_aggression: 76, pressing_pref: 84, directness_pref: 54, game_management: 86 },
         players: [
             p!("Zyonn Suzuky", POS_GK, 0, ROLE_SWEEPER_KEEPER, 78, [0,5,1,0,5,6,2], 190, 91, 23, FOOT_RIGHT, 0),
@@ -593,7 +593,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
             p!("Kaoru Mytoma", POS_WB, POS_LW, ROLE_INSIDE_FORWARD, 84, [5,5,13,-1,13,-1,6], 178, 73, 29, FOOT_RIGHT, TRAIT_CUTS_INSIDE | TRAIT_HUGS_TOUCHLINE),
             p!("Wataru Endoh", POS_DM, 0, ROLE_ANCHOR_DM, 82, [0,4,3,9,1,7,9], 178, 76, 33, FOOT_RIGHT, TRAIT_DIVES_INTO_TACKLES | TRAIT_AERIAL_POWERHOUSE),
             p!("Hidemasa Moritah", POS_CM, POS_DM, ROLE_DEEP_PLAYMAKER, 81, [2,7,6,6,3,4,8], 177, 74, 31, FOOT_RIGHT, TRAIT_PRESS_PROVEN),
-            p!("Takefusa Kuboh", POS_AM, POS_RW, ROLE_ADVANCED_PLAYMAKER, 84, [5,9,12,-3,10,-3,6], 173, 67, 25, FOOT_LEFT, TRAIT_CUTS_INSIDE | TRAIT_KILLER_THROUGH_BALL),
+            p!("Takefuza Kubh", POS_AM, POS_RW, ROLE_ADVANCED_PLAYMAKER, 84, [5,9,12,-3,10,-3,6], 173, 67, 25, FOOT_LEFT, TRAIT_CUTS_INSIDE | TRAIT_KILLER_THROUGH_BALL),
             p!("Takumy Minaminu", POS_AM, POS_SS, ROLE_INSIDE_FORWARD, 80, [6,5,7,-1,6,0,6], 174, 68, 31, FOOT_RIGHT, TRAIT_BEATS_OFFSIDE_TRAP),
             p!("Ayasay Uedah", POS_ST, 0, ROLE_POACHER_ST, 79, [7,1,3,-3,6,7,4], 182, 76, 27, FOOT_RIGHT, TRAIT_AERIAL_POWERHOUSE),
             p!("Keisukay Osakoh", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 75, [0,2,0,0,2,2,3], 187, 84, 26, FOOT_RIGHT, 0),
@@ -607,7 +607,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 22: Sweden
     NationSquad {
-        id: 22, group: 5, code: pack_bytes("SWE"), name: pack_bytes("Sweden"), fifa_elo: 1815,
+        id: 22, group: 5, code: pack_bytes("SWE"), name: pack_bytes("Sweden"), world_elo: 1815,
         coach: CoachBlueprint { name: pack_bytes("Grayam Pottar"), pref_formation: FORM_433, tactical_acumen: 84, pragmatism: 73, base_aggression: 76, pressing_pref: 80, directness_pref: 48, game_management: 78 },
         players: [
             p!("Viktarr Johanssonn", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 77, [0,1,0,0,4,2,4], 186, 82, 27, FOOT_RIGHT, 0),
@@ -632,7 +632,7 @@ pub static TEAMS_GROUPS_AF: [NationSquad; 24] = [
     },
     // 23: Tunisia
     NationSquad {
-        id: 23, group: 5, code: pack_bytes("TUN"), name: pack_bytes("Tunisia"), fifa_elo: 1690,
+        id: 23, group: 5, code: pack_bytes("TUN"), name: pack_bytes("Tunisia"), world_elo: 1690,
         coach: CoachBlueprint { name: pack_bytes("Sabry Lamoushi"), pref_formation: FORM_4141_LOW, tactical_acumen: 77, pragmatism: 89, base_aggression: 76, pressing_pref: 62, directness_pref: 70, game_management: 82 },
         players: [
             p!("Bechirr Ben Saidd", POS_GK, 0, ROLE_SHOT_STOPPER_GK, 74, [0,0,0,0,2,4,4], 194, 86, 31, FOOT_RIGHT, 0),
