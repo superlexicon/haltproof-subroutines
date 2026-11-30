@@ -70,6 +70,7 @@ const KEY_GROUP_TABLE: &[u8] = b"lwc:grp_tbl"; // 48 * 10 = 480 bytes
 const KEY_TOURN_STATE: &[u8] = b"lwc:trn_st";  // 1,008 bytes TournamentState (base 848 + 160 dynamic tail)
 const KEY_NATION_DYNAMICS: &[u8] = b"lwc:ndyn"; // 48 * 12 = 576 bytes NationDynamicsBuf
 const KEY_QUEUED_CUSTOM: &[u8] = b"lwc:q_cust"; // 27 bytes QueuedCustomMatch when queued
+const KEY_LAST_VRF_REQ_BLK: &[u8] = b"lwc:vrf_blk"; // last block a VRF window request was issued
 
 const EV_INITIALIZED: [u8; 32] =
     event_topic("LexiWorldCupInitialized(address,address,uint64,bytes32)");
@@ -128,6 +129,7 @@ hps_entry! {
     "startCustomLineupMatch(uint64,uint64,uint64,bool,bytes,bytes)"                    => handle_start_custom_lineup_match,
     "startWorldCupSeason()"                                                            => handle_start_world_cup_season,
     "stepTournamentIfIdle()"                                                           => handle_step_tournament_if_idle,
+    "setMinValidators(uint64)"                                                         => handle_set_min_validators,
     "submitMatchForecast(uint64,uint64)"                                               => handle_submit_match_forecast,
     "onVrfFulfilled(bytes32,bytes32,bytes32,uint64,uint64)"                            => handle_on_vrf_fulfilled,
     "getMatchState(uint64)"                                                            => handle_get_match_state,
@@ -413,11 +415,48 @@ fn handle_start_world_cup_season(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_set_min_validators(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 0 {
+        return Err(-2);
+    }
+    let mut admin = [0u8; 20];
+    if storage::get_into(KEY_ADMIN, &mut admin) != Some(20) || context::msg_sender() != admin {
+        return Err(-403);
+    }
+    let min_vals = args.u64(0).ok_or(-3)?.max(1);
+    storage::set_u64(KEY_MIN_VALS, min_vals);
+    ret::write_bool(true);
+    Ok(())
+}
+
 fn handle_step_tournament_if_idle(_args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) == 0 {
         return Err(-2);
     }
     if let Some(live_id) = active_in_progress_match_id() {
+        let last_req_blk = storage::get_u64(KEY_LAST_VRF_REQ_BLK);
+        let now_blk = context::block_number();
+        // Self-healing VRF epoch-rotation / validator-restart recovery:
+        // If an in-progress match's pending VRF request has not been fulfilled for > 10 blocks
+        // (e.g. validator set rotated mid-match or validators restarted), re-request the current
+        // window's deterministic seed on the active VRF epoch!
+        if now_blk > last_req_blk.saturating_add(10) {
+            let mut raw_ms = [0u8; MatchState::BYTE_LEN];
+            if let Some(sn) = storage::get_into(key_match_state(live_id).as_slice(), &mut raw_ms) {
+                if let Some(mut ms) = MatchState::decode(&raw_ms[..sn]) {
+                    if ms.phase < PHASE_FINISHED {
+                        let new_req = request_next_vrf_window(&ms)?;
+                        ms.pending_vrf_req = new_req;
+                        let enc = ms.encode();
+                        storage::set(key_match_state(live_id).as_slice(), &enc);
+                        storage::set(
+                            key_vrf_req_to_match(&new_req).as_slice(),
+                            &live_id.to_be_bytes(),
+                        );
+                    }
+                }
+            }
+        }
         ret::write_u64_word(live_id);
         return Ok(());
     }
@@ -539,6 +578,7 @@ fn request_next_vrf_window(ms: &MatchState) -> Result<[u8; 32], i32> {
     if rc < 32 {
         return Err(-12);
     }
+    storage::set_u64(KEY_LAST_VRF_REQ_BLK, context::block_number());
     Ok(ret_word)
 }
 
