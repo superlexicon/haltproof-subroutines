@@ -60,6 +60,7 @@ cargo run --release -p cargo-hps -- studio --sandbox --bind 0.0.0.0:4770
 
 ## Documentation
 
+- **[`crates/hps-sdk/README.md`](crates/hps-sdk/README.md)** — **Self-Contained `hps-sdk` Guest API & HFS Studio Authoring Reference** (also served at `GET /api/sdk-context` by `cargo hps studio` and pre-loaded as the AI Copilot system reference in HFS Studio IDE so connected LLMs can author full-stack `#![no_std]` Rust + `window.HFS` apps offline or online without scanning other repositories).
 - **[`docs/END_TO_END_GUIDE.md`](docs/END_TO_END_GUIDE.md)** — Architecture overview, Option 4A corporate topology, parallel-execution target declarations, and `hps-sdk` authoring guide.
 - **[`docs/CORPORATE_CHARTER_ROLES_AND_AUTHORIZATION.md`](docs/CORPORATE_CHARTER_ROLES_AND_AUTHORIZATION.md)** — `CorporateCharter` lifecycle (`PENDING_RATIFICATION` $\to$ `ACTIVE` via First Shareholder Resolution), pre-defined unassigned roles, `StageRole` & scoped `FunctionAuthRule` wire formats, and module capability governance.
 - **[`docs/SHARE_CAPITAL_OPERATIONS_AND_DEX_CLOB.md`](docs/SHARE_CAPITAL_OPERATIONS_AND_DEX_CLOB.md)** — Segregation of duties (`shareEscrowAccount` vs. `operatingRevenueAccount` vs. `AccountingLedger`), share-backed futures underwriting, 3-step share-transfer call auctions, and `DexClob` MEV-proof AVL orderbook specification.

@@ -41,6 +41,11 @@ const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB max request body
 const MAX_RUST_SOURCE_BYTES: usize = 256 * 1024; // 256 KiB max single-file HFS source
 const COMPILE_TIMEOUT_SECS: u64 = 20;
 const TEST_TIMEOUT_SECS: u64 = 25;
+const LLM_PROXY_TIMEOUT_SECS: u64 = 120;
+
+/// Compile-time embedded fallback of `crates/hps-sdk/README.md` so standalone / offline
+/// `cargo hps studio` binaries always serve the complete AI Copilot & developer reference.
+pub const EMBEDDED_HPS_SDK_README: &str = include_str!("../../hps-sdk/README.md");
 
 static BUILD_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1545,6 +1550,133 @@ rustflags = [
     }))
 }
 
+fn load_sdk_context_markdown(state: &StudioState) -> (String, &'static str) {
+    let readme_path = state.sdk_src_dir.join("README.md");
+    if let Ok(disk_md) = fs::read_to_string(&readme_path) {
+        if !disk_md.trim().is_empty() {
+            return (disk_md, "crates/hps-sdk/README.md");
+        }
+    }
+    (
+        EMBEDDED_HPS_SDK_README.to_string(),
+        "crates/hps-sdk/README.md (embedded)",
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmProxyRequest {
+    url: String,
+    #[serde(default = "default_post_method")]
+    method: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+fn default_post_method() -> String {
+    "POST".to_string()
+}
+
+async fn handle_local_llm_proxy(state: &StudioState, raw_body: &[u8]) -> (u16, Value) {
+    if state.sandbox {
+        return (
+            403,
+            json!({
+                "ok": false,
+                "error": "Server-side LLM relay is disabled on shared `--sandbox` daemons so API keys stay 100% inside your browser."
+            }),
+        );
+    }
+    let req: LlmProxyRequest = match serde_json::from_slice(raw_body) {
+        Ok(r) => r,
+        Err(e) => return (400, json!({ "ok": false, "error": format!("invalid JSON: {e}") })),
+    };
+    let url = req.url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return (400, json!({ "ok": false, "error": "URL must start with https:// or http://" }));
+    }
+    let method = match req.method.trim().to_ascii_uppercase().as_str() {
+        "GET" => "GET",
+        _ => "POST",
+    };
+
+    let mut cmd = TokioCommand::new("curl");
+    cmd.arg("-sS")
+        .arg("-X")
+        .arg(method)
+        .arg("--max-time")
+        .arg(LLM_PROXY_TIMEOUT_SECS.to_string())
+        .arg("-w")
+        .arg("\n__SLX_HTTP_STATUS__:%{http_code}");
+
+    for (k, v) in &req.headers {
+        if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+            return (400, json!({ "ok": false, "error": "invalid header characters" }));
+        }
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+
+    if method == "POST" {
+        cmd.arg("--data-binary").arg("@-");
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.arg("--").arg(url);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                500,
+                json!({ "ok": false, "error": format!("failed to spawn curl for local LLM relay: {e}") }),
+            )
+        }
+    };
+
+    if method == "POST" {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Some(ref b) = req.body {
+                let _ = stdin.write_all(b.as_bytes()).await;
+            }
+            let _ = stdin.shutdown().await;
+        }
+    }
+
+    match timeout(Duration::from_secs(LLM_PROXY_TIMEOUT_SECS + 5), child.wait_with_output()).await {
+        Ok(Ok(out)) => {
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return (502, json!({ "ok": false, "error": format!("LLM request failed: {err}") }));
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let marker = "\n__SLX_HTTP_STATUS__:";
+            let (resp_body, upstream_status) = if let Some(idx) = text.rfind(marker) {
+                let st = text[idx + marker.len()..]
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or(200);
+                (text[..idx].to_string(), st)
+            } else {
+                (text.to_string(), 200)
+            };
+            (
+                200,
+                json!({
+                    "ok": (200..300).contains(&upstream_status),
+                    "upstreamStatus": upstream_status,
+                    "body": resp_body,
+                }),
+            )
+        }
+        Ok(Err(e)) => (502, json!({ "ok": false, "error": format!("curl error: {e}") })),
+        Err(_) => (504, json!({ "ok": false, "error": "LLM request timed out" })),
+    }
+}
+
 fn load_standalone_ide_html(state: &StudioState) -> String {
     let bundle_candidate = state
         .ui_bundle_path
@@ -1795,9 +1927,40 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<StudioState>) -> Res
                     "sandbox": state.sandbox,
                     "rustcVersion": state.rustc_version,
                     "exampleCount": examples.len(),
+                    "hasSdkContext": true,
+                    "hasLocalLlmProxy": !state.sandbox,
                 }),
             )
             .await
+        }
+        ("GET", "/api/sdk-context") => {
+            let (markdown, source) = load_sdk_context_markdown(&state);
+            write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "source": source,
+                    "byteLength": markdown.len(),
+                    "markdown": markdown,
+                }),
+            )
+            .await
+        }
+        ("GET", "/api/sdk-context.md") => {
+            let (markdown, _) = load_sdk_context_markdown(&state);
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/markdown; charset=utf-8",
+                markdown.as_bytes(),
+            )
+            .await
+        }
+        ("POST", "/api/llm-proxy") => {
+            let (status, payload) = handle_local_llm_proxy(&state, &body).await;
+            write_json(&mut stream, status, &payload).await
         }
         ("GET", "/api/examples") => {
             let examples = list_workspace_examples(&state.workspace_root);
@@ -2009,5 +2172,12 @@ fn handle_ping(r: &CalldataReader) -> Result<(), i32> {
         assert!(res.optimized_size > 100 && res.optimized_size < 10_000);
         assert!(res.exports.contains(&"main".to_string()));
         assert!(res.exports.contains(&"memory".to_string()));
+    }
+
+    #[test]
+    fn embeds_hps_sdk_readme_context_for_offline_ide_llm() {
+        assert!(EMBEDDED_HPS_SDK_README.contains("hps_entry!"));
+        assert!(EMBEDDED_HPS_SDK_README.contains("window.HFS"));
+        assert!(EMBEDDED_HPS_SDK_README.contains("CalldataReader"));
     }
 }
