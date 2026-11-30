@@ -11,6 +11,7 @@ pub mod pdfs_and_math;
 pub mod rosters_2026;
 pub mod rosters_groups_af;
 pub mod rosters_groups_gl;
+pub mod tournament;
 pub mod venues_and_roles;
 
 use hps_sdk::abi::CalldataReader;
@@ -27,6 +28,16 @@ use lsm_engine::{
 use odds_pricing::{compute_live_match_odds, MatchOddsTick, MAX_ODDS_HISTORY_TICKS};
 use rosters_2026::{get_nation, NUM_TEAMS};
 use rosters_groups_af::SQUAD_SIZE;
+use tournament::{
+    cur_fixture_meta, draw_new_season_in_place, get_season_id, record_finished_match_in_place,
+    set_active_match, sync_legacy_480_group_table, TournamentBuf, STAGE_QUARTER_FINAL,
+    TOURN_STATE_BYTES,
+};
+
+#[inline(never)]
+pub(crate) fn lwc_keccak256(data: &[u8]) -> [u8; 32] {
+    keccak256(data)
+}
 
 // ─── Storage Keys & Events ───────────────────────────────────────────────────
 
@@ -40,6 +51,8 @@ const KEY_MATCH_SEQ: &[u8] = b"lwc:m_seq";
 const KEY_TOURN_SEQ: &[u8] = b"lwc:t_seq";
 const KEY_ACTIVE_MATCH: &[u8] = b"lwc:act_m";
 const KEY_GROUP_TABLE: &[u8] = b"lwc:grp_tbl"; // 48 * 10 = 480 bytes
+const KEY_TOURN_STATE: &[u8] = b"lwc:trn_st";  // 848 bytes TournamentState
+const KEY_QUEUED_CUSTOM: &[u8] = b"lwc:q_cust"; // 27 bytes QueuedCustomMatch when queued
 
 const EV_INITIALIZED: [u8; 32] =
     event_topic("LexiWorldCupInitialized(address,address,uint64,bytes32)");
@@ -49,10 +62,12 @@ const EV_WINDOW_STEPPED: [u8; 32] =
     event_topic("MatchWindowStepped(uint64,uint64,uint64,uint64,uint64,uint64)");
 const EV_MATCH_FINALIZED: [u8; 32] =
     event_topic("MatchFinalized(uint64,uint64,uint64,uint64,uint64,uint64,uint64,bytes32)");
+const EV_WORLD_CUP_COMPLETED: [u8; 32] =
+    event_topic("WorldCupCompleted(uint64,uint64,uint64,uint64,bytes32)");
 
-/// Ring-buffer slot count (`32` active/recent full match states kept in constant storage keys
-/// so slot overwrite gas stays minimal while preserving historical summaries).
-const MATCH_RING_SLOTS: u64 = 32;
+/// Ring-buffer slot count (`64` active/recent full match states kept in constant storage keys
+/// so all 31 fixtures of an entire World Cup + recent matches remain inspectable).
+const MATCH_RING_SLOTS: u64 = 64;
 
 fn key_match_state(match_id: u64) -> KeyBuilder<24> {
     KeyBuilder::<24>::new()
@@ -81,13 +96,16 @@ hps_entry! {
     "startExhibitionMatch(uint64,uint64,uint64,bool)"                                  => handle_start_exhibition_match,
     "startCustomLineupMatch(uint64,uint64,uint64,bool,bytes,bytes)"                    => handle_start_custom_lineup_match,
     "startWorldCupSeason()"                                                            => handle_start_world_cup_season,
+    "stepTournamentIfIdle()"                                                           => handle_step_tournament_if_idle,
     "onVrfFulfilled(bytes32,bytes32,bytes32,uint64,uint64)"                            => handle_on_vrf_fulfilled,
     "getMatchState(uint64)"                                                            => handle_get_match_state,
     "getLiveMatchOdds(uint64)"                                                         => handle_get_live_match_odds,
     "getMatchOddsHistory(uint64)"                                                      => handle_get_match_odds_history,
     "getMatchHighlights(uint64)"                                                       => handle_get_match_highlights,
     "getGroupStandings()"                                                              => handle_get_group_standings,
+    "getTournamentState()"                                                             => handle_get_tournament_state,
     "getNationRoster(uint64)"                                                          => handle_get_nation_roster,
+    "vrfBeacon()"                                                                      => handle_vrf_beacon,
     "lsmWeightsHash()"                                                                 => handle_lsm_weights_hash,
     "hfsType()"                                                                        => handle_hfs_type,
 }
@@ -122,6 +140,116 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+/// Returns `Some(active_match_id)` if a match is currently in play (`phase != PHASE_FINISHED`),
+/// enforcing the strict invariant that **two matches NEVER run in parallel**.
+#[inline(never)]
+fn active_in_progress_match_id() -> Option<u64> {
+    let act_id = storage::get_u64(KEY_ACTIVE_MATCH);
+    if act_id == 0 {
+        return None;
+    }
+    let mut hdr = [0u8; 24];
+    let n = storage::get_into(key_match_state(act_id).as_slice(), &mut hdr)?;
+    if n < 24 {
+        return None;
+    }
+    let stored_id = u64::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if stored_id == act_id && hdr[18] != PHASE_FINISHED {
+        Some(act_id)
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn load_tournament_buf(out: &mut TournamentBuf) -> bool {
+    storage::get_into(KEY_TOURN_STATE, out) == Some(TOURN_STATE_BYTES)
+}
+
+#[inline(never)]
+fn save_tournament_and_legacy_table(buf: &TournamentBuf) {
+    storage::set(KEY_TOURN_STATE, buf);
+    let mut legacy = [0u8; 480];
+    sync_legacy_480_group_table(buf, &mut legacy);
+    storage::set(KEY_GROUP_TABLE, &legacy);
+}
+
+#[inline(never)]
+fn enqueue_custom_match(raw_27: &[u8; 27]) {
+    storage::set(KEY_QUEUED_CUSTOM, raw_27);
+    let mut tbuf = [0u8; TOURN_STATE_BYTES];
+    if load_tournament_buf(&mut tbuf) {
+        tbuf[26] = 1;
+        storage::set(KEY_TOURN_STATE, &tbuf);
+    }
+}
+
+#[inline(never)]
+fn try_pop_and_kickoff_queued_custom(tbuf_opt: Option<&mut TournamentBuf>) -> Option<Result<u64, i32>> {
+    let mut q = [0u8; 27];
+    let n = storage::get_into(KEY_QUEUED_CUSTOM, &mut q)?;
+    if n < 27 {
+        return None;
+    }
+    storage::set(KEY_QUEUED_CUSTOM, &[]);
+    if let Some(tb) = tbuf_opt {
+        tb[26] = 0;
+        storage::set(KEY_TOURN_STATE, tb);
+    } else {
+        let mut tb = [0u8; TOURN_STATE_BYTES];
+        if load_tournament_buf(&mut tb) {
+            tb[26] = 0;
+            storage::set(KEY_TOURN_STATE, &tb);
+        }
+    }
+    let mut h_xi = [0u8; 11];
+    let mut a_xi = [0u8; 11];
+    h_xi.copy_from_slice(&q[5..16]);
+    a_xi.copy_from_slice(&q[16..27]);
+    let custom_pair = if q[0] != 0 {
+        (Some(&h_xi), Some(&a_xi))
+    } else {
+        (None, None)
+    };
+    Some(create_and_kickoff_match(
+        0,
+        0,
+        q[1] != 0,
+        q[2],
+        q[3],
+        q[4],
+        custom_pair.0,
+        custom_pair.1,
+    ))
+}
+
+#[inline(never)]
+fn kickoff_current_tournament_fixture(tbuf: &mut TournamentBuf) -> Result<u64, i32> {
+    let season_id = get_season_id(tbuf);
+    let (f_idx, stage, home, away, venue) = cur_fixture_meta(tbuf);
+    let match_id = create_and_kickoff_match(
+        season_id,
+        stage,
+        stage >= STAGE_QUARTER_FINAL,
+        home,
+        away,
+        venue,
+        None,
+        None,
+    )?;
+    set_active_match(tbuf, match_id, f_idx);
+    save_tournament_and_legacy_table(tbuf);
+    Ok(match_id)
+}
+
+#[inline(never)]
+fn block_entropy_seed() -> [u8; 32] {
+    let mut seed_pre = [0u8; 28];
+    seed_pre[0..20].copy_from_slice(&context::self_address());
+    seed_pre[20..28].copy_from_slice(&context::block_number().to_be_bytes());
+    lwc_keccak256(&seed_pre)
+}
+
 fn handle_start_exhibition_match(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) == 0 {
         return Err(-2);
@@ -134,6 +262,17 @@ fn handle_start_exhibition_match(args: &CalldataReader) -> Result<(), i32> {
     let venue = (args.u64(2).ok_or(-3)? % 16) as u8;
     let is_knockout = args.bool(3).ok_or(-3)?;
 
+    if let Some(live_id) = active_in_progress_match_id() {
+        let mut q = [0u8; 27];
+        q[1] = u8::from(is_knockout);
+        q[2] = home;
+        q[3] = away;
+        q[4] = venue;
+        enqueue_custom_match(&q);
+        ret::write_u64_word(live_id);
+        return Ok(());
+    }
+
     let match_id = create_and_kickoff_match(0, 0, is_knockout, home, away, venue, None, None)?;
     ret::write_u64_word(match_id);
     Ok(())
@@ -144,7 +283,10 @@ fn handle_start_custom_lineup_match(args: &CalldataReader) -> Result<(), i32> {
         return Err(-2);
     }
     let home = (args.u64(0).ok_or(-3)? as usize % NUM_TEAMS) as u8;
-    let away = (args.u64(1).ok_or(-3)? as usize % NUM_TEAMS) as u8;
+    let mut away = (args.u64(1).ok_or(-3)? as usize % NUM_TEAMS) as u8;
+    if away == home {
+        away = (home + 1) % (NUM_TEAMS as u8);
+    }
     let venue = (args.u64(2).ok_or(-3)? % 16) as u8;
     let is_knockout = args.bool(3).ok_or(-3)?;
     let h_bytes = args.dynamic_bytes(4).ok_or(-3)?;
@@ -156,6 +298,20 @@ fn handle_start_custom_lineup_match(args: &CalldataReader) -> Result<(), i32> {
     let mut a_xi = [0u8; 11];
     h_xi.copy_from_slice(&h_bytes[..11]);
     a_xi.copy_from_slice(&a_bytes[..11]);
+
+    if let Some(live_id) = active_in_progress_match_id() {
+        let mut q = [0u8; 27];
+        q[0] = 1;
+        q[1] = u8::from(is_knockout);
+        q[2] = home;
+        q[3] = away;
+        q[4] = venue;
+        q[5..16].copy_from_slice(&h_xi);
+        q[16..27].copy_from_slice(&a_xi);
+        enqueue_custom_match(&q);
+        ret::write_u64_word(live_id);
+        return Ok(());
+    }
 
     let match_id = create_and_kickoff_match(
         0,
@@ -171,31 +327,62 @@ fn handle_start_custom_lineup_match(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+#[inline(never)]
+fn init_and_kickoff_new_season() -> Result<u64, i32> {
+    let season_id = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
+    storage::set_u64(KEY_TOURN_SEQ, season_id);
+    let mut tbuf = [0u8; TOURN_STATE_BYTES];
+    let _ = load_tournament_buf(&mut tbuf);
+    draw_new_season_in_place(&mut tbuf, season_id, &block_entropy_seed());
+    kickoff_current_tournament_fixture(&mut tbuf)
+}
+
 fn handle_start_world_cup_season(_args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) == 0 {
         return Err(-2);
     }
-    let season_id = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
-    storage::set_u64(KEY_TOURN_SEQ, season_id);
-
-    // Initialize clean 48-team group table (`48 * 10 = 480` bytes:
-    // `[team_id, group, played, won, drawn, lost, gf_hi, gf_lo, ga_hi, pts]`)
-    let mut tbl = [0u8; 480];
-    let mut t = 0usize;
-    while t < NUM_TEAMS {
-        let off = t * 10;
-        tbl[off] = t as u8;
-        tbl[off + 1] = (t / 4) as u8;
-        t += 1;
+    if let Some(live_id) = active_in_progress_match_id() {
+        let mut tbuf = [0u8; TOURN_STATE_BYTES];
+        if !load_tournament_buf(&mut tbuf) {
+            let season_id = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
+            storage::set_u64(KEY_TOURN_SEQ, season_id);
+            draw_new_season_in_place(&mut tbuf, season_id, &block_entropy_seed());
+            save_tournament_and_legacy_table(&tbuf);
+        }
+        ret::write_u64_word(live_id);
+        return Ok(());
     }
-    storage::set(KEY_GROUP_TABLE, &tbl);
 
-    // Kick off Opening Match of the World Cup: Group A Host Mexico (`0`) vs South Africa (`1`) at Estadyo Azteka (`0`)!
-    let match_id = create_and_kickoff_match(season_id, 1, false, 0, 1, 0, None, None)?;
+    let match_id = init_and_kickoff_new_season()?;
     ret::write_u64_word(match_id);
     Ok(())
 }
 
+fn handle_step_tournament_if_idle(_args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 0 {
+        return Err(-2);
+    }
+    if let Some(live_id) = active_in_progress_match_id() {
+        ret::write_u64_word(live_id);
+        return Ok(());
+    }
+    if let Some(res) = try_pop_and_kickoff_queued_custom(None) {
+        let mid = res?;
+        ret::write_u64_word(mid);
+        return Ok(());
+    }
+    let mut tbuf = [0u8; TOURN_STATE_BYTES];
+    if load_tournament_buf(&mut tbuf) {
+        let mid = kickoff_current_tournament_fixture(&mut tbuf)?;
+        ret::write_u64_word(mid);
+        return Ok(());
+    }
+    let mid = init_and_kickoff_new_season()?;
+    ret::write_u64_word(mid);
+    Ok(())
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn create_and_kickoff_match(
     tournament_id: u64,
@@ -268,7 +455,7 @@ fn request_next_vrf_window(ms: &MatchState) -> Result<[u8; 32], i32> {
     pre[40..48].copy_from_slice(&ms.match_id.to_be_bytes());
     pre[48..52].copy_from_slice(&ms.window_seq.to_be_bytes());
     pre[52..84].copy_from_slice(&ms.vrf_chain_root);
-    let seed = keccak256(&pre);
+    let seed = lwc_keccak256(&pre);
 
     let enc = CallEncoder::<68>::new(const { selector("requestRandomness(bytes32,uint64)") })
         .push_bytes32(&seed)
@@ -312,8 +499,11 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
     let Some(mut ms) = MatchState::decode(&raw_ms[..sn]) else {
         return Err(-15);
     };
-    if ms.match_id != match_id || ms.pending_vrf_req != req_id {
-        return Err(-16); // Replay / stale request guard!
+    if ms.match_id != match_id
+        || ms.pending_vrf_req != req_id
+        || storage::get_u64(KEY_ACTIVE_MATCH) != match_id
+    {
+        return Err(-16); // Replay / stale / non-active match guard!
     }
 
     let prev_goals = ms.score_home.saturating_add(ms.score_away);
@@ -362,11 +552,13 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
             key_vrf_req_to_match(&next_req).as_slice(),
             &match_id.to_be_bytes(),
         );
+        let enc = ms.encode();
+        storage::set(key_match_state(match_id).as_slice(), &enc);
     } else {
         ms.pending_vrf_req = [0u8; 32];
-        if ms.tournament_id > 0 && ms.stage_code == 1 {
-            update_group_standings(&ms);
-        }
+        let enc = ms.encode();
+        storage::set(key_match_state(match_id).as_slice(), &enc);
+
         let mut fev = [0u8; 88];
         fev[0..8].copy_from_slice(&match_id.to_be_bytes());
         fev[8..16].copy_from_slice(&(ms.home_team as u64).to_be_bytes());
@@ -377,43 +569,39 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
         fev[48..56].copy_from_slice(&(ms.pens_away as u64).to_be_bytes());
         fev[56..88].copy_from_slice(&ms.vrf_chain_root);
         events::emit(&[EV_MATCH_FINALIZED], &fev);
+
+        // Advance sequential World Cup state machine (Group -> QF -> SF -> Final -> Immediate New Season!)
+        let mut tbuf = [0u8; TOURN_STATE_BYTES];
+        let has_tourn = load_tournament_buf(&mut tbuf);
+        if has_tourn && ms.tournament_id > 0 && ms.tournament_id == get_season_id(&tbuf) {
+            if let Some((done_season, champ, runner_up, final_mid)) =
+                record_finished_match_in_place(&mut tbuf, &ms)
+            {
+                let mut cev = [0u8; 64];
+                cev[0..8].copy_from_slice(&done_season.to_be_bytes());
+                cev[8..16].copy_from_slice(&(champ as u64).to_be_bytes());
+                cev[16..24].copy_from_slice(&(runner_up as u64).to_be_bytes());
+                cev[24..32].copy_from_slice(&final_mid.to_be_bytes());
+                cev[32..64].copy_from_slice(&ms.vrf_chain_root);
+                events::emit(&[EV_WORLD_CUP_COMPLETED], &cev);
+
+                // Automatically & immediately draw the next World Cup Season (`season_id + 1`)!
+                let next_season = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
+                storage::set_u64(KEY_TOURN_SEQ, next_season);
+                draw_new_season_in_place(&mut tbuf, next_season, &ms.vrf_chain_root);
+            }
+            save_tournament_and_legacy_table(&tbuf);
+        }
+
+        if let Some(res) = try_pop_and_kickoff_queued_custom(if has_tourn { Some(&mut tbuf) } else { None }) {
+            let _ = res;
+        } else if has_tourn {
+            let _ = kickoff_current_tournament_fixture(&mut tbuf);
+        }
     }
 
-    let enc = ms.encode();
-    storage::set(key_match_state(match_id).as_slice(), &enc);
     ret::write_bool(true);
     Ok(())
-}
-
-fn update_group_standings(ms: &MatchState) {
-    let mut tbl = [0u8; 480];
-    if storage::get_into(KEY_GROUP_TABLE, &mut tbl) != Some(480) {
-        return;
-    }
-    let h = (ms.home_team as usize % NUM_TEAMS) * 10;
-    let a = (ms.away_team as usize % NUM_TEAMS) * 10;
-    tbl[h + 2] = tbl[h + 2].saturating_add(1);
-    tbl[a + 2] = tbl[a + 2].saturating_add(1);
-    tbl[h + 7] = tbl[h + 7].saturating_add(ms.score_home);
-    tbl[h + 8] = tbl[h + 8].saturating_add(ms.score_away);
-    tbl[a + 7] = tbl[a + 7].saturating_add(ms.score_away);
-    tbl[a + 8] = tbl[a + 8].saturating_add(ms.score_home);
-
-    if ms.score_home > ms.score_away {
-        tbl[h + 3] = tbl[h + 3].saturating_add(1);
-        tbl[a + 5] = tbl[a + 5].saturating_add(1);
-        tbl[h + 9] = tbl[h + 9].saturating_add(3);
-    } else if ms.score_away > ms.score_home {
-        tbl[a + 3] = tbl[a + 3].saturating_add(1);
-        tbl[h + 5] = tbl[h + 5].saturating_add(1);
-        tbl[a + 9] = tbl[a + 9].saturating_add(3);
-    } else {
-        tbl[h + 4] = tbl[h + 4].saturating_add(1);
-        tbl[a + 4] = tbl[a + 4].saturating_add(1);
-        tbl[h + 9] = tbl[h + 9].saturating_add(1);
-        tbl[a + 9] = tbl[a + 9].saturating_add(1);
-    }
-    storage::set(KEY_GROUP_TABLE, &tbl);
 }
 
 fn append_odds_history_tick(match_id: u64, tick: &MatchOddsTick) {
@@ -485,6 +673,13 @@ fn handle_get_group_standings(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_get_tournament_state(_args: &CalldataReader) -> Result<(), i32> {
+    let mut raw = [0u8; TOURN_STATE_BYTES];
+    let n = storage::get_into(KEY_TOURN_STATE, &mut raw).unwrap_or(0);
+    ret::write_abi_bytes(&raw[..n]);
+    Ok(())
+}
+
 fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
     let team_id = (args.u64(0).unwrap_or(0) as usize % NUM_TEAMS) as u8;
     let sq = get_nation(team_id);
@@ -505,7 +700,7 @@ fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
     while i < SQUAD_SIZE {
         let p = &sq.players[i];
         let off = 56 + i * 32;
-        let pb = p.name.as_bytes();
+        let pb = p.name_bytes();
         out[off..off + pb.len().min(24)].copy_from_slice(&pb[..pb.len().min(24)]);
         out[off + 24..off + 26].copy_from_slice(&p.primary_pos.to_be_bytes());
         out[off + 26] = p.pref_role;
@@ -517,6 +712,15 @@ fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
         i += 1;
     }
     ret::write_abi_bytes(&out);
+    Ok(())
+}
+
+fn handle_vrf_beacon(_args: &CalldataReader) -> Result<(), i32> {
+    let mut beacon = [0u8; 20];
+    let _ = storage::get_into(KEY_VRF_BEACON, &mut beacon);
+    let mut word = [0u8; 32];
+    word[12..32].copy_from_slice(&beacon);
+    ret::write_word(&word);
     Ok(())
 }
 
@@ -675,13 +879,14 @@ mod tests {
             );
 
             for (p_idx, p) in sq.players.iter().enumerate() {
-                let p_clean = p.name.trim();
+                let p_name_str = core::str::from_utf8(p.name_bytes()).unwrap();
+                let p_clean = p_name_str.trim();
                 assert!(
-                    !p_clean.is_empty() && p_clean == p.name,
+                    !p_clean.is_empty() && p_clean == p_name_str,
                     "Player {}:{} has leading/trailing whitespace: '{}'",
                     sq.code,
                     p_idx,
-                    p.name
+                    p_name_str
                 );
                 for &real in FORBIDDEN_EXACT_REAL_NAMES {
                     assert!(
@@ -1182,6 +1387,158 @@ mod tests {
             mean_real_h,
             mean_pred_o25,
             mean_real_o25
+        );
+    }
+
+    #[test]
+    fn test_full_sequential_world_cup_group_qf_sf_final_and_auto_new_season() {
+        mock::reset();
+
+        const ADMIN: [u8; 20] = [0xAA; 20];
+        const ID_REG: [u8; 20] = [0xBB; 20];
+        const BEACON: [u8; 20] = [0xCC; 20];
+        const LWC_ADDR: [u8; 20] = [0xDD; 20];
+
+        fn mock_vrf_beacon(cd: &[u8]) -> i32 {
+            let sel = selector("requestRandomness(bytes32,uint64)");
+            if cd.len() >= 36 && cd[0..4] == sel {
+                let n = storage::get_u64(b"mock:seq").saturating_add(1);
+                storage::set_u64(b"mock:seq", n);
+                let mut pre = [0u8; 40];
+                pre[0..32].copy_from_slice(&cd[4..36]);
+                pre[32..40].copy_from_slice(&n.to_be_bytes());
+                let req_id = keccak256(&pre);
+                storage::set(b"mock:last_req", &req_id);
+                ret::write_word(&req_id);
+                return 0;
+            }
+            -1
+        }
+
+        mock::register_hps_with_code_hash(BEACON, [0x11; 32], mock_vrf_beacon);
+        mock::register_hps_with_code_hash(LWC_ADDR, [0x22; 32], dispatch_calldata);
+
+        // Initialize `lexi-world-cup` & start World Cup Season #1!
+        mock::set_self_address(LWC_ADDR);
+        mock::set_sender(ADMIN);
+        mock::set_block_number(500);
+        let init_cd = CallEncoder::<256>::new(selector("initialize(address,address,uint64,string)"))
+            .push_address(&ID_REG)
+            .push_address(&BEACON)
+            .push_u64(4)
+            .push_u64(128)
+            .push_dynamic_bytes_tail(b"Lexi World Cup Perpetual");
+        assert_eq!(dispatch_calldata(init_cd.as_slice()), 0);
+
+        let start_wc = CallEncoder::<16>::new(selector("startWorldCupSeason()"));
+        assert_eq!(dispatch_calldata(start_wc.as_slice()), 0);
+        assert_eq!(storage::get_u64(KEY_ACTIVE_MATCH), 1);
+
+        // Verify calling `startExhibitionMatch` mid-match NEVER starts a parallel match — it queues it!
+        let exh_cd = CallEncoder::<132>::new(selector("startExhibitionMatch(uint64,uint64,uint64,bool)"))
+            .push_u64(8)
+            .push_u64(9)
+            .push_u64(5)
+            .push_bool(false);
+        assert_eq!(dispatch_calldata(exh_cd.as_slice()), 0);
+        assert_eq!(
+            storage::get_u64(KEY_ACTIVE_MATCH),
+            1,
+            "Active match must remain #1 — zero parallel matches allowed!"
+        );
+
+        let mut block = 501u64;
+        let mut prev_active = 1u64;
+        let mut saw_queued_exhibition = false;
+        let mut saw_quarter_final = false;
+        let mut saw_semi_final = false;
+        let mut saw_final = false;
+        let mut reached_season_3 = false;
+
+        // Step across 2 COMPLETE World Cups (`31 * 2 + 1` queued exhibition = 63 sequential matches!)
+        while block < 9_500 {
+            let mut req_id = [0u8; 32];
+            mock::set_self_address(BEACON);
+            assert_eq!(storage::get_into(b"mock:last_req", &mut req_id), Some(32));
+
+            let mut seed_pre = [0u8; 40];
+            seed_pre[0..32].copy_from_slice(&req_id);
+            seed_pre[32..40].copy_from_slice(&block.to_be_bytes());
+            let random_out = keccak256(&seed_pre);
+
+            mock::set_self_address(LWC_ADDR);
+            mock::set_sender(BEACON);
+            mock::set_block_number(block);
+            let ful_cd = CallEncoder::<196>::new(selector(
+                "onVrfFulfilled(bytes32,bytes32,bytes32,uint64,uint64)",
+            ))
+            .push_bytes32(&req_id)
+            .push_bytes32(&random_out)
+            .push_bytes32(&random_out)
+            .push_u64(1)
+            .push_u64(0x0F);
+            assert_eq!(dispatch_calldata(ful_cd.as_slice()), 0);
+
+            let cur_active = storage::get_u64(KEY_ACTIVE_MATCH);
+            if cur_active != prev_active {
+                // Sequential invariant: new match MUST equal `prev_active + 1` AND previous match MUST be `PHASE_FINISHED`!
+                assert_eq!(cur_active, prev_active + 1);
+                let mut prev_raw = [0u8; MatchState::BYTE_LEN];
+                assert_eq!(
+                    storage::get_into(key_match_state(prev_active).as_slice(), &mut prev_raw),
+                    Some(MatchState::BYTE_LEN)
+                );
+                let prev_ms = MatchState::decode(&prev_raw).unwrap();
+                assert_eq!(prev_ms.phase, PHASE_FINISHED);
+
+                let mut cur_raw = [0u8; MatchState::BYTE_LEN];
+                assert_eq!(
+                    storage::get_into(key_match_state(cur_active).as_slice(), &mut cur_raw),
+                    Some(MatchState::BYTE_LEN)
+                );
+                let cur_ms = MatchState::decode(&cur_raw).unwrap();
+                if cur_active == 2 {
+                    assert_eq!(cur_ms.tournament_id, 0);
+                    assert_eq!((cur_ms.home_team, cur_ms.away_team), (8, 9));
+                    saw_queued_exhibition = true;
+                }
+                if cur_ms.stage_code == 4 {
+                    saw_quarter_final = true;
+                } else if cur_ms.stage_code == 5 {
+                    saw_semi_final = true;
+                } else if cur_ms.stage_code == 7 {
+                    saw_final = true;
+                }
+                if cur_ms.tournament_id == 3 {
+                    reached_season_3 = true;
+                    break;
+                }
+                prev_active = cur_active;
+            }
+            block += 1;
+        }
+
+        assert!(saw_queued_exhibition, "Queued exhibition must run sequentially after Match #1");
+        assert!(saw_quarter_final, "Tournament must advance through Quarter-Finals");
+        assert!(saw_semi_final, "Tournament must advance through Semi-Finals");
+        assert!(saw_final, "Tournament must advance through World Cup Final");
+        assert!(
+            reached_season_3,
+            "Two consecutive 31-match World Cups must complete and auto-start Season #3 immediately!"
+        );
+
+        let mut tbuf = [0u8; TOURN_STATE_BYTES];
+        assert!(load_tournament_buf(&mut tbuf));
+        assert_eq!(get_season_id(&tbuf), 3);
+        assert_eq!(tournament::get_completed_seasons(&tbuf), 2);
+        assert_eq!(tbuf[29], 2);
+        let c0 = tournament::OFF_CHAMPIONS;
+        let c1 = tournament::OFF_CHAMPIONS + 16;
+        assert_ne!(tbuf[c0 + 8], tournament::TEAM_TBD);
+        assert_ne!(tbuf[c1 + 8], tournament::TEAM_TBD);
+        assert_ne!(
+            tbuf[c0 + 8], tbuf[c0 + 9],
+            "Champion and Runner-Up must be distinct nations"
         );
     }
 }

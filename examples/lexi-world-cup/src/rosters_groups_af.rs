@@ -25,7 +25,7 @@ macro_rules! p {
      [$fin:expr, $pas:expr, $dri:expr, $def:expr, $pac:expr, $phy:expr, $men:expr],
      $h:expr, $w:expr, $age:expr, $foot:expr, $tr:expr) => {
         PlayerBlueprint {
-            name: $name,
+            name: crate::venues_and_roles::pack_name_21($name),
             primary_pos: $p1,
             secondary_pos: $p2,
             pref_role: $role,

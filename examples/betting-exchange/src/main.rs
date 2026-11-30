@@ -54,7 +54,7 @@ pub const MIN_REQUIRED_ORACLE_REPORTERS: u8 = 3;
 pub const MIN_REQUIRED_ORACLE_QUORUM: u8 = 2;
 pub const MIN_REQUIRED_TOTAL_BOND: u64 = 3_000_000; // >= $300.00 aggregate bonded reporter stake
 
-pub const MAX_MARKETS: usize = 384;
+pub const MAX_MARKETS: usize = 65_000;
 pub const MAX_PRICE_LEVELS: usize = 64;
 pub const MAX_ACTIVE_ORDERS_PER_SIDE: usize = 128;
 pub const MAX_PENDING_PER_MARKET: usize = 128;
@@ -2338,7 +2338,7 @@ fn handle_match_all_markets(_args: &CalldataReader) -> Result<(), i32> {
     let current_block = context::block_number();
     let total_mkts = storage::get_u64(KEY_MARKET_COUNT) as u16;
     let mut total_vol = 0u64;
-    let mut idx = 1u16;
+    let mut idx = total_mkts.saturating_sub(240).max(1);
     while idx <= total_mkts {
         if let Some(mut mkt) = load_market(idx) {
             if mkt.status == MKT_ACTIVE {
@@ -2598,7 +2598,7 @@ fn handle_get_markets_overview(_args: &CalldataReader) -> Result<(), i32> {
         out[16..24].copy_from_slice(&ord_seq.to_be_bytes());
         out[24..32].copy_from_slice(&context::block_number().to_be_bytes());
         let mut pos = 32usize;
-        let mut idx = 1u16;
+        let mut idx = total.saturating_sub(240).max(1);
         while idx <= total && pos + 160 <= out.len() {
             if let Some(mkt) = load_market(idx) {
                 pos += encode_market_summary_row(&mkt, &mut out[pos..]);
@@ -2704,7 +2704,7 @@ fn handle_get_trader_portfolio(args: &CalldataReader) -> Result<(), i32> {
 
         // 1. Positions across all markets (`[event_id:32][mkt_idx:2][status:1][outcome:1][pad:4][64B pos]` = 104B)
         let mut p_rows = 0u16;
-        let mut m_idx = 1u16;
+        let mut m_idx = total_mkts.saturating_sub(240).max(1);
         while m_idx <= total_mkts && pos + 104 <= out.len() {
             if let Some(mkt) = load_market(m_idx) {
                 let tp = load_position(m_idx, &trader);

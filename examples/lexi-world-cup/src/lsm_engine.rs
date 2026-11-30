@@ -5,8 +5,6 @@
 
 #![deny(clippy::float_arithmetic)]
 
-use hps_sdk::keccak::keccak256;
-
 use crate::pdfs_and_math::*;
 use crate::rosters_2026::get_nation;
 use crate::rosters_groups_af::{NationSquad, SQUAD_SIZE};
@@ -113,7 +111,7 @@ pub fn lsm_weights_v1_hash() -> [u8; 32] {
         }
         r += 1;
     }
-    keccak256(&bytes)
+    crate::lwc_keccak256(&bytes)
 }
 
 fn eval_lsm_residual_action_logits(features_bps: &[i32; 16]) -> [i32; NUM_CARRIER_ACTIONS] {
@@ -395,6 +393,7 @@ impl MatchState {
     /// Fixed `1,248` bytes (`39 × 32` storage slots) for predictable `113.1k` modify gas!
     pub const BYTE_LEN: usize = 1_248;
 
+    #[inline(never)]
     pub fn encode(&self) -> [u8; Self::BYTE_LEN] {
         let mut b = [0u8; Self::BYTE_LEN];
         b[0..8].copy_from_slice(&self.match_id.to_be_bytes());
@@ -478,6 +477,7 @@ impl MatchState {
         b
     }
 
+    #[inline(never)]
     pub fn decode(b: &[u8]) -> Option<Self> {
         if b.len() < Self::BYTE_LEN {
             return None;
@@ -843,7 +843,7 @@ pub fn step_match_window_60s(
     chain_pre[0..32].copy_from_slice(&ms.vrf_chain_root);
     chain_pre[32..64].copy_from_slice(vrf_gamma_32);
     chain_pre[64..68].copy_from_slice(&ms.window_seq.to_be_bytes());
-    ms.vrf_chain_root = keccak256(&chain_pre);
+    ms.vrf_chain_root = crate::lwc_keccak256(&chain_pre);
 
     let mut rng = VrfRng::new(vrf_gamma_32, ms.match_id, ms.window_seq);
     ms.window_seq = ms.window_seq.saturating_add(1);

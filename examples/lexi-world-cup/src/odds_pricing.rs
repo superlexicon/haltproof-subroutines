@@ -457,6 +457,7 @@ fn convolve_dixon_coles_bps(
 }
 
 /// Evaluates complete live block-current probabilities & team power telemetry for `ms`.
+#[inline(never)]
 pub fn compute_live_match_odds(ms: &MatchState) -> LiveMatchOdds {
     let ph = evaluate_side_live_power(ms, 0);
     let pa = evaluate_side_live_power(ms, 1);

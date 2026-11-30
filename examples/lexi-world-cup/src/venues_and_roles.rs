@@ -102,12 +102,34 @@ pub const ATTR_GK_DISTRIBUTION: usize = 33;
 
 pub const NUM_ATTRS: usize = 34;
 
-/// Compact static player definition in `.rodata` (expands deterministically into full 34-skill `PlayerProfile`).
+/// Packs a UTF-8 player name into a fixed `21`-byte inline array (aligned on UTF-8 char boundaries
+/// and trimmed of trailing whitespace), eliminating `8`-byte WASM32 `&'static str` fat pointers
+/// and `.rodata` padding across all 864 World Cup players!
+pub const fn pack_name_21(s: &str) -> [u8; 21] {
+    let sb = s.as_bytes();
+    let mut len = if sb.len() <= 21 { sb.len() } else { 21 };
+    // Never split a multi-byte UTF-8 sequence (`0b10xx_xxxx` continuation byte)
+    while len > 0 && len < sb.len() && (sb[len] & 0xC0) == 0x80 {
+        len -= 1;
+    }
+    while len > 0 && sb[len - 1] == b' ' {
+        len -= 1;
+    }
+    let mut out = [0u8; 21];
+    let mut i = 0;
+    while i < len {
+        out[i] = sb[i];
+        i += 1;
+    }
+    out
+}
+
+/// Compact `40`-byte static player definition in `.rodata` (expands deterministically into full 34-skill `PlayerProfile`).
 #[derive(Clone, Copy)]
 pub struct PlayerBlueprint {
-    pub name: &'static str,
     pub primary_pos: u16,
     pub secondary_pos: u16,
+    pub traits: u16,
     pub pref_role: u8,
     /// Base world-class rating `52..95` (maps to `5,200..9,500` bps anchor).
     pub base_ovr: u8,
@@ -123,7 +145,7 @@ pub struct PlayerBlueprint {
     pub weight_kg: u8,
     pub age: u8,
     pub foot: u8,
-    pub traits: u16,
+    pub name: [u8; 21],
 }
 
 /// Expanded in-memory 34-attribute + anthropometric + psychological profile for a player.
@@ -148,6 +170,15 @@ pub struct PlayerProfile {
 }
 
 impl PlayerBlueprint {
+    #[inline]
+    pub fn name_bytes(&self) -> &[u8] {
+        let mut end = 21;
+        while end > 0 && self.name[end - 1] == 0 {
+            end -= 1;
+        }
+        &self.name[..end]
+    }
+
     pub fn expand(&self) -> PlayerProfile {
         let base = (self.base_ovr as i32) * 100;
         let is_gk = (self.primary_pos & POS_GK) != 0;
