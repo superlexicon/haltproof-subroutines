@@ -739,10 +739,16 @@ fn handle_redeem_cashback(args: &CalldataReader) -> Result<(), i32> {
     let cash_ledger = storage::get_address(KEY_CASH_LEDGER).unwrap_or([0u8; 20]);
     let vault_acc = storage::get_address(KEY_VAULT_ACCOUNT).unwrap_or([0u8; 20]);
     if cash_ledger != [0u8; 20] && vault_acc != [0u8; 20] {
+        let cash_scale = {
+            let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
+            let d = call::call_u64(&cash_ledger, dec_cd.as_slice()).unwrap_or(0);
+            if d == 0 || d > 9 { 1u64 } else { 10u64.pow(d as u32) }
+        };
+        let scaled_payout = payout_cash.checked_mul(cash_scale).ok_or(-18)?;
         let pay_cd = CallEncoder::<128>::new(SEL_CHARTER_CLEAR_TRANSFER)
             .push_address(&vault_acc)
             .push_address(&redeemer)
-            .push_u64(payout_cash);
+            .push_u64(scaled_payout);
         if call::call_raw(&cash_ledger, pay_cd.as_slice()).is_err() {
             return Err(-39);
         }

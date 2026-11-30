@@ -83,6 +83,7 @@ const KEY_INIT: &[u8] = b"dex:init";
 const KEY_REGISTRY: &[u8] = b"dex:reg";
 const KEY_ASSET_LEDGER: &[u8] = b"dex:asset";
 const KEY_QUOTE_LEDGER: &[u8] = b"dex:quote";
+const KEY_QUOTE_SCALE: &[u8] = b"dex:q_scale";
 const KEY_ESCROW_ID: &[u8] = b"dex:escrow";
 
 const KEY_ORDER_COUNT: &[u8] = b"dex:ord_cnt";
@@ -750,6 +751,29 @@ fn ensure_initialized_and_valid_caller() -> Result<([u8; 20], [u8; 20]), i32> {
     Ok((registry, caller))
 }
 
+fn query_ledger_unit_scale(ledger: &[u8; 20]) -> u64 {
+    if *ledger == [0u8; 20] {
+        return 1;
+    }
+    let cd = CallEncoder::<16>::new(const { selector("decimals()") });
+    let d = call::call_u64(ledger, cd.as_slice()).unwrap_or(0);
+    if d == 0 || d > 9 {
+        1
+    } else {
+        10u64.pow(d as u32)
+    }
+}
+
+fn quote_unit_scale(quote_ledger: &[u8; 20]) -> u64 {
+    let cached = storage::get_u64(KEY_QUOTE_SCALE);
+    if cached > 0 {
+        return cached;
+    }
+    let s = query_ledger_unit_scale(quote_ledger);
+    storage::set_u64(KEY_QUOTE_SCALE, s);
+    s
+}
+
 fn call_dex_transfer(
     ledger: &[u8; 20],
     from_identity: &[u8; 20],
@@ -759,10 +783,16 @@ fn call_dex_transfer(
     if amount == 0 || from_identity == to_identity {
         return Ok(());
     }
+    let quote_ledger = storage::get_address(KEY_QUOTE_LEDGER).unwrap_or([0u8; 20]);
+    let scaled_amount = if *ledger != [0u8; 20] && *ledger == quote_ledger {
+        amount.checked_mul(quote_unit_scale(ledger)).ok_or(-15)?
+    } else {
+        amount
+    };
     let cd = CallEncoder::<128>::new(const { selector("dexTransfer(address,address,uint64)") })
         .push_address(from_identity)
         .push_address(to_identity)
-        .push_u64(amount);
+        .push_u64(scaled_amount);
     let ok = call::call_bool(ledger, cd.as_slice())?;
     if !ok {
         return Err(-16);
@@ -792,6 +822,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     storage::set_address(KEY_REGISTRY, &registry);
     storage::set_address(KEY_ASSET_LEDGER, &asset_ledger);
     storage::set_address(KEY_QUOTE_LEDGER, &quote_ledger);
+    storage::set_u64(KEY_QUOTE_SCALE, query_ledger_unit_scale(&quote_ledger));
     storage::set_address(KEY_ESCROW_ID, &escrow_identity);
     storage::set_u64(KEY_INIT, 1);
 

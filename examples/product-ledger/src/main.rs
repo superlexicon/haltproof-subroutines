@@ -910,13 +910,24 @@ fn handle_buy_product(args: &CalldataReader) -> Result<(), i32> {
     let bank_ledger = storage::get_address(KEY_OP_BANK_LEDGER).ok_or(-63)?;
     let rev_account = storage::get_address(KEY_OP_REV_ACCOUNT).ok_or(-63)?;
 
+    let bank_scale = {
+        let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
+        let d = call::call_u64(&bank_ledger, dec_cd.as_slice()).unwrap_or(0);
+        if d == 0 || d > 9 {
+            1u64
+        } else {
+            10u64.pow(d as u32)
+        }
+    };
+    let scaled_cost = total_cost.checked_mul(bank_scale).ok_or(-15)?;
+
     // 1. Settle payment from buyer's bank sub-account directly into `operatingRevenueAccount`
     let pay_cd = CallEncoder::<128>::new(const {
         selector("charterModuleClearTransfer(address,address,uint64)")
     })
     .push_address(&buyer)
     .push_address(&rev_account)
-    .push_u64(total_cost);
+    .push_u64(scaled_cost);
     let paid = call::call_bool(&bank_ledger, pay_cd.as_slice())?;
     if !paid {
         return Err(-16);

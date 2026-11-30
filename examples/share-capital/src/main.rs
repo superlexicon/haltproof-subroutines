@@ -267,7 +267,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     require_valid_identity(&registry, &caller)?;
     if share_escrow_acct != [0u8; 20] {
         require_valid_identity(&registry, &share_escrow_acct)?;
-        verify_ledger_pinned_to_charter(&bank_ledger, &charter)?;
+        verify_bank_ledger_compatible(&bank_ledger, &charter)?;
         storage::set_address(KEY_BANK_LEDGER, &bank_ledger);
         storage::set_address(KEY_SHARE_ESCROW_ACCT, &share_escrow_acct);
     }
@@ -300,7 +300,7 @@ fn handle_set_share_escrow_account(args: &CalldataReader) -> Result<(), i32> {
         return Err(-59);
     }
     require_valid_identity(&registry, &share_escrow_acct)?;
-    verify_ledger_pinned_to_charter(&bank_ledger, &charter)?;
+    verify_bank_ledger_compatible(&bank_ledger, &charter)?;
 
     let me = context::self_address();
     let explicit_pol = query_charter_function_auth(&charter, &me, &SEL_SET_SHARE_ESCROW);
@@ -722,16 +722,7 @@ fn handle_place_buy_order(args: &CalldataReader) -> Result<(), i32> {
     let bank_ledger = storage::get_address(KEY_BANK_LEDGER).ok_or(-63)?;
     let escrow_acct = storage::get_address(KEY_SHARE_ESCROW_ACCT).ok_or(-63)?;
 
-    let clear_cd = CallEncoder::<128>::new(const {
-        selector("charterModuleClearTransfer(address,address,uint64)")
-    })
-    .push_address(&buyer)
-    .push_address(&escrow_acct)
-    .push_u64(escrow_cash);
-    let cleared = call::call_bool(&bank_ledger, clear_cd.as_slice())?;
-    if !cleared {
-        return Err(-16);
-    }
+    call_bank_clear_transfer(&bank_ledger, &buyer, &escrow_acct, escrow_cash)?;
 
     let order_cd =
         CallEncoder::<128>::new(const { selector("placeBuyOrderFor(address,uint64,uint64)") })
@@ -795,16 +786,7 @@ fn handle_cancel_buy_order(args: &CalldataReader) -> Result<(), i32> {
     }
     storage::set_u64(ek.as_slice(), cur_escrow - refund_cash);
 
-    let refund_cd = CallEncoder::<128>::new(const {
-        selector("charterModuleClearTransfer(address,address,uint64)")
-    })
-    .push_address(&escrow_acct)
-    .push_address(&buyer)
-    .push_u64(refund_cash);
-    let refunded = call::call_bool(&bank_ledger, refund_cd.as_slice())?;
-    if !refunded {
-        return Err(-16);
-    }
+    call_bank_clear_transfer(&bank_ledger, &escrow_acct, &buyer, refund_cash)?;
 
     let mut ev = [0u8; 16];
     ev[0..8].copy_from_slice(&order_index.to_be_bytes());
@@ -1551,16 +1533,7 @@ fn execute_determine_issuance_allocation(
                     }
                     cur_escrow -= refund;
                     if escrow_acct != ord.trader {
-                        let ref_cd = CallEncoder::<128>::new(const {
-                            selector("charterModuleClearTransfer(address,address,uint64)")
-                        })
-                        .push_address(&escrow_acct)
-                        .push_address(&ord.trader)
-                        .push_u64(refund);
-                        let ok = call::call_bool(&bank_ledger, ref_cd.as_slice())?;
-                        if !ok {
-                            return Err(-16);
-                        }
+                        call_bank_clear_transfer(&bank_ledger, &escrow_acct, &ord.trader, refund)?;
                     }
                 }
             }
@@ -1582,16 +1555,7 @@ fn execute_determine_issuance_allocation(
                 }
                 cur_escrow -= cost;
                 if escrow_acct != treasury && treasury != [0u8; 20] {
-                    let pay_cd = CallEncoder::<128>::new(const {
-                        selector("charterModuleClearTransfer(address,address,uint64)")
-                    })
-                    .push_address(&escrow_acct)
-                    .push_address(&treasury)
-                    .push_u64(cost);
-                    let ok = call::call_bool(&bank_ledger, pay_cd.as_slice())?;
-                    if !ok {
-                        return Err(-16);
-                    }
+                    call_bank_clear_transfer(&bank_ledger, &escrow_acct, &treasury, cost)?;
                     if let Some(acc) = resolve_accounting_ledger(charter) {
                         let par = if clearing_price >= 1 { 1 } else { 0 };
                         if par > 0 {
@@ -1748,16 +1712,7 @@ fn handle_sign_sha_and_claim_shares(args: &CalldataReader) -> Result<(), i32> {
         let escrow_acct = storage::get_address(KEY_SHARE_ESCROW_ACCT).ok_or(-63)?;
         let treasury = resolve_treasury_recipient(&charter).unwrap_or(escrow_acct);
         if cost > 0 && escrow_acct != treasury && treasury != [0u8; 20] {
-            let pay_cd = CallEncoder::<128>::new(const {
-                selector("charterModuleClearTransfer(address,address,uint64)")
-            })
-            .push_address(&escrow_acct)
-            .push_address(&treasury)
-            .push_u64(cost);
-            let ok = call::call_bool(&bank_ledger, pay_cd.as_slice())?;
-            if !ok {
-                return Err(-16);
-            }
+            call_bank_clear_transfer(&bank_ledger, &escrow_acct, &treasury, cost)?;
             if let Some(acc) = resolve_accounting_ledger(&charter) {
                 let par = if summary.clearing_price >= 1 { 1 } else { 0 };
                 if par > 0 {
@@ -1940,16 +1895,7 @@ fn handle_place_subscription_order(args: &CalldataReader) -> Result<(), i32> {
     let bank_ledger = storage::get_address(KEY_BANK_LEDGER).ok_or(-63)?;
     let escrow_acct = storage::get_address(KEY_SHARE_ESCROW_ACCT).ok_or(-63)?;
 
-    let clear_cd = CallEncoder::<128>::new(const {
-        selector("charterModuleClearTransfer(address,address,uint64)")
-    })
-    .push_address(&buyer)
-    .push_address(&escrow_acct)
-    .push_u64(escrow_cash);
-    let cleared = call::call_bool(&bank_ledger, clear_cd.as_slice())?;
-    if !cleared {
-        return Err(-16);
-    }
+    call_bank_clear_transfer(&bank_ledger, &buyer, &escrow_acct, escrow_cash)?;
 
     let order_cd = CallEncoder::<160>::new(const {
         selector("placeSubscriptionOrderFor(address,uint64,uint64,bytes32)")
@@ -2016,16 +1962,7 @@ fn handle_refund_failed_auction(args: &CalldataReader) -> Result<(), i32> {
         if !ord.is_cancelled() && ord.is_buy() && ord.quantity > 0 {
             let refund = ord.price.checked_mul(ord.quantity).ok_or(-15)?;
             if refund > 0 {
-                let xfer_cd = CallEncoder::<128>::new(const {
-                    selector("charterModuleClearTransfer(address,address,uint64)")
-                })
-                .push_address(&escrow_acct)
-                .push_address(&ord.trader)
-                .push_u64(refund);
-                let ok = call::call_bool(&bank_ledger, xfer_cd.as_slice())?;
-                if !ok {
-                    return Err(-16);
-                }
+                call_bank_clear_transfer(&bank_ledger, &escrow_acct, &ord.trader, refund)?;
                 total_refunded = total_refunded.saturating_add(refund);
             }
         }
@@ -2085,16 +2022,7 @@ fn handle_disburse_auction_cash(args: &CalldataReader) -> Result<(), i32> {
     }
     storage::set_u64(ek.as_slice(), cur_escrow - amount);
 
-    let xfer_cd = CallEncoder::<128>::new(const {
-        selector("charterModuleClearTransfer(address,address,uint64)")
-    })
-    .push_address(&escrow_acct)
-    .push_address(&recipient)
-    .push_u64(amount);
-    let ok = call::call_bool(&bank_ledger, xfer_cd.as_slice())?;
-    if !ok {
-        return Err(-16);
-    }
+    call_bank_clear_transfer(&bank_ledger, &escrow_acct, &recipient, amount)?;
 
     let mut ev = [0u8; 16];
     ev[0..8].copy_from_slice(&amount.to_be_bytes());
@@ -2192,6 +2120,52 @@ fn verify_ledger_pinned_to_charter(ledger: &[u8; 20], charter: &[u8; 20]) -> Res
     };
     if raw_assoc.len() < 32 || &raw_assoc[12..32] != charter {
         return Err(ERR_CHARTER_MISMATCH);
+    }
+    Ok(())
+}
+
+/// Bank/fiat settlement ledgers may either be dedicated to `charter` OR shared public currency
+/// ledgers (such as canonical `PaperUSD (PUSD)`). Verify the contract responds to `balanceOf`.
+fn verify_bank_ledger_compatible(ledger: &[u8; 20], _charter: &[u8; 20]) -> Result<(), i32> {
+    let bal_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(ledger);
+    let _ = call::call_u64(ledger, bal_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
+    Ok(())
+}
+
+fn bank_unit_scale(bank_ledger: &[u8; 20]) -> u64 {
+    if *bank_ledger == [0u8; 20] {
+        return 1;
+    }
+    let cd = CallEncoder::<16>::new(const { selector("decimals()") });
+    let d = call::call_u64(bank_ledger, cd.as_slice()).unwrap_or(0);
+    if d == 0 || d > 9 {
+        1
+    } else {
+        10u64.pow(d as u32)
+    }
+}
+
+fn call_bank_clear_transfer(
+    bank_ledger: &[u8; 20],
+    from: &[u8; 20],
+    to: &[u8; 20],
+    whole_amount: u64,
+) -> Result<(), i32> {
+    if whole_amount == 0 || from == to {
+        return Ok(());
+    }
+    let scaled = whole_amount
+        .checked_mul(bank_unit_scale(bank_ledger))
+        .ok_or(-15)?;
+    let cd = CallEncoder::<128>::new(const {
+        selector("charterModuleClearTransfer(address,address,uint64)")
+    })
+    .push_address(from)
+    .push_address(to)
+    .push_u64(scaled);
+    let ok = call::call_bool(bank_ledger, cd.as_slice())?;
+    if !ok {
+        return Err(-16);
     }
     Ok(())
 }
@@ -2307,16 +2281,7 @@ fn handle_execute_share_buyback(args: &CalldataReader) -> Result<(), i32> {
     let bank_ledger = storage::get_address(KEY_BANK_LEDGER).ok_or(-63)?;
     let treasury = resolve_treasury_recipient(&charter).ok_or(-63)?;
     if treasury != seller {
-        let pay_cd = CallEncoder::<128>::new(const {
-            selector("charterModuleClearTransfer(address,address,uint64)")
-        })
-        .push_address(&treasury)
-        .push_address(&seller)
-        .push_u64(total_paid);
-        let ok = call::call_bool(&bank_ledger, pay_cd.as_slice())?;
-        if !ok {
-            return Err(-16);
-        }
+        call_bank_clear_transfer(&bank_ledger, &treasury, &seller, total_paid)?;
         if let Some(acc) = resolve_accounting_ledger(&charter) {
             let _ = ifrs::call_book_share_buyback(&acc, &seller, shares, total_paid)?;
         }
@@ -2973,16 +2938,7 @@ fn handle_exercise_employee_options(args: &CalldataReader) -> Result<(), i32> {
         let bank_ledger = storage::get_address(KEY_BANK_LEDGER).ok_or(-63)?;
         let treasury = resolve_treasury_recipient(&charter).ok_or(-63)?;
         if treasury != caller {
-            let pay_cd = CallEncoder::<128>::new(const {
-                selector("charterModuleClearTransfer(address,address,uint64)")
-            })
-            .push_address(&caller)
-            .push_address(&treasury)
-            .push_u64(strike_total);
-            let ok = call::call_bool(&bank_ledger, pay_cd.as_slice())?;
-            if !ok {
-                return Err(-16);
-            }
+            call_bank_clear_transfer(&bank_ledger, &caller, &treasury, strike_total)?;
         }
         strike_total
     } else {

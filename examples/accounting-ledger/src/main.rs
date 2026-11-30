@@ -588,11 +588,25 @@ fn booked_cash_u64(totals: &[(u64, u64); COA_COUNT]) -> u64 {
     dr.saturating_sub(cr)
 }
 
+fn bank_unit_scale(bank: &[u8; 20]) -> u64 {
+    if *bank == [0u8; 20] {
+        return 1;
+    }
+    let cd = CallEncoder::<16>::new(const { selector("decimals()") });
+    let d = call::call_u64(bank, cd.as_slice()).unwrap_or(0);
+    if d == 0 || d > 9 {
+        1
+    } else {
+        10u64.pow(d as u32)
+    }
+}
+
 fn query_bank_balance_of_treasury() -> Result<u64, i32> {
     let bank = storage::get_address(KEY_BANK_LEDGER).ok_or(-10)?;
     let treas = storage::get_address(KEY_TREASURY_ID).ok_or(-10)?;
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(&treas);
-    call::call_u64(&bank, cd.as_slice())
+    let raw = call::call_u64(&bank, cd.as_slice())?;
+    Ok(raw / bank_unit_scale(&bank))
 }
 
 /// Enforce Inbound Cash Custody Proof: real bank balance in `treasuryIdentity` must cover
@@ -627,12 +641,15 @@ fn disburse_treasury_cash(
     if booked_cash_u64(totals) < amount {
         return Err(ERR_IFRS_BANK_CASH_SHORTFALL);
     }
+    let scaled_amt = amount
+        .checked_mul(bank_unit_scale(&bank))
+        .ok_or(ERR_IFRS_ZERO_OR_OVERFLOW)?;
     let cd = CallEncoder::<128>::new(const {
         selector("transferBankBalance(address,address,uint64)")
     })
     .push_address(&bank)
     .push_address(payee_identity)
-    .push_u64(amount);
+    .push_u64(scaled_amt);
     let ok = call::call_bool(&treas, cd.as_slice())?;
     if !ok {
         return Err(ERR_IFRS_BANK_CASH_SHORTFALL);
@@ -1824,7 +1841,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     let init_bank_bal = {
         let b_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })
             .push_address(&treasury_id);
-        call::call_u64(&bank_ledger, b_cd.as_slice())?
+        call::call_u64(&bank_ledger, b_cd.as_slice())? / bank_unit_scale(&bank_ledger)
     };
 
     let now = context::block_number();

@@ -896,6 +896,19 @@ fn ensure_initialized_and_valid_caller() -> Result<([u8; 20], [u8; 20]), i32> {
     Ok((registry, caller))
 }
 
+fn quote_units_per_cent(ledger: &[u8; 20]) -> u64 {
+    if *ledger == [0u8; 20] {
+        return 1;
+    }
+    let cd = CallEncoder::<16>::new(const { selector("decimals()") });
+    let d = call::call_u64(ledger, cd.as_slice()).unwrap_or(2);
+    if d <= 2 || d > 9 {
+        1
+    } else {
+        10u64.pow((d - 2) as u32)
+    }
+}
+
 fn call_dex_transfer(
     ledger: &[u8; 20],
     from_identity: &[u8; 20],
@@ -905,10 +918,11 @@ fn call_dex_transfer(
     if amount == 0 || from_identity == to_identity {
         return Ok(());
     }
+    let scaled_amount = amount.checked_mul(quote_units_per_cent(ledger)).ok_or(-15)?;
     let cd = CallEncoder::<128>::new(const { selector("dexTransfer(address,address,uint64)") })
         .push_address(from_identity)
         .push_address(to_identity)
-        .push_u64(amount);
+        .push_u64(scaled_amount);
     let ok = call::call_bool(ledger, cd.as_slice())?;
     if !ok {
         return Err(-16);
@@ -918,7 +932,8 @@ fn call_dex_transfer(
 
 fn call_balance_of(ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(ledger, cd.as_slice())
+    let raw = call::call_u64(ledger, cd.as_slice())?;
+    Ok(raw / quote_units_per_cent(ledger))
 }
 
 fn append_to_pending(ord: &mut RideOrder) {

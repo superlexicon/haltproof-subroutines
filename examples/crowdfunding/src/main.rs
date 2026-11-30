@@ -955,20 +955,26 @@ fn handle_pledge_onchain(args: &CalldataReader) -> Result<(), i32> {
     let prev_esc = storage::get_u64(KEY_TOT_ESCROW_ONCHAIN);
 
     if bank_led != [0u8; 20] {
+        let bank_scale = {
+            let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
+            let d = call::call_u64(&bank_led, dec_cd.as_slice()).unwrap_or(0);
+            if d == 0 || d > 9 { 1u64 } else { 10u64.pow(d as u32) }
+        };
         if esc_id != [0u8; 20] {
             let bal_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })
                 .push_address(&esc_id);
-            let live_bal = call::call_u64(&bank_led, bal_cd.as_slice())?;
+            let live_bal = call::call_u64(&bank_led, bal_cd.as_slice())? / bank_scale;
             let req_bal = prev_esc.checked_add(expected_amt).ok_or(ERR_INVALID_PARAMS)?;
             if live_bal < req_bal {
                 return Err(ERR_ESCROW_SHORTFALL);
             }
         } else {
             let me = context::self_address();
+            let scaled_amt = expected_amt.checked_mul(bank_scale).ok_or(ERR_INVALID_PARAMS)?;
             let enc = CallEncoder::<100>::new(SEL_CHARTER_CLEAR_TRANSFER)
                 .push_address(&caller)
                 .push_address(&me)
-                .push_u64(expected_amt);
+                .push_u64(scaled_amt);
             call::call_raw(&bank_led, enc.as_slice()).map_err(|_| ERR_SUBCALL_FAILED)?;
         }
     }
@@ -1253,13 +1259,19 @@ fn sweep_escrow_into_accounting_ledger() -> Result<(), i32> {
     plan_code[0..8].copy_from_slice(b"CF-PREOR");
 
     if bank_led != [0u8; 20] && treas_id != [0u8; 20] && esc_id != [0u8; 20] {
+        let bank_scale = {
+            let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
+            let d = call::call_u64(&bank_led, dec_cd.as_slice()).unwrap_or(0);
+            if d == 0 || d > 9 { 1u64 } else { 10u64.pow(d as u32) }
+        };
+        let scaled_esc_total = esc_total.checked_mul(bank_scale).ok_or(ERR_INVALID_PARAMS)?;
         // 1. Transfer escrowed cash from `escrowIdentity` -> `treasuryIdentity`
         let xfer_cd = CallEncoder::<128>::new(const {
             selector("transferBankBalance(address,address,uint64)")
         })
         .push_address(&bank_led)
         .push_address(&treas_id)
-        .push_u64(esc_total);
+        .push_u64(scaled_esc_total);
         let ok = call::call_bool(&esc_id, xfer_cd.as_slice())?;
         if !ok {
             return Err(ERR_SUBCALL_FAILED);
@@ -1340,13 +1352,19 @@ fn handle_claim_refund(args: &CalldataReader) -> Result<(), i32> {
         let bank_led = storage::get_address(KEY_BANK_LEDGER).unwrap_or([0u8; 20]);
         let esc_id = storage::get_address(KEY_ESCROW_ID).unwrap_or([0u8; 20]);
         if bank_led != [0u8; 20] {
+            let bank_scale = {
+                let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
+                let d = call::call_u64(&bank_led, dec_cd.as_slice()).unwrap_or(0);
+                if d == 0 || d > 9 { 1u64 } else { 10u64.pow(d as u32) }
+            };
+            let scaled_amt = amount.checked_mul(bank_scale).ok_or(ERR_INVALID_PARAMS)?;
             if esc_id != [0u8; 20] {
                 let xfer_cd = CallEncoder::<128>::new(const {
                     selector("transferBankBalance(address,address,uint64)")
                 })
                 .push_address(&bank_led)
                 .push_address(&backer)
-                .push_u64(amount);
+                .push_u64(scaled_amt);
                 let ok = call::call_bool(&esc_id, xfer_cd.as_slice())?;
                 if !ok {
                     return Err(ERR_SUBCALL_FAILED);
@@ -1356,7 +1374,7 @@ fn handle_claim_refund(args: &CalldataReader) -> Result<(), i32> {
                 let enc = CallEncoder::<100>::new(SEL_CHARTER_CLEAR_TRANSFER)
                     .push_address(&me)
                     .push_address(&backer)
-                    .push_u64(amount);
+                    .push_u64(scaled_amt);
                 call::call_raw(&bank_led, enc.as_slice()).map_err(|_| ERR_SUBCALL_FAILED)?;
             }
         }

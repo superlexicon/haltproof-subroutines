@@ -147,9 +147,23 @@ fn key_player_stats(identity: &[u8; 20]) -> KeyBuilder<32> {
     KeyBuilder::<32>::new().push(b"lot:ps:").push(identity)
 }
 
+fn fiat_unit_scale(fiat_ledger: &[u8; 20]) -> u64 {
+    if *fiat_ledger == [0u8; 20] {
+        return 1;
+    }
+    let cd = CallEncoder::<16>::new(const { selector("decimals()") });
+    let d = call::call_u64(fiat_ledger, cd.as_slice()).unwrap_or(0);
+    if d == 0 || d > 9 {
+        1
+    } else {
+        10u64.pow(d as u32)
+    }
+}
+
 fn query_ledger_balance(fiat_ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(fiat_ledger, cd.as_slice())
+    let raw = call::call_u64(fiat_ledger, cd.as_slice())?;
+    Ok(raw / fiat_unit_scale(fiat_ledger))
 }
 
 fn transfer_via_identity(
@@ -158,13 +172,29 @@ fn transfer_via_identity(
     to_identity: &[u8; 20],
     amount: u64,
 ) -> Result<(), i32> {
-    if amount == 0 {
+    if amount == 0 || from_identity == to_identity {
+        return Ok(());
+    }
+    let scaled_amount = amount
+        .checked_mul(fiat_unit_scale(fiat_ledger))
+        .ok_or(-15)?;
+    let auth_cd = CallEncoder::<64>::new(const { selector("isAuthorizedClearer(address)") })
+        .push_address(&context::self_address());
+    if call::call_bool(fiat_ledger, auth_cd.as_slice()).unwrap_or(false) {
+        let dex_cd = CallEncoder::<128>::new(const { selector("dexTransfer(address,address,uint64)") })
+            .push_address(from_identity)
+            .push_address(to_identity)
+            .push_u64(scaled_amount);
+        let ok = call::call_bool(fiat_ledger, dex_cd.as_slice())?;
+        if !ok {
+            return Err(-30);
+        }
         return Ok(());
     }
     let cd = CallEncoder::<128>::new(const { selector("transferBankBalance(address,address,uint64)") })
         .push_address(fiat_ledger)
         .push_address(to_identity)
-        .push_u64(amount);
+        .push_u64(scaled_amount);
     let ok = call::call_bool(from_identity, cd.as_slice())?;
     if !ok {
         return Err(-30);
