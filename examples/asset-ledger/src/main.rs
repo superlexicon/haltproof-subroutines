@@ -152,6 +152,8 @@ hps_entry! {
     "hashApprove(address,address,uint64)"                   => handle_hash_approve,
     "hashSetPermission(bytes32,address,bytes32)"            => handle_hash_set_permission,
     "hashSetAttachedDex(address)"                           => handle_hash_set_attached_dex,
+    "setAuthorizedClearer(address,bool,address)"            => handle_set_authorized_clearer,
+    "isAuthorizedClearer(address)"                          => handle_is_authorized_clearer,
 }
 
 #[derive(Clone, Copy)]
@@ -192,6 +194,10 @@ fn allowance_key(owner: &[u8; 20], spender: &[u8; 20]) -> KeyBuilder<64> {
 
 fn perm_key(action_key: &[u8; 32]) -> KeyBuilder<48> {
     KeyBuilder::<48>::new().push(b"prm:").push(action_key)
+}
+
+fn authorized_clearer_key(clearer: &[u8; 20]) -> KeyBuilder<32> {
+    KeyBuilder::<32>::new().push(b"clr:").push(clearer)
 }
 
 fn load_permission(action_key: &[u8; 32]) -> Option<PermissionRule> {
@@ -699,10 +705,12 @@ fn handle_constitution_clear_transfer(args: &CalldataReader) -> Result<(), i32> 
     }
     let pinned_con = storage::get_address(KEY_CONSTITUTION).unwrap_or([0u8; 20]);
     let sender = context::msg_sender();
-    let authorized = pinned_con != [0u8; 20]
-        && (sender == pinned_con
-            || is_authorized_charter_module(&pinned_con, &sender, &CAP_EQUITY_SETTLEMENT)
-            || is_authorized_charter_module(&pinned_con, &sender, &CAP_MERCHANT_PAYMENT));
+    let is_extra_clearer = storage::get_u64(authorized_clearer_key(&sender).as_slice()) == 1;
+    let authorized = is_extra_clearer
+        || (pinned_con != [0u8; 20]
+            && (sender == pinned_con
+                || is_authorized_charter_module(&pinned_con, &sender, &CAP_EQUITY_SETTLEMENT)
+                || is_authorized_charter_module(&pinned_con, &sender, &CAP_MERCHANT_PAYMENT)));
     if !authorized {
         return Err(ERR_CONSTITUTION_MISMATCH);
     }
@@ -1001,6 +1009,7 @@ fn handle_set_attached_dex(args: &CalldataReader) -> Result<(), i32> {
     }
 
     storage::set_address(KEY_ATTACHED_DEX, &dex_hps);
+    storage::set_u64(authorized_clearer_key(&dex_hps).as_slice(), 1);
     events::emit(
         &[DEX_ATTACHED_TOPIC, addr_topic(&dex_hps), addr_topic(&caller)],
         &auth_obj,
@@ -1009,8 +1018,63 @@ fn handle_set_attached_dex(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+/// Register or revoke an additional clearing subroutine (`DexClob`, `ProductLedger`, `RideExchange`,
+/// `WeatherInsurance`, `BettingExchange`, `WorldCupPaperPool`, etc.) on a shared currency ledger such as `PUSD` (`PaperUSD`).
+fn handle_set_authorized_clearer(args: &CalldataReader) -> Result<(), i32> {
+    let (registry, caller) = ensure_initialized_and_valid_caller()?;
+    let clearer_hps = args.address(0).ok_or(-3)?;
+    let allowed = args.bool(1).ok_or(-3)?;
+    let auth_obj = args.address(2).ok_or(-3)?;
+    if clearer_hps == [0u8; 20] || clearer_hps == caller {
+        return Err(-14);
+    }
+
+    if let Some(tr_rule) = load_permission(&ACTION_TRANSFER) {
+        if tr_rule.policy_id == POLICY_SHARE_TRANSFER_AUCTION {
+            return Err(ERR_DEX_FORBIDDEN_ON_SHARES);
+        }
+    }
+
+    let creator = storage::get_address(KEY_CREATOR).unwrap_or([0u8; 20]);
+    let pinned_con = storage::get_address(KEY_CONSTITUTION).unwrap_or([0u8; 20]);
+    let can_creator_bootstrap = auth_obj == [0u8; 20]
+        && (caller == creator || caller == pinned_con)
+        && (storage::get_u64(KEY_SUPPLY) == 0 || query_charter_equity_module(&pinned_con) == [0u8; 20]);
+
+    if !can_creator_bootstrap {
+        let action_hash = compute_set_attached_dex_hash(&clearer_hps);
+        require_and_consume_permission(
+            &registry,
+            &ACTION_SUPER,
+            None,
+            &action_hash,
+            &auth_obj,
+            &caller,
+        )?;
+    }
+
+    storage::set_u64(
+        authorized_clearer_key(&clearer_hps).as_slice(),
+        if allowed { 1 } else { 0 },
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_is_authorized_clearer(args: &CalldataReader) -> Result<(), i32> {
+    let who = args.address(0).ok_or(-3)?;
+    let attached_dex = storage::get_address(KEY_ATTACHED_DEX).unwrap_or([0u8; 20]);
+    let pinned_con = storage::get_address(KEY_CONSTITUTION).unwrap_or([0u8; 20]);
+    let ok = who != [0u8; 20]
+        && (who == attached_dex
+            || who == pinned_con
+            || storage::get_u64(authorized_clearer_key(&who).as_slice()) == 1);
+    ret::write_bool(ok);
+    Ok(())
+}
+
 /// Execute an atomic order-escrow or order-settlement transfer between two verified Identities,
-/// callable exclusively by this ledger's `attachedDex()` or `associatedConstitution()`.
+/// callable exclusively by this ledger's `attachedDex()`, `associatedConstitution()`, or an `authorizedClearer`.
 fn handle_dex_transfer(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 1 {
         return Err(-10);
@@ -1019,7 +1083,8 @@ fn handle_dex_transfer(args: &CalldataReader) -> Result<(), i32> {
     let attached_dex = storage::get_address(KEY_ATTACHED_DEX).unwrap_or([0u8; 20]);
     let pinned_con = storage::get_address(KEY_CONSTITUTION).unwrap_or([0u8; 20]);
     let authorized = (attached_dex != [0u8; 20] && sender == attached_dex)
-        || (pinned_con != [0u8; 20] && sender == pinned_con);
+        || (pinned_con != [0u8; 20] && sender == pinned_con)
+        || storage::get_u64(authorized_clearer_key(&sender).as_slice()) == 1;
     if !authorized {
         return Err(ERR_DEX_NOT_ATTACHED);
     }
@@ -5218,6 +5283,164 @@ mod tests {
                     .as_slice(),
             ),
             Err(ERR_FRACTIONAL_SHARE_WIPEOUT)
+        );
+    }
+
+    #[test]
+    fn test_multi_protocol_pusd_authorized_clearers() {
+        use hps_sdk::governance::POLICY_SUPER_GOVERNANCE;
+        mock::reset();
+        let reg = [0x99; 20];
+        let con = [0xC0; 20];
+        let pusd_led = [0xD0; 20];
+        let creator = [0xA1; 20];
+        let shopper = [0xB1; 20];
+        let merchant = [0xB2; 20];
+        let dex_spot = [0xE1; 20];
+        let dex_futures = [0xE2; 20];
+        let storefront = [0xE3; 20];
+        let rogue_clearer = [0xEE; 20];
+
+        mock::register_hps(pusd_led, dispatch_calldata);
+        mock::register_hps(reg, |_cd| {
+            ret::write_bool(true);
+            0
+        });
+        mock::register_hps(con, |cd| {
+            let mut sel = [0u8; 4];
+            sel.copy_from_slice(&cd[..4]);
+            if sel == selector("equitySettlementModule()") {
+                ret::write_address(&[0u8; 20]);
+                return 0;
+            }
+            ret::write_bool(false);
+            0
+        });
+
+        let init_pusd = encode_ledger_init(
+            reg,
+            b"PUSD",
+            4,
+            &[(creator, 10_000_000_000), (shopper, 250_000_000)],
+            &[
+                (ACTION_SUPER, con, POLICY_SUPER_GOVERNANCE),
+                (ACTION_ISSUE, con, POLICY_SUPER_GOVERNANCE),
+                (ACTION_CANCEL, con, POLICY_SUPER_GOVERNANCE),
+                (ACTION_TRANSFER, [0u8; 20], POLICY_HOLDER_SELF),
+                (ACTION_APPROVE, [0u8; 20], POLICY_HOLDER_SELF),
+            ],
+        );
+        mock::transact_as(creator, pusd_led, &init_pusd).unwrap();
+
+        // Primary Spot DEX attaches via `setAttachedDex`, while Futures DEX & Storefront attach via `setAuthorizedClearer`
+        mock::transact_as(
+            creator,
+            pusd_led,
+            CallEncoder::<96>::new(const { selector("setAttachedDex(address,address)") })
+                .push_address(&dex_spot)
+                .push_address(&[0u8; 20])
+                .as_slice(),
+        )
+        .unwrap();
+
+        for clearer in [dex_futures, storefront] {
+            mock::transact_as(
+                creator,
+                pusd_led,
+                CallEncoder::<128>::new(const { selector("setAuthorizedClearer(address,bool,address)") })
+                    .push_address(&clearer)
+                    .push_bool(true)
+                    .push_address(&[0u8; 20])
+                    .as_slice(),
+            )
+            .unwrap();
+        }
+
+        let is_clearer = |who: [u8; 20]| -> bool {
+            let out = mock::transact_as(
+                creator,
+                pusd_led,
+                CallEncoder::<64>::new(const { selector("isAuthorizedClearer(address)") })
+                    .push_address(&who)
+                    .as_slice(),
+            )
+            .unwrap();
+            out[31] == 1
+        };
+        assert!(is_clearer(dex_spot));
+        assert!(is_clearer(dex_futures));
+        assert!(is_clearer(storefront));
+        assert!(!is_clearer(rogue_clearer));
+
+        // Spot DEX & Futures DEX both clear `PUSD` via `dexTransfer`, and Storefront clears via `charterModuleClearTransfer`
+        mock::transact_as(
+            dex_spot,
+            pusd_led,
+            CallEncoder::<128>::new(const { selector("dexTransfer(address,address,uint64)") })
+                .push_address(&shopper)
+                .push_address(&merchant)
+                .push_u64(50_000_000)
+                .as_slice(),
+        )
+        .unwrap();
+        mock::transact_as(
+            dex_futures,
+            pusd_led,
+            CallEncoder::<128>::new(const { selector("dexTransfer(address,address,uint64)") })
+                .push_address(&shopper)
+                .push_address(&merchant)
+                .push_u64(25_000_000)
+                .as_slice(),
+        )
+        .unwrap();
+        mock::transact_as(
+            storefront,
+            pusd_led,
+            CallEncoder::<128>::new(const { selector("charterModuleClearTransfer(address,address,uint64)") })
+                .push_address(&shopper)
+                .push_address(&merchant)
+                .push_u64(12_500_000)
+                .as_slice(),
+        )
+        .unwrap();
+
+        // Rogue clearer cannot call `dexTransfer`
+        assert_eq!(
+            mock::transact_as(
+                rogue_clearer,
+                pusd_led,
+                CallEncoder::<128>::new(const { selector("dexTransfer(address,address,uint64)") })
+                    .push_address(&shopper)
+                    .push_address(&merchant)
+                    .push_u64(10_000)
+                    .as_slice(),
+            ),
+            Err(ERR_DEX_NOT_ATTACHED)
+        );
+
+        // Revoking `dex_futures` blocks further `dexTransfer` calls from it while keeping `dex_spot` & `storefront` active
+        mock::transact_as(
+            creator,
+            pusd_led,
+            CallEncoder::<128>::new(const { selector("setAuthorizedClearer(address,bool,address)") })
+                .push_address(&dex_futures)
+                .push_bool(false)
+                .push_address(&[0u8; 20])
+                .as_slice(),
+        )
+        .unwrap();
+        assert!(!is_clearer(dex_futures));
+        assert_eq!(
+            mock::transact_as(
+                dex_futures,
+                pusd_led,
+                CallEncoder::<128>::new(const { selector("dexTransfer(address,address,uint64)") })
+                    .push_address(&shopper)
+                    .push_address(&merchant)
+                    .push_u64(10_000)
+                    .as_slice(),
+            ),
+            Err(ERR_DEX_NOT_ATTACHED)
         );
     }
 }

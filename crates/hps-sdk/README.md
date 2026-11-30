@@ -378,3 +378,13 @@ document.getElementById('btnAdd').addEventListener('click', async () => {
 
 refreshBoard();
 ```
+
+---
+
+## 9. `PaperUSD` (`PUSD`) Standard Settlement `AssetLedger`
+
+Across SuperLexicon applications requiring demo-friendly non-monetary cash settlement — including E-Commerce Storefronts, Spot & Futures `DexClob` exchanges, CorporateCharter share issuances, IFRS double-entry ledgers, Metro Rides, WeatherShield pools, and SuperLexicon World Cup match pools — **`PUSD` (`PaperUSD`)** is the canonical `AssetLedger` symbol:
+
+- **Direct Holder Payments (`POLICY_HOLDER_SELF`)**: Verified `Identity` holders transfer `PUSD` via `transferDirect(address,uint64)` or `approve(address,uint64,address)` + `transferFrom(address,address,uint64)` (remember to declare the `PUSD` `AssetLedger` address in `touches` / `target_addresses`).
+- **Multi-Protocol Atomic Clearing (`setAuthorizedClearer`)**: A shared `PUSD` `AssetLedger` supports both a primary `setAttachedDex(address,address)` and additional clearing subroutines via `setAuthorizedClearer(address,bool,address)` / `isAuthorizedClearer(address)`, allowing multiple `DexClob`, `ProductLedger`, and escrow pool subroutines to settle atomically via `dexTransfer(address,address,uint64)` or `charterModuleClearTransfer(address,address,uint64)`.
+
