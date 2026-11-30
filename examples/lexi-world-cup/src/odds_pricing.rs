@@ -215,8 +215,17 @@ fn evaluate_side_live_power(ms: &MatchState, side: u8) -> SideLivePower {
     let mid_avg = if mid_cnt > 0 { mid_sum / mid_cnt } else { 4_500 };
     let att_avg = if att_cnt > 0 { att_sum / att_cnt } else { 4_500 };
 
-    // Blend live on-pitch role-adjusted ratings with national FIFA Elo cohesion (`1850` baseline)
-    let elo_adj = ((sq.fifa_elo as i32) - 1_850) * 4;
+    // Blend live on-pitch role-adjusted ratings with live dynamic World Cup Elo, Form & Fatigue!
+    let live_elo = if side == 0 { ms.live_elo_home } else { ms.live_elo_away };
+    let eff_elo = if live_elo > 0 { live_elo as i32 } else { sq.fifa_elo as i32 };
+    let raw_form = if side == 0 { ms.form_home_bps } else { ms.form_away_bps };
+    let eff_form = if raw_form > 0 { raw_form as i32 } else { 10_000 };
+    let fat_bps = if side == 0 {
+        ms.fatigue_home_bps as i32
+    } else {
+        ms.fatigue_away_bps as i32
+    };
+    let elo_adj = (eff_elo - 1_850) * 5 + ((eff_form - 10_000) * 3) / 5 - (fat_bps * 2) / 5;
     let venue = &VENUES_2026[(ms.venue_id as usize) % 16];
     let host_bonus = if venue.host_nation_id == team_id {
         220

@@ -102,51 +102,68 @@ pub const ATTR_GK_DISTRIBUTION: usize = 33;
 
 pub const NUM_ATTRS: usize = 34;
 
-/// Packs a UTF-8 player name into a fixed `21`-byte inline array (aligned on UTF-8 char boundaries
-/// and trimmed of trailing whitespace), eliminating `8`-byte WASM32 `&'static str` fat pointers
-/// and `.rodata` padding across all 864 World Cup players!
-pub const fn pack_name_21(s: &str) -> [u8; 21] {
+/// Packs a UTF-8 player name into a fixed `16`-byte inline array (aligned on UTF-8 char boundaries)
+/// and packs all positional masks, traits, anthropometric fields, and 7 skill offsets (`-12..+19`,
+/// exact 5 bits each = 35 bits = 5 bytes) into a zero-padding `31`-byte `PlayerBlueprint`.
+#[allow(clippy::too_many_arguments)]
+pub const fn pack_player_36(
+    s: &str,
+    p1: u16,
+    p2: u16,
+    role: u8,
+    ovr: u8,
+    offs: [i8; 7],
+    h: u8,
+    w: u8,
+    age: u8,
+    foot: u8,
+    tr: u16,
+) -> PlayerBlueprint {
     let sb = s.as_bytes();
-    let mut len = if sb.len() <= 21 { sb.len() } else { 21 };
-    // Never split a multi-byte UTF-8 sequence (`0b10xx_xxxx` continuation byte)
+    let mut len = if sb.len() <= 16 { sb.len() } else { 16 };
     while len > 0 && len < sb.len() && (sb[len] & 0xC0) == 0x80 {
         len -= 1;
     }
     while len > 0 && sb[len - 1] == b' ' {
         len -= 1;
     }
-    let mut out = [0u8; 21];
+    let mut out = [0u8; 31];
     let mut i = 0;
     while i < len {
         out[i] = sb[i];
         i += 1;
     }
-    out
+    out[16] = (p1 >> 4) as u8;
+    out[17] = (((p1 & 0x0f) << 4) | ((p2 >> 8) & 0x0f)) as u8;
+    out[18] = (p2 & 0xff) as u8;
+    out[19] = (tr >> 8) as u8;
+    out[20] = (tr & 0xff) as u8;
+    out[21] = ((foot & 0x07) << 5) | (role & 0x1f);
+    out[22] = ovr;
+    out[23] = h;
+    out[24] = w;
+    out[25] = age;
+
+    // Pack 7 signed offsets (`-12..+19`, 5 bits each = 35 bits) into `out[26..31]`
+    let mut acc: u64 = 0;
+    let mut k = 0;
+    while k < 7 {
+        let u = ((offs[k] as i16 + 12) as u64) & 0x1f;
+        acc |= u << (k * 5);
+        k += 1;
+    }
+    out[26] = (acc & 0xff) as u8;
+    out[27] = ((acc >> 8) & 0xff) as u8;
+    out[28] = ((acc >> 16) & 0xff) as u8;
+    out[29] = ((acc >> 24) & 0xff) as u8;
+    out[30] = ((acc >> 32) & 0xff) as u8;
+    PlayerBlueprint(out)
 }
 
-/// Compact `40`-byte static player definition in `.rodata` (expands deterministically into full 34-skill `PlayerProfile`).
+/// Compact `31`-byte `align(1)` static player definition in `.rodata`.
+#[repr(transparent)]
 #[derive(Clone, Copy)]
-pub struct PlayerBlueprint {
-    pub primary_pos: u16,
-    pub secondary_pos: u16,
-    pub traits: u16,
-    pub pref_role: u8,
-    /// Base world-class rating `52..95` (maps to `5,200..9,500` bps anchor).
-    pub base_ovr: u8,
-    /// Signed skill offsets (`-30..+30`, each unit = `100` bps):
-    pub fin_off: i8,
-    pub pas_off: i8,
-    pub dri_off: i8,
-    pub def_off: i8,
-    pub pac_off: i8,
-    pub phy_off: i8,
-    pub men_off: i8,
-    pub height_cm: u8,
-    pub weight_kg: u8,
-    pub age: u8,
-    pub foot: u8,
-    pub name: [u8; 21],
-}
+pub struct PlayerBlueprint(pub [u8; 31]);
 
 /// Expanded in-memory 34-attribute + anthropometric + psychological profile for a player.
 #[derive(Clone, Copy)]
@@ -172,27 +189,77 @@ pub struct PlayerProfile {
 impl PlayerBlueprint {
     #[inline]
     pub fn name_bytes(&self) -> &[u8] {
-        let mut end = 21;
-        while end > 0 && self.name[end - 1] == 0 {
+        let mut end = 16;
+        while end > 0 && self.0[end - 1] == 0 {
             end -= 1;
         }
-        &self.name[..end]
+        &self.0[..end]
+    }
+    #[inline]
+    pub fn primary_pos(&self) -> u16 {
+        ((self.0[16] as u16) << 4) | ((self.0[17] as u16) >> 4)
+    }
+    #[inline]
+    pub fn secondary_pos(&self) -> u16 {
+        (((self.0[17] & 0x0f) as u16) << 8) | (self.0[18] as u16)
+    }
+    #[inline]
+    pub fn traits(&self) -> u16 {
+        u16::from_be_bytes([self.0[19], self.0[20]])
+    }
+    #[inline]
+    pub fn pref_role(&self) -> u8 {
+        self.0[21] & 0x1f
+    }
+    #[inline]
+    pub fn foot(&self) -> u8 {
+        self.0[21] >> 5
+    }
+    #[inline]
+    pub fn base_ovr(&self) -> u8 {
+        self.0[22]
+    }
+    #[inline]
+    pub fn height_cm(&self) -> u8 {
+        self.0[23]
+    }
+    #[inline]
+    pub fn weight_kg(&self) -> u8 {
+        self.0[24]
+    }
+    #[inline]
+    pub fn age(&self) -> u8 {
+        self.0[25]
     }
 
+    #[inline(never)]
     pub fn expand(&self) -> PlayerProfile {
-        let base = (self.base_ovr as i32) * 100;
-        let is_gk = (self.primary_pos & POS_GK) != 0;
-        let is_def = (self.primary_pos & (POS_CB | POS_LB | POS_RB | POS_WB)) != 0;
-        let is_mid = (self.primary_pos & (POS_DM | POS_CM | POS_AM)) != 0;
-        let is_fwd = (self.primary_pos & (POS_LW | POS_RW | POS_SS | POS_ST)) != 0;
+        let p_pos = self.primary_pos();
+        let s_pos = self.secondary_pos();
+        let tr = self.traits();
+        let h_cm = self.height_cm() as i32;
+        let w_kg = self.weight_kg() as i32;
+        let age_y = self.age() as i32;
+        let base = (self.base_ovr() as i32) * 100;
+        let is_gk = (p_pos & POS_GK) != 0;
+        let is_def = (p_pos & (POS_CB | POS_LB | POS_RB | POS_WB)) != 0;
+        let is_mid = (p_pos & (POS_DM | POS_CM | POS_AM)) != 0;
+        let is_fwd = (p_pos & (POS_LW | POS_RW | POS_SS | POS_ST)) != 0;
 
-        let fin = (self.fin_off as i32) * 100;
-        let pas = (self.pas_off as i32) * 100;
-        let dri = (self.dri_off as i32) * 100;
-        let def = (self.def_off as i32) * 100;
-        let pac = (self.pac_off as i32) * 100;
-        let phy = (self.phy_off as i32) * 100;
-        let men = (self.men_off as i32) * 100;
+        let acc = (self.0[26] as u64)
+            | ((self.0[27] as u64) << 8)
+            | ((self.0[28] as u64) << 16)
+            | ((self.0[29] as u64) << 24)
+            | ((self.0[30] as u64) << 32);
+        let u_off = |k: usize| -> i32 { ((((acc >> (k * 5)) & 0x1f) as i32) - 12) * 100 };
+
+        let fin = u_off(0);
+        let pas = u_off(1);
+        let dri = u_off(2);
+        let def = u_off(3);
+        let pac = u_off(4);
+        let phy = u_off(5);
+        let men = u_off(6);
 
         let b = |v: i32| -> u16 { clamp_i32(v, 800, 9_900) as u16 };
 
@@ -225,16 +292,15 @@ impl PlayerBlueprint {
             attrs[ATTR_ACCELERATION] = b(5_200 + pac);
             attrs[ATTR_SPRINT_SPEED] = b(5_000 + pac);
             attrs[ATTR_AGILITY_BALANCE] = b(base - 300 + pac / 2);
-            attrs[ATTR_STRENGTH] = b(6_800 + phy + ((self.weight_kg as i32 - 78) * 60));
-            attrs[ATTR_JUMPING_REACH] = b(6_600 + phy / 2 + ((self.height_cm as i32 - 185) * 90));
+            attrs[ATTR_STRENGTH] = b(6_800 + phy + ((w_kg - 78) * 60));
+            attrs[ATTR_JUMPING_REACH] = b(6_600 + phy / 2 + ((h_cm - 185) * 90));
             attrs[ATTR_STAMINA] = b(6_200);
 
             attrs[ATTR_GK_REFLEXES] = b(base + 300 + pac / 3);
             attrs[ATTR_GK_POSITIONING] = b(base + 150 + men / 2);
             attrs[ATTR_GK_HANDLING] = b(base + men / 3);
             attrs[ATTR_GK_ONE_ON_ONES] = b(base + 100 + pac / 2);
-            attrs[ATTR_GK_COMMAND_AREA] =
-                b(base - 100 + phy / 2 + ((self.height_cm as i32 - 186) * 80));
+            attrs[ATTR_GK_COMMAND_AREA] = b(base - 100 + phy / 2 + ((h_cm - 186) * 80));
             attrs[ATTR_GK_DISTRIBUTION] = b(base - 400 + pas);
         } else {
             let role_fin_base = if is_fwd {
@@ -246,7 +312,7 @@ impl PlayerBlueprint {
             };
             let role_def_base = if is_def {
                 base + 150
-            } else if (self.primary_pos & POS_DM) != 0 {
+            } else if (p_pos & POS_DM) != 0 {
                 base - 100
             } else if is_mid {
                 base - 1_400
@@ -254,7 +320,7 @@ impl PlayerBlueprint {
                 base - 4_600
             };
             let role_pas_base = if is_mid { base + 100 } else { base - 500 };
-            let role_dri_base = if is_fwd || (self.primary_pos & POS_AM) != 0 {
+            let role_dri_base = if is_fwd || (p_pos & POS_AM) != 0 {
                 base + 50
             } else if is_mid {
                 base - 250
@@ -267,8 +333,7 @@ impl PlayerBlueprint {
             attrs[ATTR_DRIBBLING] = b(role_dri_base + dri);
             attrs[ATTR_SHORT_PASSING] = b(role_pas_base + pas);
             attrs[ATTR_LONG_PASSING] = b(role_pas_base - 250 + pas);
-            let wide_bonus = if (self.primary_pos & (POS_LW | POS_RW | POS_LB | POS_RB | POS_WB)) != 0
-            {
+            let wide_bonus = if (p_pos & (POS_LW | POS_RW | POS_LB | POS_RB | POS_WB)) != 0 {
                 650
             } else {
                 -450
@@ -276,65 +341,37 @@ impl PlayerBlueprint {
             attrs[ATTR_CROSSING] = b(role_pas_base + wide_bonus + (pas + dri) / 2);
             attrs[ATTR_FINISHING] = b(role_fin_base + fin);
             attrs[ATTR_LONG_SHOTS] = b(role_fin_base - 200 + (fin + pas) / 2
-                + if (self.traits & TRAIT_LONG_SHOT_TAKER) != 0 {
-                    700
-                } else {
-                    0
-                });
+                + if (tr & TRAIT_LONG_SHOT_TAKER) != 0 { 700 } else { 0 });
             attrs[ATTR_CURVE_SET_PIECES] = b(base - 700 + (pas + fin) / 2
-                + if (self.traits & TRAIT_SET_PIECE_SPECIALIST) != 0 {
-                    1_300
-                } else {
-                    0
-                });
+                + if (tr & TRAIT_SET_PIECE_SPECIALIST) != 0 { 1_300 } else { 0 });
 
             attrs[ATTR_STANDING_TACKLE] = b(role_def_base + def);
             attrs[ATTR_SLIDING_TACKLE] = b(role_def_base - 250 + def);
             attrs[ATTR_MARKING] = b(role_def_base - 100 + def);
             attrs[ATTR_INTERCEPTIONS] = b(role_def_base + 100 + (def + men) / 2);
-            attrs[ATTR_HEADING] = b(base - 900 + phy / 2 + ((self.height_cm as i32 - 178) * 110)
-                + if (self.traits & TRAIT_AERIAL_POWERHOUSE) != 0 {
-                    900
-                } else {
-                    0
-                });
+            attrs[ATTR_HEADING] = b(base - 900 + phy / 2 + ((h_cm - 178) * 110)
+                + if (tr & TRAIT_AERIAL_POWERHOUSE) != 0 { 900 } else { 0 });
 
             attrs[ATTR_VISION] = b(role_pas_base - 150 + (pas + men) / 2
-                + if (self.traits & TRAIT_KILLER_THROUGH_BALL) != 0 {
-                    700
-                } else {
-                    0
-                });
-            attrs[ATTR_DECISIONS] = b(base - 150 + men + ((self.age as i32 - 24) * 45));
+                + if (tr & TRAIT_KILLER_THROUGH_BALL) != 0 { 700 } else { 0 });
+            attrs[ATTR_DECISIONS] = b(base - 150 + men + ((age_y - 24) * 45));
             attrs[ATTR_ANTICIPATION] = b(base - 100 + men);
             attrs[ATTR_COMPOSURE] = b(base - 150 + men
-                + if (self.traits & TRAIT_CLUTCH_BIG_GAME) != 0 {
-                    650
-                } else {
-                    0
-                });
-            attrs[ATTR_OFF_THE_BALL] = b(if is_fwd { base + 150 } else { base - 800 } + men / 2 + fin / 3);
+                + if (tr & TRAIT_CLUTCH_BIG_GAME) != 0 { 650 } else { 0 });
+            attrs[ATTR_OFF_THE_BALL] =
+                b(if is_fwd { base + 150 } else { base - 800 } + men / 2 + fin / 3);
             attrs[ATTR_DEF_POSITIONING] = b(role_def_base + (def + men) / 2);
             attrs[ATTR_WORK_RATE] = b(6_800 + (phy + men) / 2);
             attrs[ATTR_AGGRESSION] = b(6_200 + phy / 2
-                + if (self.traits & TRAIT_DIVES_INTO_TACKLES) != 0 {
-                    900
-                } else {
-                    0
-                });
+                + if (tr & TRAIT_DIVES_INTO_TACKLES) != 0 { 900 } else { 0 });
 
-            attrs[ATTR_ACCELERATION] = b(7_200 + pac - ((self.height_cm as i32 - 178) * 35));
-            attrs[ATTR_SPRINT_SPEED] = b(7_200 + pac + ((self.height_cm as i32 - 180) * 15));
-            attrs[ATTR_AGILITY_BALANCE] =
-                b(7_300 + (dri + pac) / 2 - ((self.height_cm as i32 - 177) * 55));
-            attrs[ATTR_STRENGTH] =
-                b(6_700 + phy + ((self.weight_kg as i32 - 74) * 85));
-            attrs[ATTR_JUMPING_REACH] =
-                b(6_600 + phy / 2 + ((self.height_cm as i32 - 178) * 125));
-            attrs[ATTR_STAMINA] =
-                b(7_500 + phy / 2 - ((self.age as i32 - 26).max(0) * 95));
+            attrs[ATTR_ACCELERATION] = b(7_200 + pac - ((h_cm - 178) * 35));
+            attrs[ATTR_SPRINT_SPEED] = b(7_200 + pac + ((h_cm - 180) * 15));
+            attrs[ATTR_AGILITY_BALANCE] = b(7_300 + (dri + pac) / 2 - ((h_cm - 177) * 55));
+            attrs[ATTR_STRENGTH] = b(6_700 + phy + ((w_kg - 74) * 85));
+            attrs[ATTR_JUMPING_REACH] = b(6_600 + phy / 2 + ((h_cm - 178) * 125));
+            attrs[ATTR_STAMINA] = b(7_500 + phy / 2 - ((age_y - 26).max(0) * 95));
 
-            // Outfield emergency goalkeeper baseline (`800..1,600` bps)
             attrs[ATTR_GK_REFLEXES] = 1_250;
             attrs[ATTR_GK_POSITIONING] = 1_050;
             attrs[ATTR_GK_HANDLING] = 950;
@@ -343,15 +380,15 @@ impl PlayerBlueprint {
             attrs[ATTR_GK_DISTRIBUTION] = b(role_pas_base - 1_500);
         }
 
-        let stride_type = if self.height_cm <= 176 && attrs[ATTR_ACCELERATION] >= 8_000 {
+        let stride_type = if h_cm <= 176 && attrs[ATTR_ACCELERATION] >= 8_000 {
             STRIDE_EXPLOSIVE
-        } else if self.height_cm >= 186 && attrs[ATTR_STRENGTH] >= 7_500 {
+        } else if h_cm >= 186 && attrs[ATTR_STRENGTH] >= 7_500 {
             STRIDE_LENGTHY
         } else {
             STRIDE_CONTROLLED
         };
 
-        let (left_foot_bps, right_foot_bps) = match self.foot {
+        let (left_foot_bps, right_foot_bps) = match self.foot() {
             FOOT_RIGHT => (6_100, 10_000),
             FOOT_LEFT => (10_000, 5_800),
             FOOT_EITHER => (9_100, 9_600),
@@ -360,31 +397,19 @@ impl PlayerBlueprint {
             _ => (6_000, 10_000),
         };
 
-        let temperament_bps = b(7_000 + men / 2
-            - if (self.traits & TRAIT_DIVES_INTO_TACKLES) != 0 {
-                900
-            } else {
-                0
-            });
-        let big_match_nerve_bps = b(base - 200 + men / 2
-            + if (self.traits & TRAIT_CLUTCH_BIG_GAME) != 0 {
-                950
-            } else {
-                0
-            });
-        let injury_proneness_bps = b(3_200 + ((self.age as i32 - 28).max(0) * 180)
+        let temperament_bps =
+            b(7_000 + men / 2 - if (tr & TRAIT_DIVES_INTO_TACKLES) != 0 { 900 } else { 0 });
+        let big_match_nerve_bps =
+            b(base - 200 + men / 2 + if (tr & TRAIT_CLUTCH_BIG_GAME) != 0 { 950 } else { 0 });
+        let injury_proneness_bps = b(3_200 + ((age_y - 28).max(0) * 180)
             + if pac > 1_200 { 550 } else { 0 }
             - phy / 4);
         let press_resistance_bps = b((attrs[ATTR_BALL_CONTROL] as i32
             + attrs[ATTR_COMPOSURE] as i32
             + attrs[ATTR_AGILITY_BALANCE] as i32)
             / 3
-            + if (self.traits & TRAIT_PRESS_PROVEN) != 0 {
-                800
-            } else {
-                0
-            });
-        let simulation_bps = if (self.traits & TRAIT_SIMULATION_DIVER) != 0 {
+            + if (tr & TRAIT_PRESS_PROVEN) != 0 { 800 } else { 0 });
+        let simulation_bps = if (tr & TRAIT_SIMULATION_DIVER) != 0 {
             7_400
         } else if is_fwd {
             3_600
@@ -393,12 +418,12 @@ impl PlayerBlueprint {
         };
 
         PlayerProfile {
-            primary_pos: self.primary_pos,
-            secondary_pos: self.secondary_pos,
-            pref_role: self.pref_role,
-            height_cm: self.height_cm,
-            weight_kg: self.weight_kg,
-            age: self.age,
+            primary_pos: p_pos,
+            secondary_pos: s_pos,
+            pref_role: self.pref_role(),
+            height_cm: self.height_cm(),
+            weight_kg: self.weight_kg(),
+            age: self.age(),
             stride_type,
             left_foot_bps,
             right_foot_bps,
@@ -407,7 +432,7 @@ impl PlayerBlueprint {
             injury_proneness_bps,
             press_resistance_bps,
             simulation_bps,
-            traits: self.traits,
+            traits: tr,
             attrs,
         }
     }
@@ -961,6 +986,7 @@ pub struct RoleFitResult {
     pub clumsy_foul_mult_bps: u16,
 }
 
+#[inline(never)]
 pub fn evaluate_role_fit(player: &PlayerProfile, slot_zone: u16, role_id: u8) -> RoleFitResult {
     let r = &ROLE_TEMPLATES[(role_id as usize) % NUM_ROLES];
     let player_is_gk = (player.primary_pos & POS_GK) != 0;
@@ -1040,7 +1066,7 @@ pub fn evaluate_role_fit(player: &PlayerProfile, slot_zone: u16, role_id: u8) ->
 
 #[derive(Clone, Copy)]
 pub struct CoachBlueprint {
-    pub name: &'static str,
+    pub name: [u8; 18],
     pub pref_formation: u8,
     pub tactical_acumen: u8, // 60..96
     pub pragmatism: u8,      // 25..95 (high = adapts low-block vs giants; low = dogmatic)
@@ -1048,6 +1074,26 @@ pub struct CoachBlueprint {
     pub pressing_pref: u8,   // 25..95
     pub directness_pref: u8, // 20..90 (low = short Tiki-Taka; high = direct counter/lobs)
     pub game_management: u8, // 40..95 (protecting leads, tactical subs, late time-wasting)
+}
+
+pub const fn pack_bytes<const N: usize>(s: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    let sb = s.as_bytes();
+    let len = if sb.len() < N { sb.len() } else { N };
+    let mut i = 0usize;
+    while i < len {
+        out[i] = sb[i];
+        i += 1;
+    }
+    out
+}
+
+pub fn trim_nul_bytes(b: &[u8]) -> &[u8] {
+    let mut n = 0usize;
+    while n < b.len() && b[n] != 0 {
+        n += 1;
+    }
+    &b[..n]
 }
 
 pub const STYLE_SHORT_BUILDUP: u8 = 0;
@@ -1087,8 +1133,6 @@ pub const WEATHER_INDOOR_DOME: u8 = 5;
 #[derive(Clone, Copy)]
 pub struct VenueSpec {
     pub id: u8,
-    pub name: &'static str,
-    pub city_country: &'static str,
     pub altitude_m: u16,
     pub has_roof_dome: bool,
     pub rain_prob_pct: u8,
@@ -1097,22 +1141,22 @@ pub struct VenueSpec {
 }
 
 pub const VENUES_2026: [VenueSpec; 16] = [
-    VenueSpec { id: 0, name: "Estadyo Azteka", city_country: "Mexico City, MEX", altitude_m: 2_240, has_roof_dome: false, rain_prob_pct: 22, heat_prob_pct: 18, host_nation_id: 0 },
-    VenueSpec { id: 1, name: "Estadyo Akronn", city_country: "Guadalajara, MEX", altitude_m: 1_566, has_roof_dome: false, rain_prob_pct: 24, heat_prob_pct: 25, host_nation_id: 0 },
-    VenueSpec { id: 2, name: "Estadyo Monterrey", city_country: "Monterrey, MEX", altitude_m: 540, has_roof_dome: false, rain_prob_pct: 12, heat_prob_pct: 52, host_nation_id: 0 },
-    VenueSpec { id: 3, name: "BMO Lakeshore", city_country: "Toronto, CAN", altitude_m: 76, has_roof_dome: false, rain_prob_pct: 20, heat_prob_pct: 10, host_nation_id: 4 },
-    VenueSpec { id: 4, name: "BC Pacific Dome", city_country: "Vancouver, CAN", altitude_m: 12, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 0, host_nation_id: 4 },
-    VenueSpec { id: 5, name: "MetLyfe Meadowlands", city_country: "New York/NJ, USA", altitude_m: 10, has_roof_dome: false, rain_prob_pct: 20, heat_prob_pct: 26, host_nation_id: 12 },
-    VenueSpec { id: 6, name: "SoFy Hollywood Canopy", city_country: "Los Angeles, USA", altitude_m: 40, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 8, host_nation_id: 12 },
-    VenueSpec { id: 7, name: "Arlington Grand Dome", city_country: "Dallas, USA", altitude_m: 184, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 5, host_nation_id: 12 },
-    VenueSpec { id: 8, name: "HardRokk Palms", city_country: "Miami, USA", altitude_m: 4, has_roof_dome: false, rain_prob_pct: 32, heat_prob_pct: 58, host_nation_id: 12 },
-    VenueSpec { id: 9, name: "Peachtree Roof Arena", city_country: "Atlanta, USA", altitude_m: 310, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 0, host_nation_id: 12 },
-    VenueSpec { id: 10, name: "Bayou Reliant Dome", city_country: "Houston, USA", altitude_m: 15, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 5, host_nation_id: 12 },
-    VenueSpec { id: 11, name: "Puget Sound Field", city_country: "Seattle, USA", altitude_m: 8, has_roof_dome: false, rain_prob_pct: 34, heat_prob_pct: 4, host_nation_id: 12 },
-    VenueSpec { id: 12, name: "Santa Klara Bowl", city_country: "San Francisco, USA", altitude_m: 22, has_roof_dome: false, rain_prob_pct: 6, heat_prob_pct: 20, host_nation_id: 12 },
-    VenueSpec { id: 13, name: "Liberty Bell Park", city_country: "Philadelphia, USA", altitude_m: 12, has_roof_dome: false, rain_prob_pct: 20, heat_prob_pct: 28, host_nation_id: 12 },
-    VenueSpec { id: 14, name: "Foxboro Commons", city_country: "Boston, USA", altitude_m: 82, has_roof_dome: false, rain_prob_pct: 22, heat_prob_pct: 18, host_nation_id: 12 },
-    VenueSpec { id: 15, name: "Heartland Arrow Bowl", city_country: "Kansas City, USA", altitude_m: 260, has_roof_dome: false, rain_prob_pct: 18, heat_prob_pct: 36, host_nation_id: 12 },
+    VenueSpec { id: 0, altitude_m: 2_240, has_roof_dome: false, rain_prob_pct: 22, heat_prob_pct: 18, host_nation_id: 0 },
+    VenueSpec { id: 1, altitude_m: 1_566, has_roof_dome: false, rain_prob_pct: 24, heat_prob_pct: 25, host_nation_id: 0 },
+    VenueSpec { id: 2, altitude_m: 540, has_roof_dome: false, rain_prob_pct: 12, heat_prob_pct: 52, host_nation_id: 0 },
+    VenueSpec { id: 3, altitude_m: 76, has_roof_dome: false, rain_prob_pct: 20, heat_prob_pct: 10, host_nation_id: 4 },
+    VenueSpec { id: 4, altitude_m: 12, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 0, host_nation_id: 4 },
+    VenueSpec { id: 5, altitude_m: 10, has_roof_dome: false, rain_prob_pct: 20, heat_prob_pct: 26, host_nation_id: 12 },
+    VenueSpec { id: 6, altitude_m: 40, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 8, host_nation_id: 12 },
+    VenueSpec { id: 7, altitude_m: 184, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 5, host_nation_id: 12 },
+    VenueSpec { id: 8, altitude_m: 4, has_roof_dome: false, rain_prob_pct: 32, heat_prob_pct: 58, host_nation_id: 12 },
+    VenueSpec { id: 9, altitude_m: 310, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 0, host_nation_id: 12 },
+    VenueSpec { id: 10, altitude_m: 15, has_roof_dome: true, rain_prob_pct: 0, heat_prob_pct: 5, host_nation_id: 12 },
+    VenueSpec { id: 11, altitude_m: 8, has_roof_dome: false, rain_prob_pct: 34, heat_prob_pct: 4, host_nation_id: 12 },
+    VenueSpec { id: 12, altitude_m: 22, has_roof_dome: false, rain_prob_pct: 6, heat_prob_pct: 20, host_nation_id: 12 },
+    VenueSpec { id: 13, altitude_m: 12, has_roof_dome: false, rain_prob_pct: 20, heat_prob_pct: 28, host_nation_id: 12 },
+    VenueSpec { id: 14, altitude_m: 82, has_roof_dome: false, rain_prob_pct: 22, heat_prob_pct: 18, host_nation_id: 12 },
+    VenueSpec { id: 15, altitude_m: 260, has_roof_dome: false, rain_prob_pct: 18, heat_prob_pct: 36, host_nation_id: 12 },
 ];
 
 #[derive(Clone, Copy)]

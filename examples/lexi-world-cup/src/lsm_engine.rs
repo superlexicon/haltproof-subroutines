@@ -181,7 +181,9 @@ impl ActivePlayerSlot {
         (self.flags & 4) != 0
     }
 
-    pub fn encode_into(&self, out: &mut [u8]) {
+    #[inline(never)]
+    pub fn encode_arr(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
         out[0] = self.squad_idx;
         out[1] = self.role_id;
         out[2] = self.duty;
@@ -200,10 +202,11 @@ impl ActivePlayerSlot {
         out[22] = self.shots_and_key_passes;
         out[23] = self.fouls_committed;
         out[24..26].copy_from_slice(&self.rating_centi.to_be_bytes());
-        // [26..32] reserved zero padding
+        out
     }
 
-    pub fn decode_from(b: &[u8]) -> Self {
+    #[inline(never)]
+    pub fn decode_arr(b: &[u8; 32]) -> Self {
         Self {
             squad_idx: b[0],
             role_id: b[1],
@@ -249,7 +252,9 @@ pub struct TeamBoxStats {
 impl TeamBoxStats {
     pub const BYTE_LEN: usize = 24;
 
-    pub fn encode_into(&self, out: &mut [u8]) {
+    #[inline(never)]
+    pub fn encode_arr(&self) -> [u8; 24] {
+        let mut out = [0u8; 24];
         out[0..2].copy_from_slice(&self.poss_events.to_be_bytes());
         out[2..4].copy_from_slice(&self.passes_att.to_be_bytes());
         out[4..6].copy_from_slice(&self.passes_cmp.to_be_bytes());
@@ -265,9 +270,11 @@ impl TeamBoxStats {
         out[16] = self.offsides;
         out[17] = self.saves;
         out[18] = self.injuries;
+        out
     }
 
-    pub fn decode_from(b: &[u8]) -> Self {
+    #[inline(never)]
+    pub fn decode_arr(b: &[u8; 24]) -> Self {
         Self {
             poss_events: u16::from_be_bytes([b[0], b[1]]),
             passes_att: u16::from_be_bytes([b[2], b[3]]),
@@ -306,6 +313,7 @@ pub struct MatchHighlightEvent {
 impl MatchHighlightEvent {
     pub const BYTE_LEN: usize = 16;
 
+    #[inline(never)]
     pub fn encode_into(&self, out: &mut [u8]) {
         out[0] = self.minute;
         out[1] = self.sec;
@@ -320,6 +328,7 @@ impl MatchHighlightEvent {
         out[12] = self.score_away;
     }
 
+    #[inline(never)]
     pub fn decode_from(b: &[u8]) -> Self {
         Self {
             minute: b[0],
@@ -387,6 +396,33 @@ pub struct MatchState {
     pub event_count: u16,
     pub vrf_chain_root: [u8; 32],
     pub pending_vrf_req: [u8; 32],
+    pub live_elo_home: u16,
+    pub live_elo_away: u16,
+    pub form_home_bps: u16,
+    pub form_away_bps: u16,
+    pub fatigue_home_bps: u16,
+    pub fatigue_away_bps: u16,
+    pub susp_home_mask: u32,
+    pub susp_away_mask: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct TeamDynamicCtx {
+    pub live_elo: u16,
+    pub form_bps: u16,
+    pub fatigue_bps: u16,
+    pub suspended_mask: u32,
+}
+
+impl TeamDynamicCtx {
+    pub fn from_nation(team_id: u8) -> Self {
+        Self {
+            live_elo: get_nation(team_id).fifa_elo,
+            form_bps: 10_000,
+            fatigue_bps: 0,
+            suspended_mask: 0,
+        }
+    }
 }
 
 impl MatchState {
@@ -458,22 +494,36 @@ impl MatchState {
         b[122..124].copy_from_slice(&self.market_state_epoch.to_be_bytes());
 
         // Stats Home (24B: 124..148) & Away (24B: 148..172)
-        self.stats_home.encode_into(&mut b[124..148]);
-        self.stats_away.encode_into(&mut b[148..172]);
+        b[124..148].copy_from_slice(&self.stats_home.encode_arr());
+        b[148..172].copy_from_slice(&self.stats_away.encode_arr());
 
         // 22 Active Players (22 * 32 = 704B: 176..880)
         let mut p = 0;
         while p < 11 {
+            let ph = self.lineup_home[p].encode_arr();
+            let pa = self.lineup_away[p].encode_arr();
             let off = 176 + p * 32;
-            self.lineup_home[p].encode_into(&mut b[off..off + 32]);
             let off_a = 176 + (11 + p) * 32;
-            self.lineup_away[p].encode_into(&mut b[off_a..off_a + 32]);
+            let mut k = 0;
+            while k < 32 {
+                b[off + k] = ph[k];
+                b[off_a + k] = pa[k];
+                k += 1;
+            }
             p += 1;
         }
 
-        // Cryptographic VRF Audit Roots (880..944)
+        // Cryptographic VRF Audit Roots (880..944) + v2.1 Dynamic Tournament Context (944..964)
         b[880..912].copy_from_slice(&self.vrf_chain_root);
         b[912..944].copy_from_slice(&self.pending_vrf_req);
+        b[944..946].copy_from_slice(&self.live_elo_home.to_be_bytes());
+        b[946..948].copy_from_slice(&self.live_elo_away.to_be_bytes());
+        b[948..950].copy_from_slice(&self.form_home_bps.to_be_bytes());
+        b[950..952].copy_from_slice(&self.form_away_bps.to_be_bytes());
+        b[952..954].copy_from_slice(&self.fatigue_home_bps.to_be_bytes());
+        b[954..956].copy_from_slice(&self.fatigue_away_bps.to_be_bytes());
+        b[956..960].copy_from_slice(&self.susp_home_mask.to_be_bytes());
+        b[960..964].copy_from_slice(&self.susp_away_mask.to_be_bytes());
         b
     }
 
@@ -486,11 +536,27 @@ impl MatchState {
         let mut lineup_away = [ActivePlayerSlot::default(); 11];
         let mut p = 0;
         while p < 11 {
+            let mut ch = [0u8; 32];
+            let mut ca = [0u8; 32];
             let off = 176 + p * 32;
-            lineup_home[p] = ActivePlayerSlot::decode_from(&b[off..off + 32]);
             let off_a = 176 + (11 + p) * 32;
-            lineup_away[p] = ActivePlayerSlot::decode_from(&b[off_a..off_a + 32]);
+            let mut k = 0;
+            while k < 32 {
+                ch[k] = b[off + k];
+                ca[k] = b[off_a + k];
+                k += 1;
+            }
+            lineup_home[p] = ActivePlayerSlot::decode_arr(&ch);
+            lineup_away[p] = ActivePlayerSlot::decode_arr(&ca);
             p += 1;
+        }
+        let mut sh_arr = [0u8; 24];
+        let mut sa_arr = [0u8; 24];
+        let mut k = 0;
+        while k < 24 {
+            sh_arr[k] = b[124 + k];
+            sa_arr[k] = b[148 + k];
+            k += 1;
         }
         let mut vrf_chain_root = [0u8; 32];
         let mut pending_vrf_req = [0u8; 32];
@@ -554,16 +620,37 @@ impl MatchState {
             bench_used_home: u32::from_be_bytes([b[112], b[113], b[114], b[115]]),
             bench_used_away: u32::from_be_bytes([b[116], b[117], b[118], b[119]]),
             event_count: u16::from_be_bytes([b[120], b[121]]),
-            stats_home: TeamBoxStats::decode_from(&b[124..148]),
-            stats_away: TeamBoxStats::decode_from(&b[148..172]),
+            stats_home: TeamBoxStats::decode_arr(&sh_arr),
+            stats_away: TeamBoxStats::decode_arr(&sa_arr),
             lineup_home,
             lineup_away,
             vrf_chain_root,
             pending_vrf_req,
+            live_elo_home: {
+                let v = u16::from_be_bytes([b[944], b[945]]);
+                if v > 0 { v } else { get_nation(b[19]).fifa_elo }
+            },
+            live_elo_away: {
+                let v = u16::from_be_bytes([b[946], b[947]]);
+                if v > 0 { v } else { get_nation(b[20]).fifa_elo }
+            },
+            form_home_bps: {
+                let v = u16::from_be_bytes([b[948], b[949]]);
+                if v > 0 { v } else { 10_000 }
+            },
+            form_away_bps: {
+                let v = u16::from_be_bytes([b[950], b[951]]);
+                if v > 0 { v } else { 10_000 }
+            },
+            fatigue_home_bps: u16::from_be_bytes([b[952], b[953]]),
+            fatigue_away_bps: u16::from_be_bytes([b[954], b[955]]),
+            susp_home_mask: u32::from_be_bytes([b[956], b[957], b[958], b[959]]),
+            susp_away_mask: u32::from_be_bytes([b[960], b[961], b[962], b[963]]),
         })
     }
 }
 
+#[inline(never)]
 fn encode_tactics(t: &TeamTactics, out: &mut [u8]) {
     out[0] = t.formation;
     out[1] = t.in_possession_style;
@@ -576,6 +663,7 @@ fn encode_tactics(t: &TeamTactics, out: &mut [u8]) {
     out[13] = t.gk_rush_corners;
 }
 
+#[inline(never)]
 fn decode_tactics(b: &[u8]) -> TeamTactics {
     TeamTactics {
         formation: b[0],
@@ -593,11 +681,24 @@ fn decode_tactics(b: &[u8]) -> TeamTactics {
 // ─── Sub-Model 5: Pre-Match & Live In-Match Coach Tactical Optimizer ─────────
 
 pub fn select_prematch_tactics(own: &NationSquad, opp: &NationSquad) -> TeamTactics {
+    select_prematch_tactics_dyn(own, opp, own.fifa_elo, opp.fifa_elo, 10_000)
+}
+
+#[inline(never)]
+pub fn select_prematch_tactics_dyn(
+    own: &NationSquad,
+    opp: &NationSquad,
+    own_elo: u16,
+    opp_elo: u16,
+    own_form_bps: u16,
+) -> TeamTactics {
     let c = &own.coach;
-    let elo_diff = (own.fifa_elo as i32) - (opp.fifa_elo as i32); // e.g. Morocco(1895) - Brazil(2045) = -150
+    let form_elo_shift = ((own_form_bps as i32) - 10_000) / 16;
+    let elo_diff = (own_elo as i32) - (opp_elo as i32) + form_elo_shift;
+    let _ = opp;
     let prag = c.pragmatism as i32;
 
-    // Pragmatic coaches facing stronger opponents shift into compact low/mid counter blocks!
+    // Pragmatic coaches facing stronger or red-hot opponents shift into compact low/mid counter blocks!
     let underdog_shift = if elo_diff < -70 && prag >= 72 {
         ((-elo_diff - 50) * prag) / 100
     } else {
@@ -612,7 +713,7 @@ pub fn select_prematch_tactics(own: &NationSquad, opp: &NationSquad) -> TeamTact
         c.pref_formation
     };
 
-    let base_press = (c.pressing_pref as i32) * 100;
+    let base_press = (c.pressing_pref as i32) * 100 + ((own_form_bps as i32 - 10_000) / 4);
     let pressing = clamp_i32(base_press - underdog_shift * 22 + elo_diff * 4, 2_400, 9_200) as u16;
 
     let base_line = 220 + ((c.base_aggression as i32) * 24) / 10;
@@ -650,41 +751,73 @@ pub fn select_prematch_tactics(own: &NationSquad, opp: &NationSquad) -> TeamTact
     }
 }
 
-/// Assigns the 11 best-fitting players from `0..11` (or custom lineup) to the selected formation's slots.
-pub fn build_starting_eleven(
+/// Assigns the 11 best-fitting eligible players (automatically replacing any red-card suspended
+/// starters from the 18-man squad) and returns `(lineup_11, bench_unavailable_mask)`.
+#[inline(never)]
+pub fn build_starting_eleven_dyn(
     squad: &NationSquad,
     formation: u8,
     custom_squad_indices: Option<&[u8; 11]>,
-) -> [ActivePlayerSlot; 11] {
+    dyn_ctx: TeamDynamicCtx,
+) -> ([ActivePlayerSlot; 11], u32) {
     let slots = &FORMATIONS[(formation as usize) % NUM_FORMATIONS];
     let mut out = [ActivePlayerSlot::default(); 11];
+    let sharp_anchor = clamp_i32(
+        (dyn_ctx.form_bps as i32) + ((dyn_ctx.live_elo as i32 - squad.fifa_elo as i32) * 4),
+        8_400,
+        11_600,
+    ) as u16;
+    let cap_init = clamp_i32(
+        (46_000 * (10_000 - (dyn_ctx.fatigue_bps.min(2_500) as i32))) / 10_000,
+        34_000,
+        46_000,
+    ) as u16;
 
     if let Some(custom) = custom_squad_indices {
+        let mut mask = dyn_ctx.suspended_mask;
         let mut s = 0;
         while s < 11 {
             let p_idx = (custom[s] as usize) % SQUAD_SIZE;
-            out[s] = init_player_slot(p_idx as u8, &slots[s]);
+            mask |= 1u32 << p_idx;
+            let mut sl = init_player_slot(p_idx as u8, &slots[s]);
+            sl.day_sharpness_bps = sharp_anchor;
+            sl.stamina_capacity = cap_init;
+            out[s] = sl;
             s += 1;
         }
-        return out;
+        return (out, mask);
     }
 
-    // Greedy optimal assignment across `0..11` starter pool so each starter fills their highest-fit slot!
-    let mut used = [false; 11];
-    // Slot 0 is always GK
-    out[0] = init_player_slot(0, &slots[0]);
-    used[0] = true;
+    let susp = dyn_ctx.suspended_mask;
+    let mut used = [false; SQUAD_SIZE];
+    // Slot 0 is GK: starter #0 unless suspended, in which case backup GK #11 steps in!
+    let gk_idx = if (susp & 1) == 0 {
+        0usize
+    } else if (susp & (1 << 11)) == 0 {
+        11usize
+    } else {
+        0usize
+    };
+    used[gk_idx] = true;
+    let mut gk_slot = init_player_slot(gk_idx as u8, &slots[0]);
+    gk_slot.day_sharpness_bps = sharp_anchor;
+    gk_slot.stamina_capacity = cap_init;
+    out[0] = gk_slot;
 
+    // If no outfield starters `1..11` are suspended, search `1..11`; if any starter is suspended,
+    // open selection across `1..18` (with +280 bps starter preference so non-suspended starters keep their shirts)
+    let search_limit = if (susp & 0x07FE) == 0 { 11usize } else { SQUAD_SIZE };
     let mut s = 1;
     while s < 11 {
         let mut best_p = 1usize;
         let mut best_fit = -1i32;
         let mut p = 1usize;
-        while p < 11 {
-            if !used[p] {
+        while p < search_limit {
+            if p != 11 && !used[p] && (susp & (1u32 << p)) == 0 {
                 let prof = squad.players[p].expand();
                 let fit = evaluate_role_fit(&prof, slots[s].zone_mask, slots[s].default_role);
-                let score = fit.effective_rating_bps as i32;
+                let starter_pref = if p < 11 { 260 } else { 0 };
+                let score = (fit.effective_rating_bps as i32) + starter_pref;
                 if score > best_fit {
                     best_fit = score;
                     best_p = p;
@@ -693,10 +826,30 @@ pub fn build_starting_eleven(
             p += 1;
         }
         used[best_p] = true;
-        out[s] = init_player_slot(best_p as u8, &slots[s]);
+        let mut sl = init_player_slot(best_p as u8, &slots[s]);
+        sl.day_sharpness_bps = sharp_anchor;
+        sl.stamina_capacity = cap_init;
+        out[s] = sl;
         s += 1;
     }
-    out
+
+    let mut mask = susp;
+    let mut k = 0;
+    while k < SQUAD_SIZE {
+        if used[k] {
+            mask |= 1u32 << k;
+        }
+        k += 1;
+    }
+    (out, mask)
+}
+
+pub fn build_starting_eleven(
+    squad: &NationSquad,
+    formation: u8,
+    custom_squad_indices: Option<&[u8; 11]>,
+) -> [ActivePlayerSlot; 11] {
+    build_starting_eleven_dyn(squad, formation, custom_squad_indices, TeamDynamicCtx::from_nation(squad.id)).0
 }
 
 fn init_player_slot(squad_idx: u8, spec: &TacticalSlotSpec) -> ActivePlayerSlot {
@@ -736,12 +889,44 @@ pub fn create_initial_match_state(
     custom_home_xi: Option<&[u8; 11]>,
     custom_away_xi: Option<&[u8; 11]>,
 ) -> MatchState {
+    create_initial_match_state_with_dynamics(
+        match_id,
+        tournament_id,
+        stage_code,
+        is_knockout,
+        home_team,
+        away_team,
+        venue_id,
+        custom_home_xi,
+        custom_away_xi,
+        TeamDynamicCtx::from_nation(home_team),
+        TeamDynamicCtx::from_nation(away_team),
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn create_initial_match_state_with_dynamics(
+    match_id: u64,
+    tournament_id: u64,
+    stage_code: u8,
+    is_knockout: bool,
+    home_team: u8,
+    away_team: u8,
+    venue_id: u8,
+    custom_home_xi: Option<&[u8; 11]>,
+    custom_away_xi: Option<&[u8; 11]>,
+    dyn_h: TeamDynamicCtx,
+    dyn_a: TeamDynamicCtx,
+) -> MatchState {
     let h_sq = get_nation(home_team);
     let a_sq = get_nation(away_team);
-    let tac_h = select_prematch_tactics(h_sq, a_sq);
-    let tac_a = select_prematch_tactics(a_sq, h_sq);
-    let mut lineup_home = build_starting_eleven(h_sq, tac_h.formation, custom_home_xi);
-    let mut lineup_away = build_starting_eleven(a_sq, tac_a.formation, custom_away_xi);
+    let tac_h = select_prematch_tactics_dyn(h_sq, a_sq, dyn_h.live_elo, dyn_a.live_elo, dyn_h.form_bps);
+    let tac_a = select_prematch_tactics_dyn(a_sq, h_sq, dyn_a.live_elo, dyn_h.live_elo, dyn_a.form_bps);
+    let (mut lineup_home, bench_used_home) =
+        build_starting_eleven_dyn(h_sq, tac_h.formation, custom_home_xi, dyn_h);
+    let (mut lineup_away, bench_used_away) =
+        build_starting_eleven_dyn(a_sq, tac_a.formation, custom_away_xi, dyn_a);
 
     // Mirror Away initial x_dm onto `[525..1050]`
     let mut i = 0;
@@ -753,10 +938,19 @@ pub fn create_initial_match_state(
         i += 1;
     }
 
-    // Home-crowd boost if playing in home country stadium!
+    // Home-crowd boost + Tournament Form morale differential!
     let v = &VENUES_2026[(venue_id as usize) % 16];
-    let mom_h = if v.host_nation_id == home_team { 5_450 } else { 5_080 };
-    let mom_a = if v.host_nation_id == away_team { 5_450 } else { 5_000 };
+    let form_mom_delta = ((dyn_h.form_bps as i32) - (dyn_a.form_bps as i32)) / 3;
+    let mom_h = clamp_i32(
+        (if v.host_nation_id == home_team { 5_450 } else { 5_080 }) + form_mom_delta,
+        3_600,
+        6_600,
+    ) as u16;
+    let mom_a = clamp_i32(
+        (if v.host_nation_id == away_team { 5_450 } else { 5_000 }) - form_mom_delta,
+        3_600,
+        6_600,
+    ) as u16;
 
     MatchState {
         match_id,
@@ -770,7 +964,7 @@ pub fn create_initial_match_state(
         kickoff_second_half_team: 1,
         window_seq: 0,
         clock_sec: 0,
-        half_stoppage_sec: 120, // minimum 2 min base stoppage, grows organically on goals/subs/VAR/injuries
+        half_stoppage_sec: 120,
         score_home: 0,
         score_away: 0,
         pens_home: 0,
@@ -812,8 +1006,8 @@ pub fn create_initial_match_state(
         subs_used_away: 0,
         sub_windows_home: 0,
         sub_windows_away: 0,
-        bench_used_home: 0x07FF, // bits 0..10 in starting XI
-        bench_used_away: 0x07FF,
+        bench_used_home,
+        bench_used_away,
         stats_home: TeamBoxStats::default(),
         stats_away: TeamBoxStats::default(),
         lineup_home,
@@ -821,6 +1015,14 @@ pub fn create_initial_match_state(
         event_count: 0,
         vrf_chain_root: [0u8; 32],
         pending_vrf_req: [0u8; 32],
+        live_elo_home: dyn_h.live_elo,
+        live_elo_away: dyn_a.live_elo,
+        form_home_bps: dyn_h.form_bps,
+        form_away_bps: dyn_a.form_bps,
+        fatigue_home_bps: dyn_h.fatigue_bps,
+        fatigue_away_bps: dyn_a.fatigue_bps,
+        susp_home_mask: dyn_h.suspended_mask,
+        susp_away_mask: dyn_a.suspended_mask,
     }
 }
 
@@ -829,6 +1031,7 @@ pub fn create_initial_match_state(
 /// Advances `ms` by `60` simulated match-seconds (`4..8` contested `LSM` transitions) using
 /// the unbiasable 256-bit `vrf-beacon` seed `vrf_gamma_32`.
 /// Appends any highlight events (`Goal`, `Card`, `Injury`, `Sub`, `Woodwork`, `VAR`, `FullTime`) to `new_events`.
+#[inline(never)]
 pub fn step_match_window_60s(
     ms: &mut MatchState,
     vrf_gamma_32: &[u8; 32],
@@ -891,10 +1094,12 @@ pub fn step_match_window_60s(
         while i < 11 {
             let z_h = sample_standard_normal_q16(&mut rng);
             let z_a = sample_standard_normal_q16(&mut rng);
+            let anch_h = ms.lineup_home[i].day_sharpness_bps as i32;
+            let anch_a = ms.lineup_away[i].day_sharpness_bps as i32;
             ms.lineup_home[i].day_sharpness_bps =
-                clamp_i32(10_000 + ((z_h * 380) >> 16), 9_050, 10_950) as u16;
+                clamp_i32(anch_h + ((z_h * 340) >> 16), 8_200, 11_800) as u16;
             ms.lineup_away[i].day_sharpness_bps =
-                clamp_i32(10_000 + ((z_a * 380) >> 16), 9_050, 10_950) as u16;
+                clamp_i32(anch_a + ((z_a * 340) >> 16), 8_200, 11_800) as u16;
             i += 1;
         }
         push_ev(ms, new_events, &mut ev_len, EVT_KICKOFF, ko_team, 6, 255, 0);
@@ -1297,7 +1502,11 @@ fn execute_substitution(
         instant_stamina_bps: 10_000,
         stamina_capacity: 46_000,
         effort_bps: 10_000,
-        day_sharpness_bps: 10_150, // Fresh-legs sharpness boost!
+        day_sharpness_bps: clamp_i32(
+            (if side == 0 { ms.form_home_bps } else { ms.form_away_bps }) as i32 + 150,
+            8_800,
+            11_600,
+        ) as u16, // Fresh-legs sharpness boost anchored on team tournament form!
         knock_rem_events: 0,
         goals: 0,
         assists: 0,

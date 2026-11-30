@@ -21,22 +21,38 @@ use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
 
+#[cfg(test)]
+use lsm_engine::create_initial_match_state;
 use lsm_engine::{
-    create_initial_match_state, lsm_weights_v1_hash, step_match_window_60s, MatchHighlightEvent,
-    MatchState, MAX_MATCH_EVENTS, PHASE_FINISHED,
+    create_initial_match_state_with_dynamics, lsm_weights_v1_hash, step_match_window_60s,
+    MatchHighlightEvent, MatchState, MAX_MATCH_EVENTS, PHASE_FINISHED,
 };
 use odds_pricing::{compute_live_match_odds, MatchOddsTick, MAX_ODDS_HISTORY_TICKS};
 use rosters_2026::{get_nation, NUM_TEAMS};
 use rosters_groups_af::SQUAD_SIZE;
+use venues_and_roles::trim_nul_bytes;
 use tournament::{
-    cur_fixture_meta, draw_new_season_in_place, get_season_id, record_finished_match_in_place,
-    set_active_match, sync_legacy_480_group_table, TournamentBuf, STAGE_QUARTER_FINAL,
-    TOURN_STATE_BYTES,
+    cur_fixture_meta, decay_dynamics_for_new_season, draw_new_season_in_place,
+    encode_all_48_dynamics_view, get_season_id, init_default_nation_dynamics,
+    read_team_dynamic_ctx, recompute_season_dynamics_and_outright_odds,
+    record_finished_match_in_place, set_active_match, sync_legacy_480_group_table,
+    update_dynamics_after_match, NationDynamicsBuf, TournamentBuf, NATION_DYN_TOTAL_BYTES,
+    STAGE_QUARTER_FINAL, TOURN_STATE_BYTES,
 };
 
 #[inline(never)]
 pub(crate) fn lwc_keccak256(data: &[u8]) -> [u8; 32] {
     keccak256(data)
+}
+
+#[inline(never)]
+fn emit_abi_bytes(data: &[u8]) {
+    ret::write_abi_bytes(data);
+}
+
+#[inline(never)]
+fn storage_load(key: &[u8], out: &mut [u8]) -> usize {
+    storage::get_into(key, out).unwrap_or(0)
 }
 
 // ─── Storage Keys & Events ───────────────────────────────────────────────────
@@ -51,7 +67,8 @@ const KEY_MATCH_SEQ: &[u8] = b"lwc:m_seq";
 const KEY_TOURN_SEQ: &[u8] = b"lwc:t_seq";
 const KEY_ACTIVE_MATCH: &[u8] = b"lwc:act_m";
 const KEY_GROUP_TABLE: &[u8] = b"lwc:grp_tbl"; // 48 * 10 = 480 bytes
-const KEY_TOURN_STATE: &[u8] = b"lwc:trn_st";  // 848 bytes TournamentState
+const KEY_TOURN_STATE: &[u8] = b"lwc:trn_st";  // 1,008 bytes TournamentState (base 848 + 160 dynamic tail)
+const KEY_NATION_DYNAMICS: &[u8] = b"lwc:ndyn"; // 48 * 12 = 576 bytes NationDynamicsBuf
 const KEY_QUEUED_CUSTOM: &[u8] = b"lwc:q_cust"; // 27 bytes QueuedCustomMatch when queued
 
 const EV_INITIALIZED: [u8; 32] =
@@ -104,6 +121,7 @@ hps_entry! {
     "getMatchHighlights(uint64)"                                                       => handle_get_match_highlights,
     "getGroupStandings()"                                                              => handle_get_group_standings,
     "getTournamentState()"                                                             => handle_get_tournament_state,
+    "getNationDynamics()"                                                              => handle_get_nation_dynamics,
     "getNationRoster(uint64)"                                                          => handle_get_nation_roster,
     "vrfBeacon()"                                                                      => handle_vrf_beacon,
     "lsmWeightsHash()"                                                                 => handle_lsm_weights_hash,
@@ -162,8 +180,23 @@ fn active_in_progress_match_id() -> Option<u64> {
 }
 
 #[inline(never)]
+fn load_or_init_nation_dynamics(out: &mut NationDynamicsBuf) {
+    if storage::get_into(KEY_NATION_DYNAMICS, out) != Some(NATION_DYN_TOTAL_BYTES) {
+        init_default_nation_dynamics(out);
+    }
+}
+
+#[inline(never)]
 fn load_tournament_buf(out: &mut TournamentBuf) -> bool {
-    storage::get_into(KEY_TOURN_STATE, out) == Some(TOURN_STATE_BYTES)
+    let n = storage::get_into(KEY_TOURN_STATE, out).unwrap_or(0);
+    if n == 848 {
+        let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+        load_or_init_nation_dynamics(&mut nd);
+        recompute_season_dynamics_and_outright_odds(out, &nd);
+        true
+    } else {
+        n == TOURN_STATE_BYTES
+    }
 }
 
 #[inline(never)]
@@ -331,9 +364,12 @@ fn handle_start_custom_lineup_match(args: &CalldataReader) -> Result<(), i32> {
 fn init_and_kickoff_new_season() -> Result<u64, i32> {
     let season_id = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
     storage::set_u64(KEY_TOURN_SEQ, season_id);
+    let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+    load_or_init_nation_dynamics(&mut nd);
+    storage::set(KEY_NATION_DYNAMICS, &nd);
     let mut tbuf = [0u8; TOURN_STATE_BYTES];
     let _ = load_tournament_buf(&mut tbuf);
-    draw_new_season_in_place(&mut tbuf, season_id, &block_entropy_seed());
+    draw_new_season_in_place(&mut tbuf, &nd, season_id, &block_entropy_seed());
     kickoff_current_tournament_fixture(&mut tbuf)
 }
 
@@ -344,9 +380,12 @@ fn handle_start_world_cup_season(_args: &CalldataReader) -> Result<(), i32> {
     if let Some(live_id) = active_in_progress_match_id() {
         let mut tbuf = [0u8; TOURN_STATE_BYTES];
         if !load_tournament_buf(&mut tbuf) {
+            let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+            load_or_init_nation_dynamics(&mut nd);
+            storage::set(KEY_NATION_DYNAMICS, &nd);
             let season_id = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
             storage::set_u64(KEY_TOURN_SEQ, season_id);
-            draw_new_season_in_place(&mut tbuf, season_id, &block_entropy_seed());
+            draw_new_season_in_place(&mut tbuf, &nd, season_id, &block_entropy_seed());
             save_tournament_and_legacy_table(&tbuf);
         }
         ret::write_u64_word(live_id);
@@ -397,7 +436,19 @@ fn create_and_kickoff_match(
     let match_id = storage::get_u64(KEY_MATCH_SEQ).saturating_add(1);
     storage::set_u64(KEY_MATCH_SEQ, match_id);
 
-    let mut ms = create_initial_match_state(
+    let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+    load_or_init_nation_dynamics(&mut nd);
+    let mut dyn_h = read_team_dynamic_ctx(&nd, home);
+    let mut dyn_a = read_team_dynamic_ctx(&nd, away);
+    if tournament_id == 0 {
+        // Exhibition matches reflect live ELO & form, without enforcing tournament card bans/fatigue
+        dyn_h.suspended_mask = 0;
+        dyn_a.suspended_mask = 0;
+        dyn_h.fatigue_bps = 0;
+        dyn_a.fatigue_bps = 0;
+    }
+
+    let mut ms = create_initial_match_state_with_dynamics(
         match_id,
         tournament_id,
         stage_code,
@@ -407,6 +458,8 @@ fn create_and_kickoff_match(
         venue,
         custom_home_xi,
         custom_away_xi,
+        dyn_h,
+        dyn_a,
     );
 
     // Clear highlight buffer & seed pre-kickoff Window #0 odds tick!
@@ -438,6 +491,7 @@ fn create_and_kickoff_match(
     Ok(match_id)
 }
 
+#[inline(never)]
 fn request_next_vrf_window(ms: &MatchState) -> Result<[u8; 32], i32> {
     let mut beacon = [0u8; 20];
     let Some(n) = storage::get_into(KEY_VRF_BEACON, &mut beacon) else {
@@ -471,6 +525,7 @@ fn request_next_vrf_window(ms: &MatchState) -> Result<[u8; 32], i32> {
 
 /// Autonomous 1-Block VRF Callback: advances `60` match-seconds (`4..8` contested `LSM` events)
 /// and immediately chains the next block's VRF request until `PHASE_FINISHED`!
+#[inline(never)]
 fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
     let mut beacon = [0u8; 20];
     if storage::get_into(KEY_VRF_BEACON, &mut beacon) != Some(20) {
@@ -570,12 +625,17 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
         fev[56..88].copy_from_slice(&ms.vrf_chain_root);
         events::emit(&[EV_MATCH_FINALIZED], &fev);
 
+        // Update live ELO, tournament form/morale, 1-match red-card suspensions & ET fatigue!
+        let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+        load_or_init_nation_dynamics(&mut nd);
+        update_dynamics_after_match(&mut nd, &ms);
+
         // Advance sequential World Cup state machine (Group -> QF -> SF -> Final -> Immediate New Season!)
         let mut tbuf = [0u8; TOURN_STATE_BYTES];
         let has_tourn = load_tournament_buf(&mut tbuf);
         if has_tourn && ms.tournament_id > 0 && ms.tournament_id == get_season_id(&tbuf) {
             if let Some((done_season, champ, runner_up, final_mid)) =
-                record_finished_match_in_place(&mut tbuf, &ms)
+                record_finished_match_in_place(&mut tbuf, &nd, &ms)
             {
                 let mut cev = [0u8; 64];
                 cev[0..8].copy_from_slice(&done_season.to_be_bytes());
@@ -585,13 +645,18 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
                 cev[32..64].copy_from_slice(&ms.vrf_chain_root);
                 events::emit(&[EV_WORLD_CUP_COMPLETED], &cev);
 
-                // Automatically & immediately draw the next World Cup Season (`season_id + 1`)!
+                // Clear intra-season card bans & fatigue while carrying earned ELO into Season `S + 1`!
+                decay_dynamics_for_new_season(&mut nd);
                 let next_season = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
                 storage::set_u64(KEY_TOURN_SEQ, next_season);
-                draw_new_season_in_place(&mut tbuf, next_season, &ms.vrf_chain_root);
+                draw_new_season_in_place(&mut tbuf, &nd, next_season, &ms.vrf_chain_root);
             }
             save_tournament_and_legacy_table(&tbuf);
+        } else if has_tourn {
+            recompute_season_dynamics_and_outright_odds(&mut tbuf, &nd);
+            storage::set(KEY_TOURN_STATE, &tbuf);
         }
+        storage::set(KEY_NATION_DYNAMICS, &nd);
 
         if let Some(res) = try_pop_and_kickoff_queued_custom(if has_tourn { Some(&mut tbuf) } else { None }) {
             let _ = res;
@@ -632,20 +697,20 @@ fn resolve_requested_or_active_match_id(args: &CalldataReader) -> u64 {
 fn handle_get_match_state(args: &CalldataReader) -> Result<(), i32> {
     let match_id = resolve_requested_or_active_match_id(args);
     let mut raw = [0u8; MatchState::BYTE_LEN];
-    let n = storage::get_into(key_match_state(match_id).as_slice(), &mut raw).unwrap_or(0);
-    ret::write_abi_bytes(&raw[..n]);
+    let n = storage_load(key_match_state(match_id).as_slice(), &mut raw);
+    emit_abi_bytes(&raw[..n]);
     Ok(())
 }
 
 fn handle_get_live_match_odds(args: &CalldataReader) -> Result<(), i32> {
     let match_id = resolve_requested_or_active_match_id(args);
     let mut raw = [0u8; MatchState::BYTE_LEN];
-    let n = storage::get_into(key_match_state(match_id).as_slice(), &mut raw).unwrap_or(0);
+    let n = storage_load(key_match_state(match_id).as_slice(), &mut raw);
     if let Some(ms) = MatchState::decode(&raw[..n]) {
         let odds = compute_live_match_odds(&ms);
-        ret::write_abi_bytes(&odds.encode());
+        emit_abi_bytes(&odds.encode());
     } else {
-        ret::write_abi_bytes(&[]);
+        emit_abi_bytes(&[]);
     }
     Ok(())
 }
@@ -653,47 +718,63 @@ fn handle_get_live_match_odds(args: &CalldataReader) -> Result<(), i32> {
 fn handle_get_match_odds_history(args: &CalldataReader) -> Result<(), i32> {
     let match_id = resolve_requested_or_active_match_id(args);
     let mut buf = [0u8; MAX_ODDS_HISTORY_TICKS * MatchOddsTick::BYTE_LEN];
-    let n = storage::get_into(key_match_odds_history(match_id).as_slice(), &mut buf).unwrap_or(0);
-    ret::write_abi_bytes(&buf[..n]);
+    let n = storage_load(key_match_odds_history(match_id).as_slice(), &mut buf);
+    emit_abi_bytes(&buf[..n]);
     Ok(())
 }
 
 fn handle_get_match_highlights(args: &CalldataReader) -> Result<(), i32> {
     let match_id = args.u64(0).unwrap_or(0);
     let mut buf = [0u8; MAX_MATCH_EVENTS * MatchHighlightEvent::BYTE_LEN];
-    let n = storage::get_into(key_match_events(match_id).as_slice(), &mut buf).unwrap_or(0);
-    ret::write_abi_bytes(&buf[..n]);
+    let n = storage_load(key_match_events(match_id).as_slice(), &mut buf);
+    emit_abi_bytes(&buf[..n]);
     Ok(())
 }
 
 fn handle_get_group_standings(_args: &CalldataReader) -> Result<(), i32> {
     let mut tbl = [0u8; 480];
-    let n = storage::get_into(KEY_GROUP_TABLE, &mut tbl).unwrap_or(0);
-    ret::write_abi_bytes(&tbl[..n]);
+    let n = storage_load(KEY_GROUP_TABLE, &mut tbl);
+    emit_abi_bytes(&tbl[..n]);
     Ok(())
 }
 
 fn handle_get_tournament_state(_args: &CalldataReader) -> Result<(), i32> {
     let mut raw = [0u8; TOURN_STATE_BYTES];
-    let n = storage::get_into(KEY_TOURN_STATE, &mut raw).unwrap_or(0);
-    ret::write_abi_bytes(&raw[..n]);
+    if load_tournament_buf(&mut raw) {
+        emit_abi_bytes(&raw);
+    } else {
+        emit_abi_bytes(&[]);
+    }
     Ok(())
 }
 
+fn handle_get_nation_dynamics(_args: &CalldataReader) -> Result<(), i32> {
+    let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+    load_or_init_nation_dynamics(&mut nd);
+    let mut view = [0u8; NATION_DYN_TOTAL_BYTES];
+    encode_all_48_dynamics_view(&nd, &mut view);
+    emit_abi_bytes(&view);
+    Ok(())
+}
+
+#[inline(never)]
 fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
     let team_id = (args.u64(0).unwrap_or(0) as usize % NUM_TEAMS) as u8;
     let sq = get_nation(team_id);
+    let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+    load_or_init_nation_dynamics(&mut nd);
+    let dyn_ctx = read_team_dynamic_ctx(&nd, team_id);
 
-    // Compact binary roster wire: `[team_id, group, elo_hi, elo_lo, code(4B), nation_name(24B), coach_name(24B), 18 * 32B players]` = `632` bytes
-    let mut out = [0u8; 56 + SQUAD_SIZE * 32];
+    // Compact binary roster wire: `632` base bytes + `12` v2.1 live dynamic tail = `644` bytes!
+    let mut out = [0u8; 56 + SQUAD_SIZE * 32 + 12];
     out[0] = sq.id;
     out[1] = sq.group;
-    out[2..4].copy_from_slice(&sq.fifa_elo.to_be_bytes());
-    let cb = sq.code.as_bytes();
+    out[2..4].copy_from_slice(&dyn_ctx.live_elo.to_be_bytes());
+    let cb = trim_nul_bytes(&sq.code);
     out[4..4 + cb.len().min(4)].copy_from_slice(&cb[..cb.len().min(4)]);
-    let nb = sq.name.as_bytes();
+    let nb = trim_nul_bytes(&sq.name);
     out[8..8 + nb.len().min(24)].copy_from_slice(&nb[..nb.len().min(24)]);
-    let coach_b = sq.coach.name.as_bytes();
+    let coach_b = trim_nul_bytes(&sq.coach.name);
     out[32..32 + coach_b.len().min(24)].copy_from_slice(&coach_b[..coach_b.len().min(24)]);
 
     let mut i = 0usize;
@@ -702,16 +783,22 @@ fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
         let off = 56 + i * 32;
         let pb = p.name_bytes();
         out[off..off + pb.len().min(24)].copy_from_slice(&pb[..pb.len().min(24)]);
-        out[off + 24..off + 26].copy_from_slice(&p.primary_pos.to_be_bytes());
-        out[off + 26] = p.pref_role;
-        out[off + 27] = p.base_ovr;
-        out[off + 28] = p.height_cm;
-        out[off + 29] = p.weight_kg;
-        out[off + 30] = p.age;
-        out[off + 31] = p.foot;
+        out[off + 24..off + 26].copy_from_slice(&p.primary_pos().to_be_bytes());
+        out[off + 26] = p.pref_role();
+        out[off + 27] = p.base_ovr();
+        out[off + 28] = p.height_cm();
+        out[off + 29] = p.weight_kg();
+        out[off + 30] = p.age();
+        out[off + 31] = p.foot();
         i += 1;
     }
-    ret::write_abi_bytes(&out);
+    let tail = 56 + SQUAD_SIZE * 32;
+    out[tail..tail + 2].copy_from_slice(&sq.fifa_elo.to_be_bytes());
+    out[tail + 2..tail + 4].copy_from_slice(&dyn_ctx.live_elo.to_be_bytes());
+    out[tail + 4..tail + 6].copy_from_slice(&dyn_ctx.form_bps.to_be_bytes());
+    out[tail + 6..tail + 8].copy_from_slice(&dyn_ctx.fatigue_bps.to_be_bytes());
+    out[tail + 8..tail + 12].copy_from_slice(&dyn_ctx.suspended_mask.to_be_bytes());
+    emit_abi_bytes(&out);
     Ok(())
 }
 
@@ -858,8 +945,10 @@ mod tests {
             assert!((sq.group as usize) < 12);
             group_counts[sq.group as usize] += 1;
 
-            let coach_clean = sq.coach.name.trim();
-            assert!(!coach_clean.is_empty() && coach_clean == sq.coach.name);
+            let sq_code_str = core::str::from_utf8(trim_nul_bytes(&sq.code)).unwrap();
+            let coach_str = core::str::from_utf8(trim_nul_bytes(&sq.coach.name)).unwrap();
+            let coach_clean = coach_str.trim();
+            assert!(!coach_clean.is_empty() && coach_clean == coach_str);
             for &real in FORBIDDEN_EXACT_REAL_NAMES {
                 assert!(
                     !coach_clean.eq_ignore_ascii_case(real),
@@ -870,12 +959,12 @@ mod tests {
             }
 
             // Slot 0 and Slot 11 must be Goalkeepers (`POS_GK`)
-            assert_ne!(sq.players[0].primary_pos & POS_GK, 0, "Team {} slot 0 must be GK", sq.code);
+            assert_ne!(sq.players[0].primary_pos() & POS_GK, 0, "Team {} slot 0 must be GK", sq_code_str);
             assert_ne!(
-                sq.players[11].primary_pos & POS_GK,
+                sq.players[11].primary_pos() & POS_GK,
                 0,
                 "Team {} slot 11 reserve must be GK",
-                sq.code
+                sq_code_str
             );
 
             for (p_idx, p) in sq.players.iter().enumerate() {
@@ -884,7 +973,7 @@ mod tests {
                 assert!(
                     !p_clean.is_empty() && p_clean == p_name_str,
                     "Player {}:{} has leading/trailing whitespace: '{}'",
-                    sq.code,
+                    sq_code_str,
                     p_idx,
                     p_name_str
                 );
@@ -1539,6 +1628,201 @@ mod tests {
         assert_ne!(
             tbuf[c0 + 8], tbuf[c0 + 9],
             "Champion and Runner-Up must be distinct nations"
+        );
+    }
+
+    #[test]
+    fn test_cross_match_elo_form_suspensions_and_outright_odds_brazil_slump() {
+        let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
+        init_default_nation_dynamics(&mut nd);
+
+        // Pick a Season seed that draws Brazil (`team_id = 8`) into the 16-nation World Cup!
+        let mut tbuf = [0u8; TOURN_STATE_BYTES];
+        let mut brazil_slot = None;
+        for seed_b in 0..32u8 {
+            draw_new_season_in_place(&mut tbuf, &nd, 1, &[seed_b; 32]);
+            for i in 0..tournament::TOURN_TEAMS {
+                if tbuf[tournament::OFF_TEAMS + i * 12] == 8 {
+                    brazil_slot = Some(i);
+                    break;
+                }
+            }
+            if brazil_slot.is_some() {
+                break;
+            }
+        }
+        let b_slot = brazil_slot.expect("Brazil must be drawn in one of 32 deterministic seeds");
+        let b_doff = tournament::OFF_TEAM_DYNAMICS + b_slot * 10;
+
+        // Verify Outright Cup Win probabilities sum to exact `10_000` bps (`100.00%`) at Season start!
+        let sum_start: u32 = (0..tournament::TOURN_TEAMS)
+            .map(|i| {
+                let o = tournament::OFF_TEAM_DYNAMICS + i * 10;
+                u16::from_be_bytes([tbuf[o + 6], tbuf[o + 7]]) as u32
+            })
+            .sum();
+        assert_eq!(sum_start, 10_000);
+        let bra_outright_pre = u16::from_be_bytes([tbuf[b_doff + 6], tbuf[b_doff + 7]]);
+        assert!(
+            bra_outright_pre >= 900,
+            "Brazil should start as a top tournament favourite (>= 9%), got {} bps",
+            bra_outright_pre
+        );
+
+        // Baseline pre-tournament Brazil (`8`) vs Morocco (`9`) Match 00:00 odds:
+        let pre_bra = read_team_dynamic_ctx(&nd, 8);
+        let pre_mar = read_team_dynamic_ctx(&nd, 9);
+        let ms_pre = create_initial_match_state_with_dynamics(
+            1, 1, 1, false, 8, 9, 5, None, None, pre_bra, pre_mar,
+        );
+        let odds_pre = compute_live_match_odds(&ms_pre);
+
+        // Now simulate Brazil underperforming badly in Match 1 (losing 0-2 with 0.45 vs 2.15 xG + straight red on CB #3)
+        // against a lower-rated group opponent!
+        let grp_idx = tbuf[tournament::OFF_TEAMS + b_slot * 12 + 1];
+        let opp1 = (0..tournament::TOURN_TEAMS)
+            .map(|i| tbuf[tournament::OFF_TEAMS + i * 12])
+            .find(|&tid| tid != 8 && get_nation(tid).fifa_elo < 1900)
+            .unwrap_or(1);
+        let mut upset_m1 = create_initial_match_state_with_dynamics(
+            10,
+            1,
+            1,
+            false,
+            8,
+            opp1,
+            5,
+            None,
+            None,
+            read_team_dynamic_ctx(&nd, 8),
+            read_team_dynamic_ctx(&nd, opp1),
+        );
+        upset_m1.phase = PHASE_FINISHED;
+        upset_m1.clock_sec = 5_580;
+        upset_m1.score_home = 0;
+        upset_m1.score_away = 2;
+        upset_m1.stats_home.xg_centi = 45;
+        upset_m1.stats_away.xg_centi = 215;
+        let sent_off_sq_idx = upset_m1.lineup_home[3].squad_idx;
+        upset_m1.lineup_home[3].flags |= 2; // Red card!
+
+        update_dynamics_after_match(&mut nd, &upset_m1);
+        let after_m1_bra = read_team_dynamic_ctx(&nd, 8);
+        assert!(
+            after_m1_bra.live_elo + 35 <= pre_bra.live_elo,
+            "Brazil live ELO must drop significantly after upset loss: {} -> {}",
+            pre_bra.live_elo,
+            after_m1_bra.live_elo
+        );
+        assert!(
+            after_m1_bra.form_bps <= 9_650,
+            "Brazil form_bps must drop after underperforming expectations: {}",
+            after_m1_bra.form_bps
+        );
+        assert_eq!(
+            after_m1_bra.suspended_mask,
+            1u32 << sent_off_sq_idx,
+            "Sent-off starter must carry 1-match suspension into Match 2!"
+        );
+
+        // Verify Match 2 Starting XI automatically benches the suspended starter & promotes a bench replacement!
+        let mut draw_m2 = create_initial_match_state_with_dynamics(
+            11,
+            1,
+            1,
+            false,
+            8,
+            opp1,
+            5,
+            None,
+            None,
+            after_m1_bra,
+            read_team_dynamic_ctx(&nd, opp1),
+        );
+        assert!(
+            draw_m2.lineup_home.iter().all(|sl| sl.squad_idx != sent_off_sq_idx),
+            "Suspended starter #{} must NOT appear in Match 2 starting XI!",
+            sent_off_sq_idx
+        );
+        assert!(
+            draw_m2.lineup_home.iter().any(|sl| sl.squad_idx >= 11),
+            "A tactical bench player (11..17) must step into Match 2 starting XI!"
+        );
+
+        // Brazil draws Match 2 (1-1, xG 0.90 vs 1.40) — still below favourite expectations!
+        draw_m2.phase = PHASE_FINISHED;
+        draw_m2.clock_sec = 5_580;
+        draw_m2.score_home = 1;
+        draw_m2.score_away = 1;
+        draw_m2.stats_home.xg_centi = 90;
+        draw_m2.stats_away.xg_centi = 140;
+        update_dynamics_after_match(&mut nd, &draw_m2);
+
+        let after_m2_bra = read_team_dynamic_ctx(&nd, 8);
+        assert_eq!(
+            after_m2_bra.suspended_mask, 0,
+            "1-match red-card ban must clear automatically once served in Match 2!"
+        );
+
+        // Record group standings loss + draw for Brazil and verify Outright Cup Win probability plunged!
+        let b_toff = tournament::OFF_TEAMS + b_slot * 12;
+        tbuf[b_toff + 3] = 2; // played = 2
+        tbuf[b_toff + 5] = 1; // 1 draw
+        tbuf[b_toff + 6] = 1; // 1 loss
+        tbuf[b_toff + 7] = 1; // GF = 1
+        tbuf[b_toff + 8] = 3; // GA = 3
+        tbuf[b_toff + 9] = 1; // PTS = 1
+        // Give two group rivals wins so Brazil is under real group-stage pressure
+        for i in 0..tournament::TOURN_TEAMS {
+            let to = tournament::OFF_TEAMS + i * 12;
+            if i != b_slot && tbuf[to + 1] == grp_idx {
+                tbuf[to + 3] = 2;
+                tbuf[to + 4] = 1;
+                tbuf[to + 5] = 1;
+                tbuf[to + 7] = 3;
+                tbuf[to + 8] = 1;
+                tbuf[to + 9] = 4;
+            }
+        }
+        tournament::recompute_group_rankings(&mut tbuf, &nd);
+        tournament::recompute_season_dynamics_and_outright_odds(&mut tbuf, &nd);
+
+        let bra_outright_post = u16::from_be_bytes([tbuf[b_doff + 6], tbuf[b_doff + 7]]);
+        let sum_post: u32 = (0..tournament::TOURN_TEAMS)
+            .map(|i| {
+                let o = tournament::OFF_TEAM_DYNAMICS + i * 10;
+                u16::from_be_bytes([tbuf[o + 6], tbuf[o + 7]]) as u32
+            })
+            .sum();
+        assert_eq!(sum_post, 10_000);
+        assert!(
+            bra_outright_post * 2 < bra_outright_pre,
+            "Brazil outright Cup Win prob must drop by >50% after 0-2 loss + 1-1 draw ({} -> {} bps)",
+            bra_outright_pre,
+            bra_outright_post
+        );
+
+        // And verify next-match pre-kickoff win probability vs Morocco (`9`) is meaningfully lower!
+        let ms_post = create_initial_match_state_with_dynamics(
+            12, 1, 1, false, 8, 9, 5, None, None, after_m2_bra, pre_mar,
+        );
+        let odds_post = compute_live_match_odds(&ms_post);
+        println!(
+            "[Brazil Tournament Slump] ELO {}->{} | Form 100.0%->{}.{}% | Next-Match Win vs MAR {}->{} bps | Outright Cup Win {}->{} bps",
+            pre_bra.live_elo,
+            after_m2_bra.live_elo,
+            after_m2_bra.form_bps / 100,
+            (after_m2_bra.form_bps % 100) / 10,
+            odds_pre.p_home_win_90_bps,
+            odds_post.p_home_win_90_bps,
+            bra_outright_pre,
+            bra_outright_post
+        );
+        assert!(
+            odds_post.p_home_win_90_bps + 850 <= odds_pre.p_home_win_90_bps,
+            "Slumping Brazil next-match win prob ({}) must drop meaningfully vs pre-tournament ({})",
+            odds_post.p_home_win_90_bps,
+            odds_pre.p_home_win_90_bps
         );
     }
 }
