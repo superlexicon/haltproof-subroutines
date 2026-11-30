@@ -39,6 +39,7 @@ members = [
     "examples/event-oracle",
     "examples/betting-exchange",
     "examples/lexi-world-cup",
+    "examples/world-cup-pusd-pool",
     "examples/weather-oracle",
     "examples/weather-insurance",
 ]

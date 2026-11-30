@@ -1,0 +1,13 @@
+[package]
+name = "world-cup-pusd-pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Demo PaperUSD (PUSD) Live Match Forecast & Allocation Pool Haltproof Subroutine (HPS) for SuperLexicon World Cup"
+
+[[bin]]
+name = "world_cup_pusd_pool"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }

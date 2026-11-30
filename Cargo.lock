@@ -2237,6 +2237,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "world-cup-pusd-pool"
+version = "0.1.0"
+dependencies = [
+ "hps-sdk",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
