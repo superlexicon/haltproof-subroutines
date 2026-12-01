@@ -18,7 +18,7 @@ use hps_client::{
 };
 use serde_json::json;
 
-const MAX_LEXICON_BYTECODE_BYTES: usize = 110_000;
+const MAX_LEXICON_BYTECODE_BYTES: usize = 262_144; // Matches `lexicon::config::max_bytecode_size` (256 KiB multipart `SLXBC\x01`)
 
 #[derive(Parser)]
 #[command(

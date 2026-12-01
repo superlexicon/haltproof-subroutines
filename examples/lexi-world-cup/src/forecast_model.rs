@@ -19,7 +19,6 @@ use crate::lsm_engine::{
     PHASE_PENALTIES, SP_CORNER, SP_DIRECT_FK, SP_PENALTY,
 };
 use crate::pdfs_and_math::{clamp_i32, exp_q16, Q16_ONE};
-use crate::rosters_2026::get_nation;
 use crate::rosters_groups_af::SQUAD_SIZE;
 use crate::venues_and_roles::*;
 
@@ -151,7 +150,7 @@ fn evaluate_side_live_power(ms: &MatchState, side: u8) -> SideLivePower {
     } else {
         &ms.tactics_away
     };
-    let sq = get_nation(team_id);
+    let sq = crate::population::load_public_scouted_squad(team_id);
     let form = &FORMATIONS[(tac.formation as usize) % NUM_FORMATIONS];
 
     // 1. Goalkeeper Live Quality (Slot 0)

@@ -36,6 +36,8 @@ pub const MIN_QUORUM: u8 = 2;
 pub const PROB_MIN_BPS: u64 = 100; // 1.00%
 pub const PROB_MAX_BPS: u64 = 9_900; // 99.00%
 pub const PROB_SCALE_BPS: u64 = 10_000; // 100.00% = $1.00 lot unit
+/// Median probability jump (`>= 7.00%`) that automatically stamps `last_shock_block` (e.g. Goal / Red Card / Penalty).
+pub const MATERIAL_SHOCK_DELTA_BPS: u64 = 700;
 
 pub const MIN_PROTOCOL_REPORTER_BOND: u64 = 1_000_000; // $100.00 (at 4 decimals)
 pub const DEMO_REPORTER_BOND_GRANT: u64 = 5_000_000; // $500.00 demo reporter bond grant
@@ -98,18 +100,23 @@ const EV_OUTCOME_VOTED: [u8; 32] =
     event_topic("OracleOutcomeVoted(bytes32,address,uint64,uint64)");
 const EV_EVENT_FINALIZED: [u8; 32] =
     event_topic("OracleEventFinalized(bytes32,uint64,uint64,uint64)");
+const EV_MATERIAL_SHOCK: [u8; 32] =
+    event_topic("OracleMaterialShock(bytes32,address,uint64,uint64)");
 
 hps_entry! {
     "initialize(address,address,address)" => handle_initialize,
     "claimAndStakeDemoBond()"             => handle_claim_and_stake_demo_bond,
     "stakeReporterBond(uint64)"           => handle_stake_reporter_bond,
+    "stakeReporterBondFor(address,uint64)" => handle_stake_reporter_bond_for,
     "withdrawReporterBond(uint64)"        => handle_withdraw_reporter_bond,
     "getReporterBond(address)"            => handle_get_reporter_bond,
     "registerEvent(bytes32,string,string,string,uint64,uint64,uint64,uint64,uint64,bytes)" => handle_register_event,
     "submitProbability(bytes32,uint64,bytes32)" => handle_submit_probability,
+    "reportMaterialShock(bytes32,uint64,bytes32)" => handle_report_material_shock,
     "submitOutcomeVote(bytes32,uint64,bytes32)" => handle_submit_outcome_vote,
     "finalizeEventOutcome(bytes32)"       => handle_finalize_event_outcome,
     "getEventVerification(bytes32)"       => handle_get_event_verification,
+    "getEventShockBlock(bytes32)"         => handle_get_event_shock_block,
     "getEventDetails(bytes32)"            => handle_get_event_details,
     "getEventsSlice(uint64,uint64)"       => handle_get_events_slice,
     "eventCount()"                        => handle_event_count,
@@ -146,6 +153,8 @@ struct EventMeta {
     challenge_blocks: u64,
     quorum_block: u64,
     history_total: u64,
+    last_shock_block: u64,
+    last_shock_kind: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -251,6 +260,8 @@ fn store_event_meta(event_id: &[u8; 32], m: &EventMeta) {
     b[88..96].copy_from_slice(&m.challenge_blocks.to_be_bytes());
     b[96..104].copy_from_slice(&m.quorum_block.to_be_bytes());
     b[104..112].copy_from_slice(&m.history_total.to_be_bytes());
+    b[112..120].copy_from_slice(&m.last_shock_block.to_be_bytes());
+    b[120] = m.last_shock_kind;
     storage::set(k.as_slice(), &b);
 }
 
@@ -301,6 +312,10 @@ fn load_event_meta(event_id: &[u8; 32]) -> Option<EventMeta> {
         history_total: u64::from_be_bytes([
             b[104], b[105], b[106], b[107], b[108], b[109], b[110], b[111],
         ]),
+        last_shock_block: u64::from_be_bytes([
+            b[112], b[113], b[114], b[115], b[116], b[117], b[118], b[119],
+        ]),
+        last_shock_kind: b[120],
     })
 }
 
@@ -567,6 +582,38 @@ fn handle_stake_reporter_bond(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_stake_reporter_bond_for(args: &CalldataReader) -> Result<(), i32> {
+    let (registry, caller) = ensure_initialized_and_valid_caller()?;
+    let beneficiary = args.address(0).ok_or(-3)?;
+    let amount = args.u64(1).ok_or(-3)?;
+    if amount == 0 || beneficiary == [0u8; 20] {
+        return Err(ERR_INVALID_PARAMS);
+    }
+    let escrow = storage::get_address(KEY_BOND_ESCROW).ok_or(ERR_NOT_INITIALIZED)?;
+    if caller == escrow || beneficiary == escrow {
+        return Err(ERR_INVALID_PARAMS);
+    }
+    require_valid_identity(&registry, &beneficiary)?;
+    let ledger = storage::get_address(KEY_BOND_LEDGER).ok_or(ERR_NOT_INITIALIZED)?;
+    call_dex_transfer(&ledger, &caller, &escrow, amount)?;
+
+    let mut acct = load_reporter_acct(&beneficiary);
+    acct.staked_bond = acct.staked_bond.checked_add(amount).ok_or(-15)?;
+    store_reporter_acct(&beneficiary, &acct);
+
+    let total_staked = storage::get_u64(KEY_TOTAL_STAKED)
+        .checked_add(amount)
+        .ok_or(-15)?;
+    storage::set_u64(KEY_TOTAL_STAKED, total_staked);
+
+    let mut ev = [0u8; 16];
+    ev[0..8].copy_from_slice(&amount.to_be_bytes());
+    ev[8..16].copy_from_slice(&acct.staked_bond.to_be_bytes());
+    events::emit(&[EV_BOND_STAKED, addr_topic(&beneficiary)], &ev);
+    ret::write_u64_word(acct.staked_bond);
+    Ok(())
+}
+
 fn handle_withdraw_reporter_bond(args: &CalldataReader) -> Result<(), i32> {
     let (_registry, caller) = ensure_initialized_and_valid_caller()?;
     let amount = args.u64(0).ok_or(-3)?;
@@ -739,6 +786,8 @@ fn handle_register_event(args: &CalldataReader) -> Result<(), i32> {
         challenge_blocks,
         quorum_block: 0,
         history_total: 0,
+        last_shock_block: 0,
+        last_shock_kind: 0,
     };
     push_history_point(&event_id, &mut meta, current_block, initial_prob_bps);
     store_event_meta(&event_id, &meta);
@@ -836,6 +885,14 @@ fn handle_submit_probability(args: &CalldataReader) -> Result<(), i32> {
     if median_prob != prev_prob || current_block > meta.last_prob_block {
         push_history_point(&event_id, &mut meta, current_block, median_prob);
     }
+    if median_prob.abs_diff(prev_prob) >= MATERIAL_SHOCK_DELTA_BPS {
+        meta.last_shock_block = current_block;
+        meta.last_shock_kind = 1;
+        let mut sev = [0u8; 16];
+        sev[0..8].copy_from_slice(&current_block.to_be_bytes());
+        sev[8..16].copy_from_slice(&median_prob.abs_diff(prev_prob).to_be_bytes());
+        events::emit(&[EV_MATERIAL_SHOCK, event_id, addr_topic(&caller)], &sev);
+    }
     meta.last_prob_block = current_block;
     store_event_meta(&event_id, &meta);
 
@@ -847,6 +904,44 @@ fn handle_submit_probability(args: &CalldataReader) -> Result<(), i32> {
     events::emit(&[EV_PROB_UPDATED, event_id, addr_topic(&caller)], &ev);
 
     ret::write_u64_word(median_prob);
+    Ok(())
+}
+
+fn handle_report_material_shock(args: &CalldataReader) -> Result<(), i32> {
+    let (_registry, caller) = ensure_initialized_and_valid_caller()?;
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let shock_kind = args.u64(1).ok_or(-3)?.clamp(1, 255) as u8;
+    let _evidence_hash = args.bytes32(2).ok_or(-3)?;
+
+    let mut meta = load_event_meta(&event_id).ok_or(ERR_EVENT_NOT_FOUND)?;
+    if meta.status != EVENT_STATUS_ACTIVE {
+        return Err(ERR_EVENT_NOT_ACTIVE);
+    }
+    let rep_n = meta.reporter_count as usize;
+    let mut is_panel = false;
+    let mut i = 0usize;
+    while i < rep_n {
+        if let Some(sl) = load_reporter_slot(&event_id, i as u8) {
+            if sl.reporter == caller {
+                is_panel = true;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if !is_panel {
+        return Err(ERR_NOT_PANEL_REPORTER);
+    }
+    let current_block = context::block_number();
+    meta.last_shock_block = current_block;
+    meta.last_shock_kind = shock_kind;
+    store_event_meta(&event_id, &meta);
+
+    let mut sev = [0u8; 16];
+    sev[0..8].copy_from_slice(&current_block.to_be_bytes());
+    sev[8..16].copy_from_slice(&(shock_kind as u64).to_be_bytes());
+    events::emit(&[EV_MATERIAL_SHOCK, event_id, addr_topic(&caller)], &sev);
+    ret::write_u64_word(current_block);
     Ok(())
 }
 
@@ -1044,6 +1139,15 @@ fn handle_get_event_verification(args: &CalldataReader) -> Result<(), i32> {
     let mut out = [0u8; VERIFICATION_BYTES];
     encode_verification_bytes(meta.as_ref(), &mut out);
     ret::write_abi_bytes(&out);
+    Ok(())
+}
+
+fn handle_get_event_shock_block(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let shock_blk = load_event_meta(&event_id)
+        .map(|m| m.last_shock_block)
+        .unwrap_or(0);
+    ret::write_u64_word(shock_blk);
     Ok(())
 }
 

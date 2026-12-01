@@ -333,6 +333,7 @@ pub fn draw_new_season_in_place(
     b[OFF_TEAM_DYNAMICS..TOURN_STATE_BYTES].fill(0);
 
     let elo_ranked = sorted_48_by_live_elo(nd);
+    let mut draw_rng = crate::pdfs_and_math::VrfRng::new(entropy_seed, season_id, 0x5743_4452); // "WCDR"
     let mut pot = 0usize;
     while pot < 4 {
         let mut pool = [0u8; 12];
@@ -341,17 +342,10 @@ pub fn draw_new_season_in_place(
             pool[k] = elo_ranked[pot * 12 + k];
             k += 1;
         }
-        let mut pre = [0u8; 49];
-        pre[0..8].copy_from_slice(b"WC_DRAW:");
-        pre[8..16].copy_from_slice(&season_id.to_be_bytes());
-        pre[16] = pot as u8;
-        pre[17..49].copy_from_slice(entropy_seed);
-        let h = crate::lwc_keccak256(&pre);
 
         let mut g = 0usize;
         while g < NUM_TOURN_GROUPS {
-            let rand_u16 = u16::from_be_bytes([h[g * 2], h[g * 2 + 1]]) as usize;
-            let pick = g + (rand_u16 % (12 - g));
+            let pick = g + (draw_rng.range_u32((12 - g) as u32) as usize);
             pool.swap(g, pick);
 
             let t_off = OFF_TEAMS + (g * 4 + pot) * 12;

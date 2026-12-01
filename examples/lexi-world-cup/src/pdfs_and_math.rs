@@ -133,10 +133,17 @@ impl VrfRng {
         (hi << 32) | lo
     }
 
-    /// Open-interval uniform `u ∈ [1, 65535]` representing `p = u / 65536 ∈ (0, 1)`.
+    /// Open-interval 16-bit uniform `u ∈ [1, 65535]` representing `p = u / 65536 ∈ (0, 1)`.
     #[inline]
     pub fn next_open_u16(&mut self) -> u32 {
         (self.next_u32() & 0xFFFF).clamp(1, 65_535)
+    }
+
+    /// Open-interval 32-bit uniform `u ∈ [1, u32::MAX - 1]` representing `p = u / 2^32 ∈ (2.3e-10, 1 - 2.3e-10)`.
+    /// Eliminates 16-bit upper-tail quantization across `Exp(1)`, `Gumbel`, `Normal`, `Student-t`, and `Logistic`.
+    #[inline]
+    pub fn next_open_u32(&mut self) -> u32 {
+        self.next_u32().clamp(1, u32::MAX - 1)
     }
 
     /// Uniform integer in `[0, bound)` (returns `0` if `bound <= 1`).
@@ -349,21 +356,40 @@ pub fn angle_diff_deg(a: i32, b: i32) -> i32 {
 
 // ─── The 7 Best-Fit Soccer Error Probability Distribution Samplers ───────────
 
-/// Base helper: Exact `Exp(1)` random variable `-ln(U)` in `Q16.16` (`> 0`).
+/// Base helper: Exact 32-bit `-ln(u / 2^32)` in `Q16.16` for `u ∈ [1, u32::MAX - 1]` (`∈ (0, 22.18]`).
+#[inline(never)]
+pub fn neg_ln_unit_u32_q16(u_open: u32) -> i32 {
+    let ux = u_open.clamp(1, u32::MAX - 1);
+    let msb = 31 - ux.leading_zeros() as i32; // 0..=31
+    let k = msb - 32; // -32..=-1
+    let m_q16: i64 = if msb >= 16 {
+        (ux >> (msb - 16)) as i64
+    } else {
+        (ux << (16 - msb)) as i64
+    };
+    let z = ((m_q16 - 65_536) << 16) / (m_q16 + 65_536);
+    let z2 = (z * z) >> 16;
+    let z3 = (z2 * z) >> 16;
+    let z5 = (z3 * z2) >> 16;
+    let z7 = (z5 * z2) >> 16;
+    let ln_m = 2 * (z + z3 / 3 + z5 / 5 + z7 / 7);
+    let ln_u = k * LN2_Q16 + (ln_m as i32);
+    (-ln_u).max(1)
+}
+
+/// Base helper: Exact 32-bit `Exp(1)` random variable `-ln(U)` in `Q16.16` (`> 0`, smooth up to `22.18`).
 #[inline]
 pub fn sample_exp1_q16(rng: &mut VrfRng) -> i32 {
-    let u = rng.next_open_u16() as i32; // [1..65535] = u_q16
-    let neg_ln = -ln_q16(u);
-    if neg_ln < 16 { 16 } else { neg_ln }
+    neg_ln_unit_u32_q16(rng.next_open_u32()).max(16)
 }
 
 /// **PDF #1 — Standard `Gumbel(0, 1)` & `Gumbel-Max` Categorical Sampler:**
-/// `G = -ln(-ln(U))` in `Q16.16`, isolating deterministic `LSM` utility `u_k` from
-/// cognitive temperature `temp_bps` (`k* = argmax_k (u_k * 10000 / temp_bps + G_k)`).
+/// `G = -ln(-ln(U))` in `Q16.16` from 32-bit uniform `U`, isolating deterministic `LSM` utility `u_k`
+/// from cognitive temperature `temp_bps` (`k* = argmax_k (u_k * 10000 / temp_bps + G_k)`).
 #[inline]
 pub fn sample_gumbel_q16(rng: &mut VrfRng) -> i32 {
     let e1 = sample_exp1_q16(rng);
-    clamp_i32(-ln_q16(e1), -6 * Q16_ONE, 10 * Q16_ONE)
+    clamp_i32(-ln_q16(e1), -6 * Q16_ONE, 12 * Q16_ONE)
 }
 
 #[inline(never)]
@@ -396,23 +422,27 @@ pub fn sample_standard_normal_q16(rng: &mut VrfRng) -> i32 {
     clamp_i32(mul_q16(r_q16, c_q16), -5 * Q16_ONE, 5 * Q16_ONE)
 }
 
-/// **PDF #2 — Heavy-Tailed `Student-t(ν)` Sampler (`Q16.16`):**
-/// Exact analytical ratio `T_ν = Z / √(χ²_ν / ν)` where `χ²_{2m} = 2 * Σ_{j=1}^m Exp_j(1)`.
+/// **PDF #2 — Heavy-Tailed `Student-t(ν)` Sampler (`Q16.16`, supporting both odd & even `ν ∈ [3..12]`):**
+/// Exact analytical ratio `T_ν = Z / √(χ²_ν / ν)` where `χ²_ν = 2 * Σ_{j=1}^{⌊ν/2⌋} Exp_j(1) + (ν mod 2) * Z_0²`.
 /// Models tight elite passing/shooting precision with authentic heavy-tail shanks & screamers.
 #[inline(never)]
 pub fn sample_student_t_q16(dof_nu: u8, rng: &mut VrfRng) -> i32 {
+    let nu = clamp_i32(dof_nu as i32, 3, 12);
     let z_q16 = sample_standard_normal_q16(rng);
-    let pairs = clamp_i32((dof_nu as i32) / 2, 2, 6) as usize;
-    let mut sum_exp_q16: i64 = 0;
+    let pairs = (nu / 2) as usize;
+    let mut chi2_q16: i64 = 0;
     let mut j = 0usize;
     while j < pairs {
-        sum_exp_q16 += sample_exp1_q16(rng) as i64;
+        chi2_q16 += 2 * (sample_exp1_q16(rng) as i64);
         j += 1;
     }
-    // χ²_{2*pairs} / (2*pairs) = sum_exp / pairs (in Q16.16)
-    let avg_q16 = (sum_exp_q16 / (pairs as i64)).max(1024) as u64;
+    if (nu & 1) == 1 {
+        let z_odd = sample_standard_normal_q16(rng) as i64;
+        chi2_q16 += (z_odd * z_odd) >> 16;
+    }
+    let avg_q16 = (chi2_q16 / (nu as i64)).max(1024) as u64;
     let denom_q16 = isqrt_u64(avg_q16 << 16).max(4096) as i32;
-    clamp_i32(div_q16(z_q16, denom_q16), -8 * Q16_ONE, 8 * Q16_ONE)
+    clamp_i32(div_q16(z_q16, denom_q16), -9 * Q16_ONE, 9 * Q16_ONE)
 }
 
 /// **PDF #3 — Right-Skewed `Log-Normal(μ, σ)` Sampler (Strictly `> 0`, in `Q16.16`):**
@@ -500,12 +530,13 @@ pub fn sample_weibull_injury_trigger(
 }
 
 /// **PDF #7 — `Ordered Logistic (Cumulative Logit)` Threshold Classifier:**
-/// Adds exact `Logistic(0, 1)` shock `ε = ln(U / (1 - U))` in `Q16.16` to latent severity
+/// Adds exact 32-bit `Logistic(0, 1)` shock `ε = ln(U / (1 - U))` in `Q16.16` to latent severity
 /// `latent_xi_q16` and returns category `0..=cutpoints.len()` (e.g. `0=Clean, 1=Foul, 2=YC, 3=RC`).
 pub fn sample_ordered_logistic(latent_xi_q16: i32, cutpoints_q16: &[i32], rng: &mut VrfRng) -> usize {
-    let u = rng.next_open_u16() as i32; // [1..65535]
-    let one_minus_u = 65_536 - u;
-    let eps_q16 = ln_q16(u) - ln_q16(one_minus_u);
+    let u = rng.next_open_u32(); // [1..u32::MAX - 1]
+    let comp = u32::MAX - u;     // [1..u32::MAX - 1] = 2^32 - 1 - u ≈ (1 - U) * 2^32
+    // ln(U / (1 - U)) = (-ln(1 - U)) - (-ln(U))
+    let eps_q16 = neg_ln_unit_u32_q16(comp) - neg_ln_unit_u32_q16(u);
     let y = latent_xi_q16.saturating_add(eps_q16);
     let mut cat = 0usize;
     while cat < cutpoints_q16.len() {

@@ -37,10 +37,14 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
+use hps_sdk::circuit_breaker::{
+    reason_from_soccer_shock_kind, CircuitBreakerState, CB_REASON_MATCH_PENALTY,
+    ERR_CIRCUIT_BREAKER_ACTIVE,
+};
 use hps_sdk::governance::{
     require_approved_hfs_code_hash, require_valid_identity, ERR_ALREADY_EXECUTED_IN_BLOCK,
     ERR_INVALID_DEX_ORDER, ERR_NOT_ORDER_OWNER, ERR_ORDERBOOK_FULL, ERR_ORDER_ALREADY_CANCELLED,
-    ERR_ORDER_NOT_FOUND, HFS_TYPE_EVENT_ORACLE,
+    ERR_ORDER_NOT_FOUND, HFS_TYPE_EVENT_ORACLE, HFS_TYPE_LEXI_WORLD_CUP,
 };
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
@@ -71,6 +75,11 @@ pub const STATUS_ACTIVE: u8 = 1;
 pub const STATUS_FILLED: u8 = 2;
 pub const STATUS_CANCELLED: u8 = 3;
 
+/// Optional Maker persistence flag (`keepInPlay = true`): keeps a resting quote active across
+/// live material match shocks (`Goal`, `Red Card`, `Penalty`). Default (`0`) auto-cancels & refunds
+/// pre-shock resting quotes before post-shock Taker cohorts can snipe stale prices.
+pub const ORDER_FLAG_KEEP_IN_PLAY: u8 = 1;
+
 pub const MKT_NONE: u8 = 0;
 pub const MKT_ACTIVE: u8 = 1;
 pub const MKT_SETTLED: u8 = 2;
@@ -95,7 +104,8 @@ pub const ERR_FAUCET_DEPLETED: i32 = -46;
 const TREE_HEADER_BYTES: usize = 12;
 const LEVEL_NODE_BYTES: usize = 48;
 const MAX_TREE_BYTES: usize = TREE_HEADER_BYTES + MAX_PRICE_LEVELS * LEVEL_NODE_BYTES;
-const MARKET_STATE_BYTES: usize = 200;
+const LEGACY_MARKET_STATE_BYTES: usize = 200;
+const MARKET_STATE_BYTES: usize = 240;
 const ORDER_RECORD_BYTES: usize = 104;
 const POSITION_RECORD_BYTES: usize = 64;
 const ORACLE_VER_BYTES: usize = 96;
@@ -177,16 +187,24 @@ const EV_BET_MARKET_SETTLED: [u8; 32] =
     event_topic("BetMarketSettled(bytes32,uint8,uint64,uint64)");
 const EV_PAYOUT_CLAIMED: [u8; 32] =
     event_topic("BetPayoutDistributed(bytes32,address,uint8,uint64)");
+const EV_BET_SHOCK_SWEEP: [u8; 32] =
+    event_topic("BetMarketShockSwept(bytes32,uint64,uint64,uint64)");
 
 hps_entry! {
     "initialize(address,address,address,address)"       => handle_initialize,
     "claimDemoBankroll()"                               => handle_claim_demo_bankroll,
     "listEventMarket(bytes32,address)"                  => handle_list_event_market,
+    "listEventMarketWithSource(bytes32,address,address,uint64)" => handle_list_event_market_with_source,
+    "setMarketShockSource(bytes32,address,uint64)"      => handle_set_market_shock_source,
     "syncOracleProbability(bytes32)"                    => handle_sync_oracle_probability,
     "placeBidByReturn(bytes32,uint64,uint64)"           => handle_place_bid_by_return,
     "placeAskByReturn(bytes32,uint64,uint64)"           => handle_place_ask_by_return,
+    "placeBidByReturnWithFlags(bytes32,uint64,uint64,bool)" => handle_place_bid_by_return_with_flags,
+    "placeAskByReturnWithFlags(bytes32,uint64,uint64,bool)" => handle_place_ask_by_return_with_flags,
     "placeBid(bytes32,uint64,uint64)"                   => handle_place_bid,
     "placeAsk(bytes32,uint64,uint64)"                   => handle_place_ask,
+    "placeBidWithFlags(bytes32,uint64,uint64,bool)"     => handle_place_bid_with_flags,
+    "placeAskWithFlags(bytes32,uint64,uint64,bool)"     => handle_place_ask_with_flags,
     "sellBoughtWager(bytes32,uint64,uint64)"            => handle_sell_bought_wager,
     "closeShortLiability(bytes32,uint64,uint64)"        => handle_close_short_liability,
     "cancelOrder(uint64)"                               => handle_cancel_order,
@@ -206,6 +224,13 @@ hps_entry! {
     "escrowIdentity()"                                  => handle_escrow_identity,
     "identityRegistry()"                                => handle_identity_registry,
     "hfsRegistry()"                                     => handle_hfs_registry,
+    "getMarketCircuitBreaker(bytes32)"                  => handle_get_market_circuit_breaker,
+    "getGlobalCircuitBreaker()"                         => handle_get_global_circuit_breaker,
+    "configureMarketCircuitBreaker(bytes32,bool,uint64,uint64,uint64)" => handle_configure_market_cb,
+    "triggerMarketCircuitBreaker(bytes32,uint64,uint64)" => handle_trigger_market_cb,
+    "resumeMarketTrading(bytes32)"                      => handle_resume_market_trading,
+    "triggerGlobalCircuitBreaker(uint64,uint64)"        => handle_trigger_global_cb,
+    "resumeGlobalTrading()"                             => handle_resume_global_trading,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,6 +240,7 @@ pub struct BetOrder {
     pub trader: [u8; 20],
     pub side: u8,
     pub status: u8,
+    pub flags: u8,
     pub price_bps: u64,
     pub orig_qty: u64,
     pub rem_qty: u64,
@@ -233,6 +259,7 @@ impl BetOrder {
             trader: [0u8; 20],
             side: 0,
             status: 0,
+            flags: 0,
             price_bps: 0,
             orig_qty: 0,
             rem_qty: 0,
@@ -273,6 +300,9 @@ pub struct MarketState {
     pub active_asks: u64,
     pub trader_count: u64,
     pub void_settle_price_bps: u64,
+    pub shock_source_addr: [u8; 20],
+    pub shock_match_id: u64,
+    pub last_swept_shock_block: u64,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -754,6 +784,9 @@ fn store_market(m: &MarketState) {
     b[176..184].copy_from_slice(&m.active_asks.to_be_bytes());
     b[184..192].copy_from_slice(&m.trader_count.to_be_bytes());
     b[192..200].copy_from_slice(&m.void_settle_price_bps.to_be_bytes());
+    b[200..220].copy_from_slice(&m.shock_source_addr);
+    b[224..232].copy_from_slice(&m.shock_match_id.to_be_bytes());
+    b[232..240].copy_from_slice(&m.last_swept_shock_block.to_be_bytes());
     storage::set(k.as_slice(), &b);
 }
 
@@ -763,7 +796,8 @@ fn load_market(mkt_idx: u16) -> Option<MarketState> {
     }
     let k = mkt_state_key(mkt_idx);
     let mut b = [0u8; MARKET_STATE_BYTES];
-    if storage::get_into(k.as_slice(), &mut b)? < MARKET_STATE_BYTES {
+    let n = storage::get_into(k.as_slice(), &mut b)?;
+    if n < LEGACY_MARKET_STATE_BYTES {
         return None;
     }
     if b[2] == MKT_NONE {
@@ -773,6 +807,24 @@ fn load_market(mkt_idx: u16) -> Option<MarketState> {
     event_id.copy_from_slice(&b[8..40]);
     let mut oracle_addr = [0u8; 20];
     oracle_addr.copy_from_slice(&b[40..60]);
+    let mut shock_source_addr = [0u8; 20];
+    if n >= 220 {
+        shock_source_addr.copy_from_slice(&b[200..220]);
+    }
+    let shock_match_id = if n >= 232 {
+        u64::from_be_bytes([
+            b[224], b[225], b[226], b[227], b[228], b[229], b[230], b[231],
+        ])
+    } else {
+        0
+    };
+    let last_swept_shock_block = if n >= 240 {
+        u64::from_be_bytes([
+            b[232], b[233], b[234], b[235], b[236], b[237], b[238], b[239],
+        ])
+    } else {
+        0
+    };
     Some(MarketState {
         market_idx: u16::from_be_bytes([b[0], b[1]]),
         status: b[2],
@@ -834,6 +886,9 @@ fn load_market(mkt_idx: u16) -> Option<MarketState> {
         void_settle_price_bps: u64::from_be_bytes([
             b[192], b[193], b[194], b[195], b[196], b[197], b[198], b[199],
         ]),
+        shock_source_addr,
+        shock_match_id,
+        last_swept_shock_block,
     })
 }
 
@@ -943,6 +998,7 @@ fn store_order(ord: &BetOrder) {
     b[72..80].copy_from_slice(&ord.block_number.to_be_bytes());
     b[80..88].copy_from_slice(&ord.prev_order_id.to_be_bytes());
     b[88..96].copy_from_slice(&ord.next_order_id.to_be_bytes());
+    b[96] = ord.flags;
     storage::set(k.as_slice(), &b);
 }
 
@@ -962,6 +1018,7 @@ fn load_order(order_id: u64) -> Option<BetOrder> {
         market_idx: u16::from_be_bytes([b[8], b[9]]),
         side: b[10],
         status: b[11],
+        flags: b[96],
         trader,
         price_bps: u64::from_be_bytes([b[32], b[33], b[34], b[35], b[36], b[37], b[38], b[39]]),
         orig_qty: u64::from_be_bytes([b[40], b[41], b[42], b[43], b[44], b[45], b[46], b[47]]),
@@ -1103,6 +1160,143 @@ fn query_oracle_verification(
     })
 }
 
+fn query_oracle_shock_block(oracle_addr: &[u8; 20], event_id: &[u8; 32]) -> u64 {
+    let cd = CallEncoder::<64>::new(const { selector("getEventShockBlock(bytes32)") })
+        .push_bytes32(event_id);
+    call::call_u64(oracle_addr, cd.as_slice()).unwrap_or(0)
+}
+
+/// Queries `(last_shock_block, shock_kind, is_danger_state)` from an attached `HFS_TYPE_LEXI_WORLD_CUP` match engine.
+fn query_lwc_shock_state(shock_source_addr: &[u8; 20], match_id: u64) -> (u64, u8, bool) {
+    if *shock_source_addr == [0u8; 20] || match_id == 0 {
+        return (0, 0, false);
+    }
+    let cd = CallEncoder::<64>::new(const { selector("getMatchShockState(uint64)") })
+        .push_u64(match_id);
+    let Ok(raw) = call::call_raw(shock_source_addr, cd.as_slice()) else {
+        return (0, 0, false);
+    };
+    if raw.len() < 32 {
+        return (0, 0, false);
+    }
+    let stored_mid = u64::from_be_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    if stored_mid != match_id {
+        return (0, 0, false);
+    }
+    let last_shock_blk = u64::from_be_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    let shock_kind = raw[24];
+    let is_danger = raw[25] != 0;
+    (last_shock_blk, shock_kind, is_danger)
+}
+
+const KEY_GLOBAL_CB: &[u8] = b"bx:cb_global";
+
+fn mkt_cb_key(event_id: &[u8; 32]) -> KeyBuilder<40> {
+    KeyBuilder::<40>::new().push(b"bx:cb:").push(event_id)
+}
+
+fn load_global_cb() -> CircuitBreakerState {
+    CircuitBreakerState::load_or_default(KEY_GLOBAL_CB, CircuitBreakerState::default_global_guard())
+}
+
+fn load_mkt_cb(mkt: &MarketState) -> CircuitBreakerState {
+    let mut cb = CircuitBreakerState::load_or_default(
+        mkt_cb_key(&mkt.event_id).as_slice(),
+        CircuitBreakerState::default_betting(),
+    );
+    if cb.reference_price == 0 {
+        cb.reference_price = if mkt.last_clearing_price_bps > 0 {
+            mkt.last_clearing_price_bps
+        } else {
+            mkt.oracle_prob_bps
+        };
+    }
+    cb
+}
+
+fn save_mkt_cb(event_id: &[u8; 32], cb: &CircuitBreakerState) {
+    cb.save(mkt_cb_key(event_id).as_slice());
+}
+
+fn ensure_bx_governance() -> Result<[u8; 20], i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-10);
+    }
+    let caller = context::msg_sender();
+    let admin = storage::get_address(KEY_ADMIN).unwrap_or([0u8; 20]);
+    if admin != [0u8; 20] && caller == admin {
+        return Ok(caller);
+    }
+    let registry = storage::get_address(KEY_REGISTRY).ok_or(-10)?;
+    require_valid_identity(&registry, &caller)?;
+    if admin == [0u8; 20] {
+        storage::set_address(KEY_ADMIN, &caller);
+        return Ok(caller);
+    }
+    Err(-12)
+}
+
+/// Synchronizes live `LexiWorldCup` (`Goal` / `Red Card` / `Penalty`) and `EventOracle` shock state
+/// into the market's shared `CircuitBreakerState`:
+/// 1. Sweeps & refunds 100% `PUSD` of pre-shock non-`keepInPlay` quotes (`ord.block_number < shock_blk`).
+/// 2. Trips the market's `CircuitBreakerState` for `cooldown_blocks` anchored to `shock_blk` (and holds
+///    suspension while an active Penalty Kick `lwc_danger` is in progress).
+fn sync_market_circuit_breaker(
+    mkt: &mut MarketState,
+    current_block: u64,
+) -> Result<(CircuitBreakerState, bool), i32> {
+    let global_cb = load_global_cb();
+    let mut mkt_cb = load_mkt_cb(mkt);
+
+    let ora_shock = query_oracle_shock_block(&mkt.oracle_addr, &mkt.event_id);
+    let (lwc_shock, lwc_kind, lwc_danger) =
+        query_lwc_shock_state(&mkt.shock_source_addr, mkt.shock_match_id);
+    let shock_blk = ora_shock.max(lwc_shock);
+
+    if shock_blk > mkt.last_swept_shock_block || shock_blk > mkt_cb.last_external_shock_block {
+        let mut swept_orders = 0u64;
+        if shock_blk > mkt.last_swept_shock_block {
+            let (so, _sf) = sweep_preshock_non_persistent_orders(mkt, shock_blk)?;
+            swept_orders = so;
+        }
+        if mkt_cb.enabled && shock_blk > mkt_cb.last_external_shock_block {
+            let reason = reason_from_soccer_shock_kind(
+                if lwc_shock >= ora_shock { lwc_kind } else { 0 },
+                lwc_danger,
+            );
+            let ref_px = mkt_cb.reference_price;
+            mkt_cb.last_external_shock_block = shock_blk;
+            mkt_cb.trip_auto(
+                mkt.event_id,
+                shock_blk,
+                reason,
+                ref_px,
+                mkt.oracle_prob_bps,
+                swept_orders,
+                0,
+            );
+            mkt_cb.reference_price = mkt.oracle_prob_bps;
+            save_mkt_cb(&mkt.event_id, &mkt_cb);
+        }
+    }
+
+    if lwc_danger && mkt_cb.enabled {
+        let min_until = current_block.saturating_add(1);
+        if mkt_cb.halt_until_block < min_until {
+            mkt_cb.halt_until_block = min_until;
+            mkt_cb.last_reason = CB_REASON_MATCH_PENALTY;
+            save_mkt_cb(&mkt.event_id, &mkt_cb);
+        }
+    }
+
+    let halted = global_cb.is_halted(current_block) || mkt_cb.is_halted(current_block) || lwc_danger;
+    Ok((mkt_cb, halted))
+}
+
 fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 0 {
         return Err(-11);
@@ -1128,6 +1322,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     storage::set_address(KEY_QUOTE_LEDGER, &quote_ledger);
     storage::set_address(KEY_ESCROW_ID, &escrow_identity);
     storage::set_u64(KEY_INIT, 1);
+    CircuitBreakerState::default_global_guard().save(KEY_GLOBAL_CB);
 
     let mut ev = [0u8; 40];
     ev[0..20].copy_from_slice(&quote_ledger);
@@ -1168,10 +1363,13 @@ fn handle_claim_demo_bankroll(_args: &CalldataReader) -> Result<(), i32> {
 /// 1. `HfsRegistry` canonical `HFS_TYPE_EVENT_ORACLE` WASM `code_hash` verification, AND
 /// 2. Live on-chain `EventOracle` BFT quorum (`>= 3` bonded Identity reporters, `quorum_m * 2 > N`,
 ///    `total_bonded_units >= MIN_REQUIRED_TOTAL_BOND`, active status, valid initial probability).
-fn handle_list_event_market(args: &CalldataReader) -> Result<(), i32> {
+fn list_event_market_internal(
+    event_id: [u8; 32],
+    oracle_addr: [u8; 20],
+    shock_source_addr: [u8; 20],
+    shock_match_id: u64,
+) -> Result<(), i32> {
     let (_registry, _caller) = ensure_initialized_and_valid_caller()?;
-    let event_id = args.bytes32(0).ok_or(-3)?;
-    let oracle_addr = args.address(1).ok_or(-3)?;
     if event_id == [0u8; 32] || oracle_addr == [0u8; 20] {
         return Err(ERR_INSECURE_EVENT_ORACLE);
     }
@@ -1186,6 +1384,9 @@ fn handle_list_event_market(args: &CalldataReader) -> Result<(), i32> {
 
     let hfs_reg = storage::get_address(KEY_HFS_REGISTRY).ok_or(-10)?;
     require_approved_hfs_code_hash(&hfs_reg, &HFS_TYPE_EVENT_ORACLE, &oracle_addr)?;
+    if shock_source_addr != [0u8; 20] {
+        require_approved_hfs_code_hash(&hfs_reg, &HFS_TYPE_LEXI_WORLD_CUP, &shock_source_addr)?;
+    }
 
     let ver = query_oracle_verification(&oracle_addr, &event_id)?;
     if !ver.exists
@@ -1198,6 +1399,12 @@ fn handle_list_event_market(args: &CalldataReader) -> Result<(), i32> {
     {
         return Err(ERR_INSECURE_EVENT_ORACLE);
     }
+
+    let init_swept = if shock_source_addr != [0u8; 20] && shock_match_id > 0 {
+        query_lwc_shock_state(&shock_source_addr, shock_match_id).0
+    } else {
+        query_oracle_shock_block(&oracle_addr, &event_id)
+    };
 
     let mkt_idx = (mkt_cnt + 1) as u16;
     let mkt = MarketState {
@@ -1212,9 +1419,16 @@ fn handle_list_event_market(args: &CalldataReader) -> Result<(), i32> {
         oracle_prob_seq: ver.prob_seq,
         last_clearing_price_bps: ver.current_prob_bps,
         void_settle_price_bps: ver.current_prob_bps,
+        shock_source_addr,
+        shock_match_id,
+        last_swept_shock_block: init_swept,
         ..MarketState::default()
     };
     store_market(&mkt);
+    let mut init_cb = CircuitBreakerState::default_betting();
+    init_cb.reference_price = ver.current_prob_bps;
+    init_cb.last_external_shock_block = init_swept;
+    save_mkt_cb(&event_id, &init_cb);
     storage::set_u64(event_to_mkt_key(&event_id).as_slice(), mkt_idx as u64);
     storage::set_u64(KEY_MARKET_COUNT, mkt_idx as u64);
 
@@ -1225,6 +1439,46 @@ fn handle_list_event_market(args: &CalldataReader) -> Result<(), i32> {
     events::emit(&[EV_MARKET_LISTED, event_id, addr_topic(&oracle_addr)], &ev);
 
     ret::write_u64_word(mkt_idx as u64);
+    Ok(())
+}
+
+fn handle_list_event_market(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let oracle_addr = args.address(1).ok_or(-3)?;
+    list_event_market_internal(event_id, oracle_addr, [0u8; 20], 0)
+}
+
+fn handle_list_event_market_with_source(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let oracle_addr = args.address(1).ok_or(-3)?;
+    let shock_source_addr = args.address(2).ok_or(-3)?;
+    let shock_match_id = args.u64(3).ok_or(-3)?;
+    list_event_market_internal(event_id, oracle_addr, shock_source_addr, shock_match_id)
+}
+
+fn handle_set_market_shock_source(args: &CalldataReader) -> Result<(), i32> {
+    let (_registry, _caller) = ensure_initialized_and_valid_caller()?;
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let shock_source_addr = args.address(1).ok_or(-3)?;
+    let shock_match_id = args.u64(2).ok_or(-3)?;
+    if shock_source_addr != [0u8; 20] {
+        let hfs_reg = storage::get_address(KEY_HFS_REGISTRY).ok_or(-10)?;
+        require_approved_hfs_code_hash(&hfs_reg, &HFS_TYPE_LEXI_WORLD_CUP, &shock_source_addr)?;
+    }
+    let mut mkt = load_market_by_event(&event_id).ok_or(ERR_MARKET_NOT_FOUND)?;
+    if mkt.status != MKT_ACTIVE {
+        return Err(ERR_MARKET_CLOSED_FOR_TRADING);
+    }
+    mkt.shock_source_addr = shock_source_addr;
+    mkt.shock_match_id = shock_match_id;
+    if shock_source_addr != [0u8; 20] && shock_match_id > 0 {
+        let cur_shk = query_lwc_shock_state(&shock_source_addr, shock_match_id).0;
+        if cur_shk > mkt.last_swept_shock_block {
+            mkt.last_swept_shock_block = cur_shk;
+        }
+    }
+    store_market(&mkt);
+    ret::write_bool(true);
     Ok(())
 }
 
@@ -1275,6 +1529,7 @@ fn place_order_core(
     price_bps: u64,
     lots: u64,
     close_only: bool,
+    flags: u8,
 ) -> Result<u64, i32> {
     let (_registry, caller) = ensure_initialized_and_valid_caller()?;
     if !(PRICE_MIN_BPS..=PRICE_MAX_BPS).contains(&price_bps) || lots == 0 {
@@ -1301,6 +1556,13 @@ fn place_order_core(
         mkt.void_settle_price_bps = ver.current_prob_bps;
     }
     mkt.oracle_prob_seq = ver.prob_seq;
+
+    let current_block = context::block_number();
+    let (_mkt_cb, cb_halted) = sync_market_circuit_breaker(&mut mkt, current_block)?;
+    if cb_halted {
+        store_market(&mkt);
+        return Err(ERR_CIRCUIT_BREAKER_ACTIVE);
+    }
 
     if (mkt.pending_count as usize) >= MAX_PENDING_PER_MARKET {
         return Err(ERR_ORDERBOOK_FULL);
@@ -1378,6 +1640,7 @@ fn place_order_core(
         trader: caller,
         side,
         status: STATUS_PENDING,
+        flags: flags & ORDER_FLAG_KEEP_IN_PLAY,
         price_bps,
         orig_qty: lots,
         rem_qty: lots,
@@ -1405,6 +1668,7 @@ fn place_order_core(
 
     let mut ev = [0u8; 40];
     ev[0] = side;
+    ev[1] = ord.flags;
     ev[8..16].copy_from_slice(&price_bps.to_be_bytes());
     ev[16..24].copy_from_slice(&lots.to_be_bytes());
     ev[24..32].copy_from_slice(&close_qty.to_be_bytes());
@@ -1428,7 +1692,7 @@ fn handle_place_bid_by_return(args: &CalldataReader) -> Result<(), i32> {
     let min_net_return_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
     let price_bps = bid_price_from_min_return_bps(min_net_return_bps).ok_or(ERR_INVALID_DEX_ORDER)?;
-    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, false)?;
+    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, false, 0)?;
     Ok(())
 }
 
@@ -1437,7 +1701,29 @@ fn handle_place_ask_by_return(args: &CalldataReader) -> Result<(), i32> {
     let max_net_return_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
     let price_bps = ask_price_from_max_return_bps(max_net_return_bps).ok_or(ERR_INVALID_DEX_ORDER)?;
-    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, false)?;
+    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, false, 0)?;
+    Ok(())
+}
+
+fn handle_place_bid_by_return_with_flags(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let min_net_return_bps = args.u64(1).ok_or(-3)?;
+    let lots = args.u64(2).ok_or(-3)?;
+    let keep_in_play = args.bool(3).ok_or(-3)?;
+    let flags = if keep_in_play { ORDER_FLAG_KEEP_IN_PLAY } else { 0 };
+    let price_bps = bid_price_from_min_return_bps(min_net_return_bps).ok_or(ERR_INVALID_DEX_ORDER)?;
+    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, false, flags)?;
+    Ok(())
+}
+
+fn handle_place_ask_by_return_with_flags(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let max_net_return_bps = args.u64(1).ok_or(-3)?;
+    let lots = args.u64(2).ok_or(-3)?;
+    let keep_in_play = args.bool(3).ok_or(-3)?;
+    let flags = if keep_in_play { ORDER_FLAG_KEEP_IN_PLAY } else { 0 };
+    let price_bps = ask_price_from_max_return_bps(max_net_return_bps).ok_or(ERR_INVALID_DEX_ORDER)?;
+    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, false, flags)?;
     Ok(())
 }
 
@@ -1445,7 +1731,7 @@ fn handle_place_bid(args: &CalldataReader) -> Result<(), i32> {
     let event_id = args.bytes32(0).ok_or(-3)?;
     let price_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
-    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, false)?;
+    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, false, 0)?;
     Ok(())
 }
 
@@ -1453,7 +1739,27 @@ fn handle_place_ask(args: &CalldataReader) -> Result<(), i32> {
     let event_id = args.bytes32(0).ok_or(-3)?;
     let price_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
-    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, false)?;
+    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, false, 0)?;
+    Ok(())
+}
+
+fn handle_place_bid_with_flags(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let price_bps = args.u64(1).ok_or(-3)?;
+    let lots = args.u64(2).ok_or(-3)?;
+    let keep_in_play = args.bool(3).ok_or(-3)?;
+    let flags = if keep_in_play { ORDER_FLAG_KEEP_IN_PLAY } else { 0 };
+    let _ = place_order_core(&event_id, SIDE_BID, price_bps, lots, false, flags)?;
+    Ok(())
+}
+
+fn handle_place_ask_with_flags(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let price_bps = args.u64(1).ok_or(-3)?;
+    let lots = args.u64(2).ok_or(-3)?;
+    let keep_in_play = args.bool(3).ok_or(-3)?;
+    let flags = if keep_in_play { ORDER_FLAG_KEEP_IN_PLAY } else { 0 };
+    let _ = place_order_core(&event_id, SIDE_ASK, price_bps, lots, false, flags)?;
     Ok(())
 }
 
@@ -1462,7 +1768,7 @@ fn handle_sell_bought_wager(args: &CalldataReader) -> Result<(), i32> {
     let event_id = args.bytes32(0).ok_or(-3)?;
     let min_sale_price_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
-    let _ = place_order_core(&event_id, SIDE_ASK, min_sale_price_bps, lots, true)?;
+    let _ = place_order_core(&event_id, SIDE_ASK, min_sale_price_bps, lots, true, 0)?;
     Ok(())
 }
 
@@ -1471,7 +1777,7 @@ fn handle_close_short_liability(args: &CalldataReader) -> Result<(), i32> {
     let event_id = args.bytes32(0).ok_or(-3)?;
     let max_buyback_price_bps = args.u64(1).ok_or(-3)?;
     let lots = args.u64(2).ok_or(-3)?;
-    let _ = place_order_core(&event_id, SIDE_BID, max_buyback_price_bps, lots, true)?;
+    let _ = place_order_core(&event_id, SIDE_BID, max_buyback_price_bps, lots, true, 0)?;
     Ok(())
 }
 
@@ -1590,7 +1896,10 @@ fn handle_cancel_order(args: &CalldataReader) -> Result<(), i32> {
     let current_block = context::block_number();
     if pre_ord.block_number < current_block {
         let mut pre_mkt = load_market(pre_ord.market_idx).ok_or(ERR_MARKET_NOT_FOUND)?;
-        if pre_mkt.status == MKT_ACTIVE {
+        if pre_mkt.status == MKT_ACTIVE
+            && !load_global_cb().is_halted(current_block)
+            && !load_mkt_cb(&pre_mkt).is_halted(current_block)
+        {
             settle_market_prior_cohorts(&mut pre_mkt, current_block)?;
         }
     }
@@ -1847,6 +2156,132 @@ fn commit_filled_prefix_to_tree(
     }
 }
 
+/// Sweeps and refunds all non-persistent (`(ord.flags & ORDER_FLAG_KEEP_IN_PLAY) == 0`) active resting
+/// and pre-shock pending Maker quotes placed strictly before `shock_blk` (`ord.block_number < shock_blk`),
+/// preventing mempool VRF-share / stadium-latency Takers in cohort `shock_blk` from sniping pre-goal quotes.
+fn sweep_preshock_non_persistent_orders(
+    mkt: &mut MarketState,
+    shock_blk: u64,
+) -> Result<(u64, u64), i32> {
+    let quote_ledger = storage::get_address(KEY_QUOTE_LEDGER).ok_or(-10)?;
+    let escrow_id = storage::get_address(KEY_ESCROW_ID).ok_or(-10)?;
+    let mut swept_orders = 0u64;
+    let mut swept_fiat = 0u64;
+
+    // 1. Sweep resting Bids & Asks placed at `block_number < shock_blk` without `ORDER_FLAG_KEEP_IN_PLAY`
+    for is_bid in [true, false] {
+        let tree = load_tree(mkt.market_idx, is_bid);
+        let mut cancel_oids = [0u64; MAX_ACTIVE_ORDERS_PER_SIDE];
+        let mut cancel_cnt = 0usize;
+
+        let mut lvl_idx = tree.best_head;
+        let mut lvl_guard = 0usize;
+        while lvl_idx != NONE_LVL && lvl_guard < MAX_PRICE_LEVELS {
+            let lvl = tree.node(lvl_idx);
+            let mut oid = lvl.head_order_id;
+            let mut ord_guard = 0usize;
+            while oid != NONE_ORD
+                && cancel_cnt < MAX_ACTIVE_ORDERS_PER_SIDE
+                && ord_guard < MAX_ACTIVE_ORDERS_PER_SIDE
+            {
+                let Some(ord) = load_order(oid) else {
+                    break;
+                };
+                if ord.block_number < shock_blk && (ord.flags & ORDER_FLAG_KEEP_IN_PLAY) == 0 {
+                    cancel_oids[cancel_cnt] = oid;
+                    cancel_cnt += 1;
+                }
+                oid = ord.next_order_id;
+                ord_guard += 1;
+            }
+            lvl_idx = lvl.next_worse;
+            lvl_guard += 1;
+        }
+
+        let mut k = 0usize;
+        while k < cancel_cnt {
+            if let Some(mut ord) = load_order(cancel_oids[k]) {
+                if ord.status == STATUS_ACTIVE && ord.rem_qty > 0 {
+                    let trader = ord.trader;
+                    let (ref_lots, ref_fiat) =
+                        unlink_and_refund_single_order(mkt, &mut ord, &quote_ledger, &escrow_id)?;
+                    swept_orders += 1;
+                    swept_fiat = swept_fiat.saturating_add(ref_fiat);
+                    let mut ev = [0u8; 16];
+                    ev[0..8].copy_from_slice(&ref_lots.to_be_bytes());
+                    ev[8..16].copy_from_slice(&ref_fiat.to_be_bytes());
+                    events::emit(
+                        &[
+                            EV_BET_ORDER_CANCELLED,
+                            mkt.event_id,
+                            u64_topic(cancel_oids[k]),
+                            addr_topic(&trader),
+                        ],
+                        &ev,
+                    );
+                }
+            }
+            k += 1;
+        }
+    }
+
+    // 2. Also sweep any pre-shock pending orders (`ord.block_number < shock_blk`) without `keepInPlay`
+    let mut pend_oids = [0u64; MAX_PENDING_PER_MARKET];
+    let mut pend_cnt = 0usize;
+    let mut p_cur = mkt.pending_head;
+    let mut p_guard = 0usize;
+    while p_cur != NONE_ORD && pend_cnt < MAX_PENDING_PER_MARKET && p_guard < MAX_PENDING_PER_MARKET {
+        let Some(ord) = load_order(p_cur) else {
+            break;
+        };
+        if ord.block_number >= shock_blk {
+            break;
+        }
+        if (ord.flags & ORDER_FLAG_KEEP_IN_PLAY) == 0 {
+            pend_oids[pend_cnt] = p_cur;
+            pend_cnt += 1;
+        }
+        p_cur = ord.next_order_id;
+        p_guard += 1;
+    }
+
+    let mut p = 0usize;
+    while p < pend_cnt {
+        if let Some(mut ord) = load_order(pend_oids[p]) {
+            if ord.status == STATUS_PENDING && ord.rem_qty > 0 {
+                let trader = ord.trader;
+                let (ref_lots, ref_fiat) =
+                    unlink_and_refund_single_order(mkt, &mut ord, &quote_ledger, &escrow_id)?;
+                swept_orders += 1;
+                swept_fiat = swept_fiat.saturating_add(ref_fiat);
+                let mut ev = [0u8; 16];
+                ev[0..8].copy_from_slice(&ref_lots.to_be_bytes());
+                ev[8..16].copy_from_slice(&ref_fiat.to_be_bytes());
+                events::emit(
+                    &[
+                        EV_BET_ORDER_CANCELLED,
+                        mkt.event_id,
+                        u64_topic(pend_oids[p]),
+                        addr_topic(&trader),
+                    ],
+                    &ev,
+                );
+            }
+        }
+        p += 1;
+    }
+
+    mkt.last_swept_shock_block = shock_blk;
+    if swept_orders > 0 {
+        let mut sev = [0u8; 24];
+        sev[0..8].copy_from_slice(&shock_blk.to_be_bytes());
+        sev[8..16].copy_from_slice(&swept_orders.to_be_bytes());
+        sev[16..24].copy_from_slice(&swept_fiat.to_be_bytes());
+        events::emit(&[EV_BET_SHOCK_SWEEP, mkt.event_id], &sev);
+    }
+    Ok((swept_orders, swept_fiat))
+}
+
 fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Result<u64, i32> {
     if mkt.status != MKT_ACTIVE {
         return Ok(0);
@@ -1863,6 +2298,13 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
     }
     mkt.oracle_prob_seq = ver.prob_seq;
 
+    // Synchronize Goal / Red Card / Penalty / Oracle shock state & sweep pre-shock `!keepInPlay` orders FIRST!
+    let (mut mkt_cb, cb_halted) = sync_market_circuit_breaker(mkt, current_block)?;
+    if cb_halted {
+        store_market(mkt);
+        return Ok(0);
+    }
+
     if mkt.settled_cohort_set == 1 && mkt.settled_cohort_block == current_block {
         store_market(mkt);
         return Ok(0);
@@ -1878,6 +2320,8 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
 
     let mut bid_tree = load_tree(mkt.market_idx, true);
     let mut ask_tree = load_tree(mkt.market_idx, false);
+    let mut ingested_ids = [0u64; MAX_PENDING_PER_MARKET];
+    let mut ingested_len = 0usize;
     let mut ingested_count = 0u64;
     let mut guard = 0usize;
 
@@ -1914,6 +2358,10 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
                 let lvl_idx = ask_tree.find_or_insert(ord.price_bps)?;
                 append_order_to_level(&mut ask_tree, lvl_idx, &mut ord);
                 mkt.active_asks += 1;
+            }
+            if ingested_len < MAX_PENDING_PER_MARKET {
+                ingested_ids[ingested_len] = ord.order_id;
+                ingested_len += 1;
             }
             ingested_count += 1;
         }
@@ -2061,6 +2509,55 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
 
     let quote_ledger = storage::get_address(KEY_QUOTE_LEDGER).ok_or(-10)?;
     let escrow_id = storage::get_address(KEY_ESCROW_ID).ok_or(-10)?;
+
+    // Shared LULD Crash / Spike Circuit Breaker check before executing fills!
+    if let Some((reason, _lower_px, _upper_px)) = mkt_cb.check_price_band(clearing_price) {
+        // Persist ingested trees first so `unlink_and_refund_single_order` unlinks cleanly in reverse
+        store_tree(mkt.market_idx, true, &bid_tree);
+        store_tree(mkt.market_idx, false, &ask_tree);
+
+        let mut swept_cnt = 0u64;
+        let mut r = ingested_len;
+        while r > 0 {
+            r -= 1;
+            let oid = ingested_ids[r];
+            if let Some(mut ord) = load_order(oid) {
+                if ord.status == STATUS_ACTIVE && ord.rem_qty > 0 {
+                    let trader = ord.trader;
+                    let (ref_lots, ref_fiat) =
+                        unlink_and_refund_single_order(mkt, &mut ord, &quote_ledger, &escrow_id)?;
+                    swept_cnt += 1;
+                    let mut ev = [0u8; 16];
+                    ev[0..8].copy_from_slice(&ref_lots.to_be_bytes());
+                    ev[8..16].copy_from_slice(&ref_fiat.to_be_bytes());
+                    events::emit(
+                        &[
+                            EV_BET_ORDER_CANCELLED,
+                            mkt.event_id,
+                            u64_topic(oid),
+                            addr_topic(&trader),
+                        ],
+                        &ev,
+                    );
+                }
+            }
+        }
+
+        let ref_px = mkt_cb.reference_price;
+        mkt_cb.trip_auto(
+            mkt.event_id,
+            current_block,
+            reason,
+            ref_px,
+            clearing_price,
+            swept_cnt,
+            0,
+        );
+        save_mkt_cb(&mkt.event_id, &mkt_cb);
+        mkt.last_match_block = current_block;
+        store_market(mkt);
+        return Ok(0);
+    }
 
     let matched_vol = with_match_scratch(|ms| -> Result<u64, i32> {
         let b_orders = &mut ms.b_orders;
@@ -2301,6 +2798,9 @@ fn settle_market_prior_cohorts(mkt: &mut MarketState, current_block: u64) -> Res
     store_tree(mkt.market_idx, false, &ask_tree);
     store_market(mkt);
 
+    mkt_cb.update_reference(clearing_price);
+    save_mkt_cb(&mkt.event_id, &mkt_cb);
+
     let net_ret = net_return_bps_from_price(clearing_price);
     let mut ev = [0u8; 40];
     ev[0..8].copy_from_slice(&current_block.to_be_bytes());
@@ -2539,6 +3039,44 @@ fn handle_claim_payout(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn live_projected_mkt_cb(mkt: &MarketState, current_block: u64) -> (CircuitBreakerState, bool) {
+    let global_cb = load_global_cb();
+    let mut mkt_cb = load_mkt_cb(mkt);
+    let ora_shock = query_oracle_shock_block(&mkt.oracle_addr, &mkt.event_id);
+    let (lwc_shock, lwc_kind, lwc_danger) =
+        query_lwc_shock_state(&mkt.shock_source_addr, mkt.shock_match_id);
+    let shock_blk = ora_shock.max(lwc_shock);
+
+    if mkt_cb.enabled && shock_blk > mkt_cb.last_external_shock_block {
+        let dur = (mkt_cb.cooldown_blocks.max(1)) as u64;
+        let until = shock_blk.saturating_add(dur);
+        if until > mkt_cb.halt_until_block {
+            mkt_cb.halt_until_block = until;
+        }
+        mkt_cb.last_reason = reason_from_soccer_shock_kind(
+            if lwc_shock >= ora_shock { lwc_kind } else { 0 },
+            lwc_danger,
+        );
+        mkt_cb.last_trip_block = shock_blk;
+        mkt_cb.last_external_shock_block = shock_blk;
+    }
+    if lwc_danger && mkt_cb.enabled {
+        let min_until = current_block.saturating_add(1);
+        if mkt_cb.halt_until_block < min_until {
+            mkt_cb.halt_until_block = min_until;
+        }
+        mkt_cb.last_reason = CB_REASON_MATCH_PENALTY;
+    }
+
+    let halted = global_cb.is_halted(current_block) || mkt_cb.is_halted(current_block) || lwc_danger;
+    if global_cb.is_halted(current_block) && !mkt_cb.is_halted(current_block) {
+        mkt_cb.last_reason = global_cb.last_reason;
+        mkt_cb.halt_until_block = global_cb.halt_until_block;
+        mkt_cb.manual_halt = global_cb.manual_halt;
+    }
+    (mkt_cb, halted)
+}
+
 fn encode_market_summary_row(mkt: &MarketState, out: &mut [u8]) -> usize {
     // Live-read oracle verification if active so UI always sees freshest probability!
     let (live_prob, live_seq, ora_status) =
@@ -2547,6 +3085,16 @@ fn encode_market_summary_row(mkt: &MarketState, out: &mut [u8]) -> usize {
         } else {
             (mkt.oracle_prob_bps, mkt.oracle_prob_seq, ORACLE_STATUS_ACTIVE)
         };
+
+    let current_block = context::block_number();
+    let (proj_cb, cb_halted) = if mkt.status == MKT_ACTIVE {
+        live_projected_mkt_cb(mkt, current_block)
+    } else {
+        (load_mkt_cb(mkt), false)
+    };
+    let flags_byte = u8::from(mkt.shock_source_addr != [0u8; 20])
+        | (if cb_halted { 0x02 } else { 0 })
+        | ((proj_cb.last_reason & 0x0f) << 4);
 
     let bid_tree = load_tree(mkt.market_idx, true);
     let ask_tree = load_tree(mkt.market_idx, false);
@@ -2568,10 +3116,10 @@ fn encode_market_summary_row(mkt: &MarketState, out: &mut [u8]) -> usize {
     out[4] = mkt.oracle_reporter_count;
     out[5] = mkt.oracle_quorum_m;
     out[6] = ora_status;
-    out[7] = 0;
+    out[7] = flags_byte;
     out[8..40].copy_from_slice(&mkt.event_id);
     out[40..60].copy_from_slice(&mkt.oracle_addr);
-    out[60..64].copy_from_slice(&[0, 0, 0, 0]);
+    out[60..64].copy_from_slice(&(proj_cb.last_external_shock_block as u32).to_be_bytes());
     out[64..72].copy_from_slice(&live_prob.to_be_bytes());
     out[72..80].copy_from_slice(&net_return_bps_from_price(live_prob).to_be_bytes());
     out[80..88].copy_from_slice(&live_seq.to_be_bytes());
@@ -2667,7 +3215,7 @@ fn handle_get_market_snapshot(args: &CalldataReader) -> Result<(), i32> {
             out[pos..pos + 8].copy_from_slice(&ord.order_id.to_be_bytes());
             out[pos + 8..pos + 28].copy_from_slice(&ord.trader);
             out[pos + 28] = ord.side;
-            out[pos + 29..pos + 32].copy_from_slice(&[0, 0, 0]);
+            out[pos + 29..pos + 32].copy_from_slice(&[ord.flags, 0, 0]);
             out[pos + 32..pos + 40].copy_from_slice(&ord.price_bps.to_be_bytes());
             out[pos + 40..pos + 48].copy_from_slice(&ord.rem_qty.to_be_bytes());
             out[pos + 48..pos + 56].copy_from_slice(&ord.rem_close_qty.to_be_bytes());
@@ -2747,7 +3295,7 @@ fn handle_get_trader_portfolio(args: &CalldataReader) -> Result<(), i32> {
                     out[pos + 32..pos + 40].copy_from_slice(&ord.order_id.to_be_bytes());
                     out[pos + 40] = ord.side;
                     out[pos + 41] = ord.status;
-                    out[pos + 42..pos + 48].copy_from_slice(&[0; 6]);
+                    out[pos + 42..pos + 48].copy_from_slice(&[ord.flags, 0, 0, 0, 0, 0]);
                     out[pos + 48..pos + 56].copy_from_slice(&ord.price_bps.to_be_bytes());
                     out[pos + 56..pos + 64].copy_from_slice(&ord.orig_qty.to_be_bytes());
                     out[pos + 64..pos + 72].copy_from_slice(&ord.rem_qty.to_be_bytes());
@@ -2834,6 +3382,93 @@ fn handle_hfs_registry(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_get_market_circuit_breaker(args: &CalldataReader) -> Result<(), i32> {
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let current_block = context::block_number();
+    let Some(mkt) = load_market_by_event(&event_id) else {
+        let view = CircuitBreakerState::default_betting().encode_view_bytes(current_block);
+        ret::write_abi_bytes(&view);
+        return Ok(());
+    };
+    let (proj_cb, halted) = live_projected_mkt_cb(&mkt, current_block);
+    let mut view = proj_cb.encode_view_bytes(current_block);
+    view[0] = u8::from(halted && mkt.status == MKT_ACTIVE);
+    ret::write_abi_bytes(&view);
+    Ok(())
+}
+
+fn handle_get_global_circuit_breaker(_args: &CalldataReader) -> Result<(), i32> {
+    let cb = load_global_cb();
+    let view = cb.encode_view_bytes(context::block_number());
+    ret::write_abi_bytes(&view);
+    Ok(())
+}
+
+fn handle_configure_market_cb(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = ensure_bx_governance()?;
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let enabled = args.bool(1).ok_or(-3)?;
+    let max_drop_bps = args.u64(2).ok_or(-3)?.min(9_500) as u16;
+    let max_spike_bps = args.u64(3).ok_or(-3)?.min(50_000) as u16;
+    let cooldown_blocks = args.u64(4).ok_or(-3)?.clamp(1, 100_000) as u32;
+    let mkt = load_market_by_event(&event_id).ok_or(ERR_MARKET_NOT_FOUND)?;
+    let mut cb = load_mkt_cb(&mkt);
+    cb.configure(
+        event_id,
+        enabled,
+        max_drop_bps,
+        max_spike_bps,
+        cooldown_blocks,
+    );
+    save_mkt_cb(&event_id, &cb);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_trigger_market_cb(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = ensure_bx_governance()?;
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let cooldown_blocks = args.u64(1).ok_or(-3)?;
+    let reason = args.u64(2).unwrap_or(3) as u8;
+    let mkt = load_market_by_event(&event_id).ok_or(ERR_MARKET_NOT_FOUND)?;
+    let mut cb = load_mkt_cb(&mkt);
+    cb.trip_manual(event_id, context::block_number(), cooldown_blocks, reason);
+    save_mkt_cb(&event_id, &cb);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_resume_market_trading(args: &CalldataReader) -> Result<(), i32> {
+    let caller = ensure_bx_governance()?;
+    let event_id = args.bytes32(0).ok_or(-3)?;
+    let mkt = load_market_by_event(&event_id).ok_or(ERR_MARKET_NOT_FOUND)?;
+    let mut cb = load_mkt_cb(&mkt);
+    cb.resume(event_id, &caller, context::block_number());
+    save_mkt_cb(&event_id, &cb);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_trigger_global_cb(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = ensure_bx_governance()?;
+    let cooldown_blocks = args.u64(0).ok_or(-3)?;
+    let reason = args.u64(1).unwrap_or(3) as u8;
+    let mut cb = load_global_cb();
+    cb.trip_manual([0u8; 32], context::block_number(), cooldown_blocks, reason);
+    cb.save(KEY_GLOBAL_CB);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_resume_global_trading(_args: &CalldataReader) -> Result<(), i32> {
+    let caller = ensure_bx_governance()?;
+    let mut cb = load_global_cb();
+    cb.resume([0u8; 32], &caller, context::block_number());
+    cb.save(KEY_GLOBAL_CB);
+    ret::write_bool(true);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2855,6 +3490,8 @@ mod tests {
     const DAVE_SELLER2: [u8; 20] = [0xD1; 20];
 
     const ORACLE_CODE_HASH: [u8; 32] = [0x77; 32];
+    const LWC_CODE_HASH: [u8; 32] = [0x79; 32];
+    const MOCK_LWC_ADDR: [u8; 20] = [0x49; 20];
     const FAKE_CODE_HASH: [u8; 32] = [0x88; 32];
 
     fn mock_registry(cd: &[u8]) -> i32 {
@@ -2877,7 +3514,9 @@ mod tests {
             let mut ch = [0u8; 32];
             type_id.copy_from_slice(&cd[4..36]);
             ch.copy_from_slice(&cd[36..68]);
-            if type_id == HFS_TYPE_EVENT_ORACLE && ch == ORACLE_CODE_HASH {
+            if (type_id == HFS_TYPE_EVENT_ORACLE && ch == ORACLE_CODE_HASH)
+                || (type_id == HFS_TYPE_LEXI_WORLD_CUP && ch == LWC_CODE_HASH)
+            {
                 ret::write_u64_word(1);
             } else {
                 ret::write_u64_word(0);
@@ -3452,5 +4091,228 @@ mod tests {
         assert_eq!(load_position(1, &ALICE_BUYER).long_lots, 30);
         assert_eq!(load_position(1, &CAROL_BUYER2).long_lots, 20);
         assert_eq!(load_position(1, &BOB_SELLER).short_lots, 50);
+    }
+
+    fn mock_lwc_engine(cd: &[u8]) -> i32 {
+        if cd.len() >= 100
+            && cd[0..4] == selector("setShockState(uint64,uint64,uint64)")
+        {
+            let (_, r) = CalldataReader::parse(cd).unwrap();
+            let mid = r.u64(0).unwrap();
+            let shock_blk = r.u64(1).unwrap();
+            let kind_and_danger = r.u64(2).unwrap();
+            let shock_kind = ((kind_and_danger >> 8) & 0xff) as u8;
+            let danger = (kind_and_danger & 0xff) as u8;
+            let k = KeyBuilder::<24>::new().push(b"shk:").push_u64_be(mid);
+            let mut w = [0u8; 32];
+            w[0..8].copy_from_slice(&mid.to_be_bytes());
+            w[8..16].copy_from_slice(&shock_blk.to_be_bytes());
+            w[24] = if shock_kind == 0 { 1 } else { shock_kind };
+            w[25] = danger;
+            storage::set(k.as_slice(), &w);
+            ret::write_bool(true);
+            return 32;
+        }
+        if cd.len() >= 36 && cd[0..4] == selector("getMatchShockState(uint64)") {
+            let (_, r) = CalldataReader::parse(cd).unwrap();
+            let mid = r.u64(0).unwrap();
+            let k = KeyBuilder::<24>::new().push(b"shk:").push_u64_be(mid);
+            let mut w = [0u8; 32];
+            if storage::get_into(k.as_slice(), &mut w).unwrap_or(0) < 32 {
+                w[0..8].copy_from_slice(&mid.to_be_bytes());
+            }
+            ret::write_word(&w);
+            return 32;
+        }
+        -1
+    }
+
+    #[test]
+    fn test_material_shock_sweeps_default_makers_while_preserving_keep_in_play() {
+        setup_env();
+        mock::register_hps_with_code_hash(MOCK_LWC_ADDR, LWC_CODE_HASH, mock_lwc_engine);
+
+        let ev_id = keccak256(b"SLX_LWC_MKT_V1:BRA_ARG_HOME_WIN_90");
+        mock::transact_as(
+            ALICE_BUYER,
+            APPROVED_ORACLE,
+            CallEncoder::<256>::new(selector(
+                "setEvent(bytes32,uint64,uint64,uint64,uint64,uint64)",
+            ))
+            .push_bytes32(&ev_id)
+            .push_u64(ORACLE_STATUS_ACTIVE as u64)
+            .push_u64(5)
+            .push_u64(3)
+            .push_u64(5_500)
+            .push_u64(5_000_000)
+            .as_slice(),
+        )
+        .unwrap();
+
+        mock::set_block_number(100);
+        mock::transact_as(
+            ALICE_BUYER,
+            BX_ADDR,
+            CallEncoder::<160>::new(selector(
+                "listEventMarketWithSource(bytes32,address,address,uint64)",
+            ))
+            .push_bytes32(&ev_id)
+            .push_address(&APPROVED_ORACLE)
+            .push_address(&MOCK_LWC_ADDR)
+            .push_u64(77)
+            .as_slice(),
+        )
+        .unwrap();
+
+        let alice_bal_before = call_balance_of(&QUOTE_LEDGER, &ALICE_BUYER).unwrap();
+        // Block 100: Alice places default Bid (10 lots @ 5500, keepInPlay = false);
+        // Carol places persistent Bid (10 lots @ 5400, keepInPlay = true)
+        let r_alice = mock::transact_as(
+            ALICE_BUYER,
+            BX_ADDR,
+            CallEncoder::<128>::new(selector("placeBid(bytes32,uint64,uint64)"))
+                .push_bytes32(&ev_id)
+                .push_u64(5_500)
+                .push_u64(10)
+                .as_slice(),
+        )
+        .unwrap();
+        let alice_oid = u64::from_be_bytes(r_alice[24..32].try_into().unwrap());
+
+        mock::transact_as(
+            CAROL_BUYER2,
+            BX_ADDR,
+            CallEncoder::<160>::new(selector("placeBidWithFlags(bytes32,uint64,uint64,bool)"))
+                .push_bytes32(&ev_id)
+                .push_u64(5_400)
+                .push_u64(10)
+                .push_bool(true)
+                .as_slice(),
+        )
+        .unwrap();
+
+        // Block 101: Ingest both Makers onto active resting Bid tree
+        mock::set_block_number(101);
+        mock::transact_as(
+            ALICE_BUYER,
+            BX_ADDR,
+            CallEncoder::<64>::new(selector("matchMarket(bytes32)"))
+                .push_bytes32(&ev_id)
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(load_order(alice_oid).unwrap().status, STATUS_ACTIVE);
+
+        // Block 105: Bob submits Ask 20 lots @ 5400 earlier in Block 105, and in the same Block 105
+        // Argentina scores a Goal (`shock_blk = 105, shock_kind = 1` -> `CB_REASON_MATCH_GOAL = 4`)!
+        mock::set_block_number(105);
+        mock::transact_as(
+            BOB_SELLER,
+            BX_ADDR,
+            CallEncoder::<128>::new(selector("placeAsk(bytes32,uint64,uint64)"))
+                .push_bytes32(&ev_id)
+                .push_u64(5_400)
+                .push_u64(20)
+                .as_slice(),
+        )
+        .unwrap();
+        mock::transact_as(
+            ALICE_BUYER,
+            MOCK_LWC_ADDR,
+            CallEncoder::<128>::new(selector("setShockState(uint64,uint64,uint64)"))
+                .push_u64(77)
+                .push_u64(105)
+                .push_u64(1 << 8) // Goal (`shock_kind = 1`), danger = 0
+                .as_slice(),
+        )
+        .unwrap();
+
+        // Block 106 (within 2-block Goal Circuit-Breaker cooldown `[105..107)`):
+        // 1. New order placement is REJECTED with `ERR_CIRCUIT_BREAKER_ACTIVE`, while Alice's pre-goal
+        //    non-`keepInPlay` Bid is immediately swept & refunded 100%!
+        // 2. `matchMarket` freezes matching during the cooldown (`vol == 0`).
+        mock::set_block_number(106);
+        let halted_place = mock::transact_as(
+            BOB_SELLER,
+            BX_ADDR,
+            CallEncoder::<128>::new(selector("placeAsk(bytes32,uint64,uint64)"))
+                .push_bytes32(&ev_id)
+                .push_u64(5_400)
+                .push_u64(5)
+                .as_slice(),
+        );
+        assert_eq!(halted_place, Err(ERR_CIRCUIT_BREAKER_ACTIVE));
+
+        let m106 = mock::transact_as(
+            BOB_SELLER,
+            BX_ADDR,
+            CallEncoder::<64>::new(selector("matchMarket(bytes32)"))
+                .push_bytes32(&ev_id)
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(
+            u64::from_be_bytes(m106[24..32].try_into().unwrap()),
+            0,
+            "matching frozen while Goal circuit breaker is active!"
+        );
+        assert_eq!(load_order(alice_oid).unwrap().status, STATUS_CANCELLED);
+        assert_eq!(
+            call_balance_of(&QUOTE_LEDGER, &ALICE_BUYER).unwrap(),
+            alice_bal_before,
+            "Alice receives 100% of her escrowed PUSD back on Goal circuit-breaker trip!"
+        );
+
+        // Verify `getMarketCircuitBreaker` reports `is_halted = 1` & `reason = CB_REASON_MATCH_GOAL (4)`!
+        let cb_view = mock::transact_as(
+            ALICE_BUYER,
+            BX_ADDR,
+            CallEncoder::<64>::new(selector("getMarketCircuitBreaker(bytes32)"))
+                .push_bytes32(&ev_id)
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(cb_view[64], 1, "CB view is_halted must be 1 at block 106");
+        assert_eq!(cb_view[67], 4, "CB view reason must be CB_REASON_MATCH_GOAL (4)");
+
+        // Block 107 (cooldown expired): Circuit breaker automatically lifts; Carol's `keepInPlay=true`
+        // Bid clears 10 lots against Bob!
+        mock::set_block_number(107);
+        mock::transact_as(
+            BOB_SELLER,
+            BX_ADDR,
+            CallEncoder::<64>::new(selector("matchMarket(bytes32)"))
+                .push_bytes32(&ev_id)
+                .as_slice(),
+        )
+        .unwrap();
+
+        assert_eq!(load_position(1, &ALICE_BUYER).long_lots, 0);
+        assert_eq!(load_position(1, &CAROL_BUYER2).long_lots, 10);
+        assert_eq!(load_position(1, &BOB_SELLER).short_lots, 10);
+
+        // Block 110: Red Card dismissal (`shock_kind = 2` -> `CB_REASON_MATCH_RED_CARD = 5`) ALSO trips the Circuit Breaker,
+        // while Bob's remaining 10-lot resting Ask CAN still be cancelled freely during the suspension!
+        mock::set_block_number(110);
+        mock::transact_as(
+            ALICE_BUYER,
+            MOCK_LWC_ADDR,
+            CallEncoder::<128>::new(selector("setShockState(uint64,uint64,uint64)"))
+                .push_u64(77)
+                .push_u64(110)
+                .push_u64(2 << 8) // Red Card (`shock_kind = 2`)
+                .as_slice(),
+        )
+        .unwrap();
+        let cb_red = mock::transact_as(
+            ALICE_BUYER,
+            BX_ADDR,
+            CallEncoder::<64>::new(selector("getMarketCircuitBreaker(bytes32)"))
+                .push_bytes32(&ev_id)
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(cb_red[64], 1);
+        assert_eq!(cb_red[67], 5, "CB view reason must be CB_REASON_MATCH_RED_CARD (5)");
     }
 }

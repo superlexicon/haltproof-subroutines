@@ -8,6 +8,7 @@
 pub mod forecast_model;
 pub mod lsm_engine;
 pub mod pdfs_and_math;
+pub mod population;
 pub mod rosters_2026;
 pub mod rosters_groups_af;
 pub mod rosters_groups_gl;
@@ -26,7 +27,11 @@ use forecast_model::{compute_live_match_forecast, MatchForecastTick, MAX_FORECAS
 use lsm_engine::create_initial_match_state;
 use lsm_engine::{
     create_initial_match_state_with_dynamics, lsm_weights_v1_hash, step_match_window_60s,
-    MatchHighlightEvent, MatchState, MAX_MATCH_EVENTS, PHASE_FINISHED,
+    MatchHighlightEvent, MatchState, EVT_GOAL, EVT_PENALTY_GOAL, MAX_MATCH_EVENTS, PHASE_FINISHED,
+};
+use population::{
+    evolve_all_48_populations_for_new_season, load_nation_dyn_records, load_pop_meta,
+    nation_talent_dna, update_squad_stats_after_match,
 };
 use rosters_2026::{get_nation, NUM_TEAMS};
 use rosters_groups_af::SQUAD_SIZE;
@@ -111,6 +116,12 @@ fn key_match_forecast_tally(match_id: u64) -> KeyBuilder<24> {
         .push_u64_be(match_id % MATCH_RING_SLOTS)
 }
 
+fn key_match_shock(match_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new()
+        .push(b"lwc:sh:")
+        .push_u64_be(match_id % MATCH_RING_SLOTS)
+}
+
 fn key_fan_pending(fan: &[u8; 20]) -> KeyBuilder<32> {
     KeyBuilder::<32>::new().push(b"lwc:fp:").push(fan)
 }
@@ -133,6 +144,7 @@ hps_entry! {
     "submitMatchForecast(uint64,uint64)"                                               => handle_submit_match_forecast,
     "onVrfFulfilled(bytes32,bytes32,bytes32,uint64,uint64)"                            => handle_on_vrf_fulfilled,
     "getMatchState(uint64)"                                                            => handle_get_match_state,
+    "getMatchShockState(uint64)"                                                       => handle_get_match_shock_state,
     "getLiveMatchForecast(uint64)"                                                     => handle_get_live_match_forecast,
     "getMatchForecastHistory(uint64)"                                                  => handle_get_match_forecast_history,
     "getMatchForecastTally(uint64,address)"                                            => handle_get_match_forecast_tally,
@@ -141,6 +153,7 @@ hps_entry! {
     "getTournamentState()"                                                             => handle_get_tournament_state,
     "getNationDynamics()"                                                              => handle_get_nation_dynamics,
     "getNationRoster(uint64)"                                                          => handle_get_nation_roster,
+    "getPopulationMeta()"                                                              => handle_get_population_meta,
     "vrfBeacon()"                                                                      => handle_vrf_beacon,
     "lsmWeightsHash()"                                                                 => handle_lsm_weights_hash,
     "hfsType()"                                                                        => handle_hfs_type,
@@ -295,9 +308,12 @@ fn kickoff_current_tournament_fixture(tbuf: &mut TournamentBuf) -> Result<u64, i
 
 #[inline(never)]
 fn block_entropy_seed() -> [u8; 32] {
-    let mut seed_pre = [0u8; 28];
+    let mut seed_pre = [0u8; 64];
     seed_pre[0..20].copy_from_slice(&context::self_address());
-    seed_pre[20..28].copy_from_slice(&context::block_number().to_be_bytes());
+    seed_pre[20..40].copy_from_slice(&context::msg_sender());
+    seed_pre[40..48].copy_from_slice(&context::block_number().to_be_bytes());
+    seed_pre[48..56].copy_from_slice(&storage::get_u64(KEY_TOURN_SEQ).to_be_bytes());
+    seed_pre[56..64].copy_from_slice(&storage::get_u64(KEY_MATCH_SEQ).to_be_bytes());
     lwc_keccak256(&seed_pre)
 }
 
@@ -634,6 +650,40 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
     let live_fc = compute_live_match_forecast(&ms);
     append_forecast_history_tick(match_id, &live_fc.to_history_tick(tick_flags));
 
+    // Update bounded 32-byte `key_match_shock(match_id)` for zero-delay `betting-exchange` resting-maker protection!
+    {
+        let shk_key = key_match_shock(match_id);
+        let mut shk = [0u8; 32];
+        let _ = storage::get_into(shk_key.as_slice(), &mut shk);
+        let prev_mid = u64::from_be_bytes([
+            shk[0], shk[1], shk[2], shk[3], shk[4], shk[5], shk[6], shk[7],
+        ]);
+        if prev_mid != match_id {
+            shk = [0u8; 32];
+            shk[0..8].copy_from_slice(&match_id.to_be_bytes());
+        }
+        let shock_kind = if new_goals > prev_goals {
+            1u8 // GOAL
+        } else if new_reds > prev_reds {
+            2u8 // RED_CARD
+        } else if live_fc.is_danger_state != 0 {
+            3u8 // PENALTY_SPOT
+        } else {
+            0u8
+        };
+        if shock_kind != 0 {
+            let cur_blk = context::block_number();
+            let prev_seq = u64::from_be_bytes([
+                shk[16], shk[17], shk[18], shk[19], shk[20], shk[21], shk[22], shk[23],
+            ]);
+            shk[8..16].copy_from_slice(&cur_blk.to_be_bytes());
+            shk[16..24].copy_from_slice(&prev_seq.saturating_add(1).to_be_bytes());
+            shk[24] = shock_kind;
+        }
+        shk[25] = u8::from(live_fc.is_danger_state != 0);
+        storage::set(shk_key.as_slice(), &shk);
+    }
+
     // Append new highlight events to bounded `MAX_MATCH_EVENTS` buffer (`<= 1,024` bytes)
     if added_evs > 0 {
         let mut ev_blob = [0u8; MAX_MATCH_EVENTS * MatchHighlightEvent::BYTE_LEN];
@@ -689,6 +739,51 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
         load_or_init_nation_dynamics(&mut nd);
         update_dynamics_after_match(&mut nd, &ms);
 
+        // Update player World Cup minutes (narrowing Scouting Fog-of-War!), caps, and career goals!
+        if ms.tournament_id > 0 {
+            let used_h = ms.bench_used_home & !ms.susp_home_mask;
+            let used_a = ms.bench_used_away & !ms.susp_away_mask;
+            let mut finish_h_mask = 0u32;
+            let mut finish_a_mask = 0u32;
+            let mut si = 0usize;
+            while si < 11 {
+                finish_h_mask |= 1u32 << (ms.lineup_home[si].squad_idx % (SQUAD_SIZE as u8));
+                finish_a_mask |= 1u32 << (ms.lineup_away[si].squad_idx % (SQUAD_SIZE as u8));
+                si += 1;
+            }
+            let mut goals_h = [0u8; SQUAD_SIZE];
+            let mut goals_a = [0u8; SQUAD_SIZE];
+            let mut ev_blob = [0u8; MAX_MATCH_EVENTS * MatchHighlightEvent::BYTE_LEN];
+            let ev_n = storage::get_into(key_match_events(match_id).as_slice(), &mut ev_blob)
+                .unwrap_or(0);
+            let mut ep = 0usize;
+            while ep + MatchHighlightEvent::BYTE_LEN <= ev_n {
+                let kind = ev_blob[ep + 2];
+                let team = ev_blob[ep + 3];
+                let p1 = (ev_blob[ep + 4] as usize) % SQUAD_SIZE;
+                if kind == EVT_GOAL || kind == EVT_PENALTY_GOAL {
+                    if team == 0 {
+                        goals_h[p1] = goals_h[p1].saturating_add(1);
+                    } else {
+                        goals_a[p1] = goals_a[p1].saturating_add(1);
+                    }
+                }
+                ep += MatchHighlightEvent::BYTE_LEN;
+            }
+            let tot_mins = (ms.clock_sec / 60).max(90);
+            update_squad_stats_after_match(
+                ms.home_team,
+                ms.away_team,
+                used_h,
+                used_a,
+                finish_h_mask,
+                finish_a_mask,
+                tot_mins,
+                &goals_h,
+                &goals_a,
+            );
+        }
+
         // Advance sequential World Cup state machine (Group -> QF -> SF -> Final -> Immediate New Season!)
         let mut tbuf = [0u8; TOURN_STATE_BYTES];
         let has_tourn = load_tournament_buf(&mut tbuf);
@@ -707,6 +802,8 @@ fn handle_on_vrf_fulfilled(args: &CalldataReader) -> Result<(), i32> {
                 // Clear intra-season card bans & fatigue while applying stationary Ornstein-Uhlenbeck carry into Season `S + 1`!
                 let next_season = storage::get_u64(KEY_TOURN_SEQ).saturating_add(1);
                 storage::set_u64(KEY_TOURN_SEQ, next_season);
+                // Evolve all 48 national squads (+4 yrs aging, Weibull retirements, extreme-value academy call-ups & fog-of-war)!
+                evolve_all_48_populations_for_new_season(next_season, &ms.vrf_chain_root);
                 decay_dynamics_for_new_season(&mut nd, next_season, champ, &ms.vrf_chain_root);
                 draw_new_season_in_place(&mut tbuf, &nd, next_season, &ms.vrf_chain_root);
             }
@@ -887,6 +984,23 @@ fn handle_get_match_state(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_get_match_shock_state(args: &CalldataReader) -> Result<(), i32> {
+    let match_id = resolve_requested_or_active_match_id(args);
+    let mut shk = [0u8; 32];
+    if match_id > 0 {
+        let _ = storage::get_into(key_match_shock(match_id).as_slice(), &mut shk);
+        let stored_mid = u64::from_be_bytes([
+            shk[0], shk[1], shk[2], shk[3], shk[4], shk[5], shk[6], shk[7],
+        ]);
+        if stored_mid != match_id {
+            shk = [0u8; 32];
+            shk[0..8].copy_from_slice(&match_id.to_be_bytes());
+        }
+    }
+    ret::write_word(&shk);
+    Ok(())
+}
+
 fn handle_get_live_match_forecast(args: &CalldataReader) -> Result<(), i32> {
     let match_id = resolve_requested_or_active_match_id(args);
     let mut raw = [0u8; MatchState::BYTE_LEN];
@@ -976,12 +1090,18 @@ fn handle_get_nation_dynamics(_args: &CalldataReader) -> Result<(), i32> {
 fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
     let team_id = (args.u64(0).unwrap_or(0) as usize % NUM_TEAMS) as u8;
     let sq = get_nation(team_id);
+    let dyn_recs = load_nation_dyn_records(team_id);
+    let pop_meta = load_pop_meta();
+    let dna = nation_talent_dna(team_id);
     let mut nd = [0u8; NATION_DYN_TOTAL_BYTES];
     load_or_init_nation_dynamics(&mut nd);
     let dyn_ctx = read_team_dynamic_ctx(&nd, team_id);
 
-    // Compact binary roster wire: `632` base bytes + `12` v2.1 live dynamic tail = `644` bytes!
-    let mut out = [0u8; 56 + SQUAD_SIZE * 32 + 12];
+    // Backward-compatible binary roster wire:
+    //  - `[0..632]`: base v1 header + 18 * 32B player slots (now carrying evolved names & scouted OVR!)
+    //  - `[632..644]`: v2.1 live Elo, form, fatigue & suspension tail
+    //  - `[644..868]`: v3.0 generational cohort + per-player Scouting Fog-of-War & career stats tail (`8 + 18 * 12 = 224` bytes)
+    let mut out = [0u8; 56 + SQUAD_SIZE * 32 + 12 + 8 + SQUAD_SIZE * 12];
     out[0] = sq.id;
     out[1] = sq.group;
     out[2..4].copy_from_slice(&dyn_ctx.live_elo.to_be_bytes());
@@ -992,19 +1112,48 @@ fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
     let coach_b = trim_nul_bytes(&sq.coach.name);
     out[32..32 + coach_b.len().min(24)].copy_from_slice(&coach_b[..coach_b.len().min(24)]);
 
+    let gen_hdr_off = 56 + SQUAD_SIZE * 32 + 12;
+    out[gen_hdr_off..gen_hdr_off + 4].copy_from_slice(&(pop_meta.generation_seq as u32).to_be_bytes());
+    out[gen_hdr_off + 4] = dna.academy_depth_x10 as u8;
+    out[gen_hdr_off + 5] = dna.culture;
+
     let mut i = 0usize;
     while i < SQUAD_SIZE {
-        let p = &sq.players[i];
+        let rec = &dyn_recs[i];
+        let p = &rec.blueprint;
+        let rep = rec.scouting_report();
         let off = 56 + i * 32;
-        let pb = p.name_bytes();
+        let full_24 = rec.full_name_24();
+        let pb = trim_nul_bytes(&full_24);
         out[off..off + pb.len().min(24)].copy_from_slice(&pb[..pb.len().min(24)]);
         out[off + 24..off + 26].copy_from_slice(&p.primary_pos().to_be_bytes());
         out[off + 26] = p.pref_role();
-        out[off + 27] = p.base_ovr();
+        out[off + 27] = rep.scouted_ovr; // Publicly scouted midpoint (never leaks hidden debutant OVR!)
         out[off + 28] = p.height_cm();
         out[off + 29] = p.weight_kg();
         out[off + 30] = p.age();
         out[off + 31] = p.foot();
+
+        // v3.0 per-player 12-byte scouting & career tail (`[uid:4][low:1][high:1][conf:1][flags_and_tier:1][mins:2][caps:1][goals:1]`)
+        let v3_off = gen_hdr_off + 8 + i * 12;
+        let pot_grade = if rec.potential_ovr >= 90 {
+            4u8 // S+ Generational Rumor
+        } else if rec.potential_ovr >= 86 {
+            3u8 // A Tier
+        } else if rec.potential_ovr >= 82 {
+            2u8 // B Tier
+        } else {
+            1u8 // C Tier
+        };
+        let pub_flags = (rec.flags & 0x0F) | (pot_grade << 4);
+        out[v3_off..v3_off + 4].copy_from_slice(&rec.player_uid.to_be_bytes());
+        out[v3_off + 4] = rep.ovr_low;
+        out[v3_off + 5] = rep.ovr_high;
+        out[v3_off + 6] = rep.confidence_pct;
+        out[v3_off + 7] = pub_flags;
+        out[v3_off + 8..v3_off + 10].copy_from_slice(&rec.wc_minutes.to_be_bytes());
+        out[v3_off + 10] = rec.career_caps;
+        out[v3_off + 11] = rec.career_goals;
         i += 1;
     }
     let tail = 56 + SQUAD_SIZE * 32;
@@ -1014,6 +1163,16 @@ fn handle_get_nation_roster(args: &CalldataReader) -> Result<(), i32> {
     out[tail + 6..tail + 8].copy_from_slice(&dyn_ctx.fatigue_bps.to_be_bytes());
     out[tail + 8..tail + 12].copy_from_slice(&dyn_ctx.suspended_mask.to_be_bytes());
     emit_abi_bytes(&out);
+    Ok(())
+}
+
+fn handle_get_population_meta(_args: &CalldataReader) -> Result<(), i32> {
+    let meta = load_pop_meta();
+    let mut w = [0u8; 32];
+    w[0..8].copy_from_slice(&meta.generation_seq.to_be_bytes());
+    w[8..12].copy_from_slice(&(meta.next_player_uid).to_be_bytes());
+    w[12] = u8::from(meta.initialized);
+    ret::write_word(&w);
     Ok(())
 }
 
@@ -2203,5 +2362,121 @@ mod tests {
             max_titles,
             top_seed_wins
         );
+    }
+
+    #[test]
+    fn test_v3_generational_population_scouting_fog_bounded_state_and_forbidden_names() {
+        mock::reset();
+        // 1. Verify 32-bit uniform tail precision (`neg_ln_unit_u32_q16(1) > 22.0`) & odd Student-t(ν=3)
+        let tail_max = neg_ln_unit_u32_q16(1);
+        assert!(
+            tail_max > 22 * Q16_ONE,
+            "32-bit Exp(1) upper tail must exceed 22.0 (got {})",
+            tail_max / Q16_ONE
+        );
+        let mut rng = VrfRng::new(&keccak256(b"V3_TAIL_TEST"), 1, 1);
+        for _ in 0..64 {
+            let t3 = sample_student_t_q16(3, &mut rng);
+            assert!(t3.abs() <= 9 * Q16_ONE);
+        }
+
+        // 2. Exhaustively check all 16 * 32 * 16 = 8,192 cultural lexicon names are crisp ASCII & non-empty
+        for c in 0..population::NUM_CULTURES {
+            for g in 0..32u8 {
+                for s in 0..16u8 {
+                    let full = population::format_lexicon_name_24(c as u8, g, s);
+                    let st = core::str::from_utf8(trim_nul_bytes(&full)).unwrap();
+                    assert!(
+                        st.len() >= 6 && st.contains(' '),
+                        "invalid generated name '{}' for ({},{},{})",
+                        st,
+                        c,
+                        g,
+                        s
+                    );
+                }
+            }
+        }
+
+        // 3. Simulate 8 consecutive World Cup rollovers (32 virtual years!) across all 48 nations
+        for season in 2..=9u64 {
+            let mut seed_in = [0u8; 16];
+            seed_in[0..8].copy_from_slice(b"GEN_ROLL");
+            seed_in[8..16].copy_from_slice(&season.to_be_bytes());
+            let vrf_root = keccak256(&seed_in);
+            evolve_all_48_populations_for_new_season(season, &vrf_root);
+        }
+
+        let meta = load_pop_meta();
+        assert_eq!(meta.generation_seq, 8);
+        assert!(
+            meta.next_player_uid > 2_200,
+            "Expected >= 1,300 academy graduations across 8 World Cups, got next_uid={}",
+            meta.next_player_uid
+        );
+
+        let mut total_ovr = 0u64;
+        let mut grad_count = 0usize;
+        let mut unscouted_count = 0usize;
+        for tid in 0..48u8 {
+            let recs = load_nation_dyn_records(tid);
+            // Slot 0 and Slot 11 must ALWAYS remain natural POS_GK goalkeepers
+            assert_ne!(recs[0].blueprint.primary_pos() & POS_GK, 0);
+            assert_ne!(recs[11].blueprint.primary_pos() & POS_GK, 0);
+
+            for r in &recs {
+                total_ovr += r.blueprint.base_ovr() as u64;
+                if r.player_uid > 864 {
+                    grad_count += 1;
+                }
+                let rep = r.scouting_report();
+                if !rep.is_fully_scouted {
+                    unscouted_count += 1;
+                    assert!(rep.ovr_high > rep.ovr_low);
+                    assert!(rep.confidence_pct < 100);
+                }
+            }
+        }
+        let mean_ovr_x10 = (total_ovr * 10) / (48 * 18);
+        assert!(
+            (755..=815).contains(&mean_ovr_x10),
+            "Stationary OU anchor must keep global mean OVR in [75.5..81.5], got {}.{}",
+            mean_ovr_x10 / 10,
+            mean_ovr_x10 % 10
+        );
+        assert!(
+            grad_count >= 750 && unscouted_count >= 150,
+            "After 32 virtual years nearly all 864 slots must be academy-evolved: grad={}, unscouted={}",
+            grad_count,
+            unscouted_count
+        );
+
+        // 4. Verify live match minutes progressively lift Scouting Fog-of-War (`0m -> 90m -> 180m = 100% exact`)
+        let bra_before = load_nation_dyn_records(8);
+        let deb_idx = bra_before
+            .iter()
+            .position(|r| r.wc_minutes == 0)
+            .expect("Brazil must have at least 1 uncapped academy debutant");
+        let true_ovr = bra_before[deb_idx].blueprint.base_ovr();
+        let rep0 = bra_before[deb_idx].scouting_report();
+        assert!(!rep0.is_fully_scouted && rep0.confidence_pct == 35);
+        assert!(rep0.ovr_high - rep0.ovr_low >= 6);
+
+        let mask = 1u32 << deb_idx;
+        let mut goals = [0u8; SQUAD_SIZE];
+        goals[deb_idx] = 2;
+        update_squad_stats_after_match(8, 36, mask, 0, mask, 0, 90, &goals, &[0u8; SQUAD_SIZE]);
+        let rep90 = load_nation_dyn_records(8)[deb_idx].scouting_report();
+        assert!(!rep90.is_fully_scouted && rep90.confidence_pct > rep0.confidence_pct);
+
+        update_squad_stats_after_match(8, 28, mask, 0, mask, 0, 90, &[0u8; SQUAD_SIZE], &[0u8; SQUAD_SIZE]);
+        let after_180 = load_nation_dyn_records(8)[deb_idx];
+        let rep180 = after_180.scouting_report();
+        assert!(rep180.is_fully_scouted && rep180.confidence_pct == 100);
+        assert_eq!(rep180.scouted_ovr, true_ovr);
+        assert_eq!(rep180.ovr_low, true_ovr);
+        assert_eq!(rep180.ovr_high, true_ovr);
+        assert_eq!(after_180.career_caps, 2);
+        assert_eq!(after_180.career_goals, 2);
     }
 }

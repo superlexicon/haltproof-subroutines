@@ -38,6 +38,7 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
+use hps_sdk::circuit_breaker::{CircuitBreakerState, ERR_CIRCUIT_BREAKER_ACTIVE};
 use hps_sdk::governance::{
     require_valid_identity, ERR_ALREADY_EXECUTED_IN_BLOCK, ERR_INVALID_DEX_ORDER,
     ERR_NOT_ORDER_OWNER, ERR_NO_CROSSING_ORDERS, ERR_ORDERBOOK_FULL, ERR_ORDER_ALREADY_CANCELLED,
@@ -80,6 +81,8 @@ const BLOCK_MATCHED: [u8; 32] =
     event_topic("BlockMatched(uint64,uint64,uint64,uint64,uint64,uint64)");
 
 const KEY_INIT: &[u8] = b"dex:init";
+const KEY_ADMIN: &[u8] = b"dex:admin";
+const KEY_CIRCUIT_BREAKER: &[u8] = b"dex:cb";
 const KEY_REGISTRY: &[u8] = b"dex:reg";
 const KEY_ASSET_LEDGER: &[u8] = b"dex:asset";
 const KEY_QUOTE_LEDGER: &[u8] = b"dex:quote";
@@ -125,6 +128,13 @@ hps_entry! {
     "quoteLedger()"                               => handle_quote_ledger,
     "escrowIdentity()"                            => handle_escrow_identity,
     "identityRegistry()"                          => handle_identity_registry,
+    "dexAdmin()"                                  => handle_dex_admin,
+    "setDexAdmin(address)"                        => handle_set_dex_admin,
+    "getCircuitBreakerStatus()"                   => handle_get_circuit_breaker_status,
+    "configureCircuitBreaker(bool,uint64,uint64,uint64)" => handle_configure_circuit_breaker,
+    "triggerCircuitBreaker(uint64,uint64)"        => handle_trigger_circuit_breaker,
+    "resumeTrading()"                             => handle_resume_trading,
+    "resetCircuitBreakerAnchor(uint64)"           => handle_reset_circuit_breaker_anchor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -800,6 +810,54 @@ fn call_dex_transfer(
     Ok(())
 }
 
+fn load_dex_cb() -> CircuitBreakerState {
+    let mut cb =
+        CircuitBreakerState::load_or_default(KEY_CIRCUIT_BREAKER, CircuitBreakerState::default_dex());
+    if cb.reference_price == 0 {
+        let last_px = storage::get_u64(KEY_LAST_PRICE);
+        if last_px > 0 {
+            cb.reference_price = last_px;
+        }
+    }
+    cb
+}
+
+fn dex_scope_id() -> [u8; 32] {
+    addr_topic(&storage::get_address(KEY_ASSET_LEDGER).unwrap_or([0u8; 20]))
+}
+
+fn ensure_dex_governance() -> Result<[u8; 20], i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-10);
+    }
+    let caller = context::msg_sender();
+    let admin = storage::get_address(KEY_ADMIN).unwrap_or([0u8; 20]);
+    if admin != [0u8; 20] && caller == admin {
+        return Ok(caller);
+    }
+    let registry = storage::get_address(KEY_REGISTRY).ok_or(-10)?;
+    require_valid_identity(&registry, &caller)?;
+    if admin == [0u8; 20] {
+        storage::set_address(KEY_ADMIN, &caller);
+        return Ok(caller);
+    }
+    // Also permit the CorporateCharter pinned on `assetLedger` (if any) to govern its DEX circuit breaker
+    let asset_ledger = storage::get_address(KEY_ASSET_LEDGER).unwrap_or([0u8; 20]);
+    if asset_ledger != [0u8; 20] {
+        let cd = CallEncoder::<16>::new(const { selector("charter()") });
+        if let Ok(raw) = call::call_raw(&asset_ledger, cd.as_slice()) {
+            if raw.len() >= 32 {
+                let mut ch = [0u8; 20];
+                ch.copy_from_slice(&raw[12..32]);
+                if ch != [0u8; 20] && ch == caller {
+                    return Ok(caller);
+                }
+            }
+        }
+    }
+    Err(-12)
+}
+
 fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 0 {
         return Err(-11);
@@ -819,12 +877,15 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
 
     require_valid_identity(&registry, &escrow_identity)?;
 
+    let admin = context::msg_sender();
+    storage::set_address(KEY_ADMIN, &admin);
     storage::set_address(KEY_REGISTRY, &registry);
     storage::set_address(KEY_ASSET_LEDGER, &asset_ledger);
     storage::set_address(KEY_QUOTE_LEDGER, &quote_ledger);
     storage::set_u64(KEY_QUOTE_SCALE, query_ledger_unit_scale(&quote_ledger));
     storage::set_address(KEY_ESCROW_ID, &escrow_identity);
     storage::set_u64(KEY_INIT, 1);
+    CircuitBreakerState::default_dex().save(KEY_CIRCUIT_BREAKER);
 
     let mut ev = [0u8; 40];
     ev[0..20].copy_from_slice(&quote_ledger);
@@ -845,6 +906,10 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
 /// in the intrusive doubly-linked Pending Queue without reading or shifting any array.
 fn place_order_internal(side: u8, args: &CalldataReader) -> Result<(), i32> {
     let (_registry, caller) = ensure_initialized_and_valid_caller()?;
+    let current_block = context::block_number();
+    if load_dex_cb().is_halted(current_block) {
+        return Err(ERR_CIRCUIT_BREAKER_ACTIVE);
+    }
     let price = args.u64(0).ok_or(-3)?;
     let quantity = args.u64(1).ok_or(-3)?;
     if price == 0 || quantity == 0 {
@@ -958,7 +1023,7 @@ fn handle_cancel_order(args: &CalldataReader) -> Result<(), i32> {
     }
 
     let current_block = context::block_number();
-    if pre_ord.block_number < current_block {
+    if !load_dex_cb().is_halted(current_block) && pre_ord.block_number < current_block {
         settle_prior_cohorts_if_needed(current_block)?;
     }
 
@@ -1314,12 +1379,56 @@ fn commit_filled_prefix_to_tree(
 /// guarded against being called more than once per block).
 /// Idempotently settles all sealed prior-block (`ord.block_number < current_block`) cohorts at most
 /// once per block ($O(1)$ early return if already settled in `current_block`).
+fn unlink_resting_order_from_tree(tree: &mut PriceLevelArena, ord: &DexOrder) {
+    let lvl_idx = tree.find_price(ord.price);
+    if lvl_idx == NONE_LVL {
+        return;
+    }
+    let prev_id = ord.prev_order_id;
+    let next_id = ord.next_order_id;
+    if prev_id != NONE_ORD {
+        if let Some(mut p_ord) = load_order(prev_id) {
+            p_ord.next_order_id = next_id;
+            store_order(&p_ord);
+        }
+    } else {
+        tree.node_mut(lvl_idx).head_order_id = next_id;
+    }
+
+    if next_id != NONE_ORD {
+        if let Some(mut n_ord) = load_order(next_id) {
+            n_ord.prev_order_id = prev_id;
+            store_order(&n_ord);
+        }
+    } else {
+        tree.node_mut(lvl_idx).tail_order_id = prev_id;
+    }
+
+    let lvl = tree.node_mut(lvl_idx);
+    lvl.total_qty = lvl.total_qty.saturating_sub(ord.rem_qty);
+    lvl.order_count = lvl.order_count.saturating_sub(1);
+    if lvl.order_count == 0 || lvl.total_qty == 0 {
+        tree.remove_node(lvl_idx);
+    }
+}
+
 fn settle_prior_cohorts_if_needed(current_block: u64) -> Result<(), i32> {
     if storage::get_u64(KEY_SETTLED_SET) == 1
         && storage::get_u64(KEY_SETTLED_BLOCK) == current_block
     {
         return Ok(());
     }
+    let mut cb = load_dex_cb();
+    if cb.is_halted(current_block) {
+        storage::set_u64(KEY_LAST_MATCH_BLOCK, current_block);
+        storage::set_u64(KEY_LAST_PRICE, 0);
+        storage::set_u64(KEY_LAST_VOL, 0);
+        storage::set_u64(KEY_LAST_INGESTED, 0);
+        storage::set_u64(KEY_LAST_FILLED_BIDS, 0);
+        storage::set_u64(KEY_LAST_FILLED_ASKS, 0);
+        return Ok(());
+    }
+
     storage::set_u64(KEY_SETTLED_SET, 1);
     storage::set_u64(KEY_SETTLED_BLOCK, current_block);
 
@@ -1332,6 +1441,8 @@ fn settle_prior_cohorts_if_needed(current_block: u64) -> Result<(), i32> {
     let mut bid_tree = load_tree(KEY_BID_TREE, true);
     let mut ask_tree = load_tree(KEY_ASK_TREE, false);
 
+    let mut ingested_ids = [0u64; MAX_PENDING_ORDERS];
+    let mut ingested_len = 0usize;
     let mut ingested_count = 0u64;
     let mut guard = 0usize;
     while pending_head != NONE_ORD && guard < MAX_PENDING_ORDERS {
@@ -1371,6 +1482,10 @@ fn settle_prior_cohorts_if_needed(current_block: u64) -> Result<(), i32> {
                 active_asks += 1;
             }
 
+            if ingested_len < MAX_PENDING_ORDERS {
+                ingested_ids[ingested_len] = ord.order_id;
+                ingested_len += 1;
+            }
             ingested_count += 1;
             let mut ev = [0u8; 24];
             ev[0] = ord.side;
@@ -1540,6 +1655,74 @@ fn settle_prior_cohorts_if_needed(current_block: u64) -> Result<(), i32> {
         best_min_price + (best_max_price - best_min_price) / 2
     };
 
+    // Automatic LULD Crash / Spike Circuit Breaker check BEFORE any crash print executes!
+    if let Some((reason, _lower_px, _upper_px)) = cb.check_price_band(clearing_price) {
+        let asset_ledger = storage::get_address(KEY_ASSET_LEDGER).ok_or(-10)?;
+        let quote_ledger = storage::get_address(KEY_QUOTE_LEDGER).unwrap_or([0u8; 20]);
+        let escrow_id = storage::get_address(KEY_ESCROW_ID).ok_or(-10)?;
+
+        // Unlink & refund 100% of the newly-ingested crash cohort in reverse order so all
+        // pre-existing resting liquidity remains intact and uncrossed!
+        let mut swept_cnt = 0u64;
+        let mut r = ingested_len;
+        while r > 0 {
+            r -= 1;
+            let oid = ingested_ids[r];
+            if let Some(mut ord) = load_order(oid) {
+                if ord.status == STATUS_ACTIVE && ord.rem_qty > 0 {
+                    let refund_qty = ord.rem_qty;
+                    if ord.side == SIDE_BID {
+                        unlink_resting_order_from_tree(&mut bid_tree, &ord);
+                        active_bids = active_bids.saturating_sub(1);
+                        if quote_ledger != [0u8; 20] {
+                            let refund_quote = ord.price.checked_mul(refund_qty).ok_or(-15)?;
+                            call_dex_transfer(&quote_ledger, &escrow_id, &ord.trader, refund_quote)?;
+                        }
+                    } else {
+                        unlink_resting_order_from_tree(&mut ask_tree, &ord);
+                        active_asks = active_asks.saturating_sub(1);
+                        call_dex_transfer(&asset_ledger, &escrow_id, &ord.trader, refund_qty)?;
+                    }
+                    ord.status = STATUS_CANCELLED;
+                    ord.rem_qty = 0;
+                    ord.prev_order_id = NONE_ORD;
+                    ord.next_order_id = NONE_ORD;
+                    store_order(&ord);
+                    events::emit(
+                        &[ORDER_CANCELLED, u64_topic(oid), addr_topic(&ord.trader)],
+                        &refund_qty.to_be_bytes(),
+                    );
+                    swept_cnt += 1;
+                }
+            }
+        }
+
+        store_tree(KEY_BID_TREE, &bid_tree);
+        store_tree(KEY_ASK_TREE, &ask_tree);
+        storage::set_u64(KEY_ACTIVE_BIDS, active_bids);
+        storage::set_u64(KEY_ACTIVE_ASKS, active_asks);
+
+        let ref_px = cb.reference_price;
+        cb.trip_auto(
+            dex_scope_id(),
+            current_block,
+            reason,
+            ref_px,
+            clearing_price,
+            swept_cnt,
+            0,
+        );
+        cb.save(KEY_CIRCUIT_BREAKER);
+
+        storage::set_u64(KEY_LAST_MATCH_BLOCK, current_block);
+        storage::set_u64(KEY_LAST_PRICE, 0);
+        storage::set_u64(KEY_LAST_VOL, 0);
+        storage::set_u64(KEY_LAST_INGESTED, 0);
+        storage::set_u64(KEY_LAST_FILLED_BIDS, 0);
+        storage::set_u64(KEY_LAST_FILLED_ASKS, 0);
+        return Ok(());
+    }
+
     // Exact crossing volume `max_target_vol` at `clearing_price` from level aggregates
     let mut total_bid_cross = 0u64;
     k = 0;
@@ -1693,6 +1876,9 @@ fn settle_prior_cohorts_if_needed(current_block: u64) -> Result<(), i32> {
     storage::set_u64(KEY_LAST_INGESTED, ingested_count);
     storage::set_u64(KEY_LAST_FILLED_BIDS, filled_bid_orders);
     storage::set_u64(KEY_LAST_FILLED_ASKS, filled_ask_orders);
+
+    cb.update_reference(clearing_price);
+    cb.save(KEY_CIRCUIT_BREAKER);
 
     let mut summary = [0u8; 40];
     summary[0..8].copy_from_slice(&clearing_price.to_be_bytes());
@@ -1881,6 +2067,79 @@ fn handle_escrow_identity(_args: &CalldataReader) -> Result<(), i32> {
 
 fn handle_identity_registry(_args: &CalldataReader) -> Result<(), i32> {
     ret::write_address(&storage::get_address(KEY_REGISTRY).unwrap_or([0u8; 20]));
+    Ok(())
+}
+
+fn handle_dex_admin(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_address(&storage::get_address(KEY_ADMIN).unwrap_or([0u8; 20]));
+    Ok(())
+}
+
+fn handle_set_dex_admin(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = ensure_dex_governance()?;
+    let new_admin = args.address(0).ok_or(-3)?;
+    if new_admin == [0u8; 20] {
+        return Err(-3);
+    }
+    storage::set_address(KEY_ADMIN, &new_admin);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_get_circuit_breaker_status(_args: &CalldataReader) -> Result<(), i32> {
+    let cb = load_dex_cb();
+    let view = cb.encode_view_bytes(context::block_number());
+    ret::write_abi_bytes(&view);
+    Ok(())
+}
+
+fn handle_configure_circuit_breaker(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = ensure_dex_governance()?;
+    let enabled = args.bool(0).ok_or(-3)?;
+    let max_drop_bps = args.u64(1).ok_or(-3)?.min(9_500) as u16;
+    let max_spike_bps = args.u64(2).ok_or(-3)?.min(50_000) as u16;
+    let cooldown_blocks = args.u64(3).ok_or(-3)?.clamp(1, 100_000) as u32;
+
+    let mut cb = load_dex_cb();
+    cb.configure(
+        dex_scope_id(),
+        enabled,
+        max_drop_bps,
+        max_spike_bps,
+        cooldown_blocks,
+    );
+    cb.save(KEY_CIRCUIT_BREAKER);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_trigger_circuit_breaker(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = ensure_dex_governance()?;
+    let cooldown_blocks = args.u64(0).ok_or(-3)?;
+    let reason = args.u64(1).unwrap_or(3) as u8;
+    let mut cb = load_dex_cb();
+    cb.trip_manual(dex_scope_id(), context::block_number(), cooldown_blocks, reason);
+    cb.save(KEY_CIRCUIT_BREAKER);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_resume_trading(_args: &CalldataReader) -> Result<(), i32> {
+    let caller = ensure_dex_governance()?;
+    let mut cb = load_dex_cb();
+    cb.resume(dex_scope_id(), &caller, context::block_number());
+    cb.save(KEY_CIRCUIT_BREAKER);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_reset_circuit_breaker_anchor(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = ensure_dex_governance()?;
+    let new_ref = args.u64(0).ok_or(-3)?;
+    let mut cb = load_dex_cb();
+    cb.reference_price = new_ref;
+    cb.save(KEY_CIRCUIT_BREAKER);
+    ret::write_bool(true);
     Ok(())
 }
 
@@ -2676,5 +2935,135 @@ mod tests {
             bot_quote_after, 50_000,
             "sandwich bot extracted ZERO net quote profit (clearing_px={px})"
         );
+    }
+
+    #[test]
+    fn luld_flash_crash_circuit_breaker_and_governance_emergency_halt() {
+        mock::reset();
+        let reg = [0x10; 20];
+        let asset_ledger = [0x20; 20];
+        let quote_ledger = [0x30; 20];
+        let dex = [0x40; 20];
+        let escrow_id = [0x90; 20];
+
+        let admin_id = [0xA0; 20];
+        let maker_bidder = [0xA1; 20];
+        let maker_seller = [0xB1; 20];
+        let panic_seller = [0xB9; 20];
+        let keeper = [0xEE; 20];
+
+        mock::register_hps(reg, sim_ledgers::reg_dispatch);
+        mock::register_hps(asset_ledger, sim_ledgers::ledger_dispatch);
+        mock::register_hps(quote_ledger, sim_ledgers::ledger_dispatch);
+        mock::register_hps(dex, dispatch_calldata);
+
+        let init_cd = CallEncoder::<160>::new(const {
+            selector("initialize(address,address,address,address)")
+        })
+        .push_address(&reg)
+        .push_address(&asset_ledger)
+        .push_address(&quote_ledger)
+        .push_address(&escrow_id);
+        mock::transact_as(admin_id, dex, init_cd.as_slice()).unwrap();
+
+        seed_balance(quote_ledger, maker_bidder, 100_000);
+        seed_balance(asset_ledger, maker_seller, 500);
+        seed_balance(asset_ledger, panic_seller, 500);
+
+        // 1. Block #1 -> #2: Establish healthy reference clearing price at $100 (10 shares)
+        mock::set_block_number(1);
+        let b100 = CallEncoder::<96>::new(const { selector("placeBid(uint64,uint64)") })
+            .push_u64(100)
+            .push_u64(10);
+        let a100 = CallEncoder::<96>::new(const { selector("placeAsk(uint64,uint64)") })
+            .push_u64(100)
+            .push_u64(10);
+        mock::transact_as(maker_bidder, dex, b100.as_slice()).unwrap();
+        mock::transact_as(maker_seller, dex, a100.as_slice()).unwrap();
+
+        mock::set_block_number(2);
+        let match_cd = CallEncoder::<16>::new(const { selector("matchBlock()") });
+        let out2 = mock::transact_as(keeper, dex, match_cd.as_slice()).unwrap();
+        assert_eq!(u64::from_be_bytes(out2[24..32].try_into().unwrap()), 100);
+        assert_eq!(u64::from_be_bytes(out2[56..64].try_into().unwrap()), 10);
+
+        // 2. Block #3 -> #4: Maker bidder posts resting deep support bid at $60 (50 shares)
+        mock::set_block_number(3);
+        let b60 = CallEncoder::<96>::new(const { selector("placeBid(uint64,uint64)") })
+            .push_u64(60)
+            .push_u64(50);
+        let resting_bid_out = mock::transact_as(maker_bidder, dex, b60.as_slice()).unwrap();
+        let resting_bid_id = u64::from_be_bytes(resting_bid_out[24..32].try_into().unwrap());
+
+        mock::set_block_number(4);
+        mock::transact_as(keeper, dex, match_cd.as_slice()).unwrap();
+
+        // 3. Block #5: Panic seller dumps 50 shares @ $50 (would crash clearing price from $100 -> $60, -40% > -20% LULD band!)
+        mock::set_block_number(5);
+        let crash_ask = CallEncoder::<96>::new(const { selector("placeAsk(uint64,uint64)") })
+            .push_u64(50)
+            .push_u64(50);
+        mock::transact_as(panic_seller, dex, crash_ask.as_slice()).unwrap();
+        assert_eq!(balance_of(asset_ledger, panic_seller), 450);
+
+        // 4. Block #6: `matchBlock()` detects -40% flash crash -> TRIPS CIRCUIT BREAKER!
+        //    - Zero crash shares execute!
+        //    - Panic seller's 50 escrowed shares are refunded 100%!
+        //    - DEX enters 4-block cooldown [6..10)!
+        mock::set_block_number(6);
+        let out6 = mock::transact_as(keeper, dex, match_cd.as_slice()).unwrap();
+        assert_eq!(u64::from_be_bytes(out6[56..64].try_into().unwrap()), 0, "crash print blocked!");
+        assert_eq!(
+            balance_of(asset_ledger, panic_seller),
+            500,
+            "panic seller refunded 100% base shares on LULD trip"
+        );
+
+        // New orders during cooldown (#6..#9) are rejected with ERR_CIRCUIT_BREAKER_ACTIVE!
+        mock::set_block_number(7);
+        assert_eq!(
+            mock::transact_as(maker_seller, dex, a100.as_slice()),
+            Err(ERR_CIRCUIT_BREAKER_ACTIVE)
+        );
+
+        // Resting maker CAN still cancelOrder() freely while halted (zero trapped funds)!
+        let cancel_cd = CallEncoder::<64>::new(const { selector("cancelOrder(uint64)") })
+            .push_u64(resting_bid_id);
+        mock::transact_as(maker_bidder, dex, cancel_cd.as_slice()).unwrap();
+        assert_eq!(balance_of(quote_ledger, maker_bidder), 99_000); // 100k - (10 * $100)
+
+        // 5. Block #10 (cooldown expired): DEX automatically reopens for orderly trading within [-20%, +35%]!
+        mock::set_block_number(10);
+        let b90 = CallEncoder::<96>::new(const { selector("placeBid(uint64,uint64)") })
+            .push_u64(90)
+            .push_u64(10);
+        let a90 = CallEncoder::<96>::new(const { selector("placeAsk(uint64,uint64)") })
+            .push_u64(90)
+            .push_u64(10);
+        mock::transact_as(maker_bidder, dex, b90.as_slice()).unwrap();
+        mock::transact_as(maker_seller, dex, a90.as_slice()).unwrap();
+
+        mock::set_block_number(11);
+        let out11 = mock::transact_as(keeper, dex, match_cd.as_slice()).unwrap();
+        assert_eq!(u64::from_be_bytes(out11[24..32].try_into().unwrap()), 90);
+        assert_eq!(u64::from_be_bytes(out11[56..64].try_into().unwrap()), 10);
+
+        // 6. Authorized Governance Emergency Halt (`cooldown = 0` indefinite) & `resumeTrading()`
+        let trig_cd = CallEncoder::<96>::new(const {
+            selector("triggerCircuitBreaker(uint64,uint64)")
+        })
+        .push_u64(0)
+        .push_u64(3);
+        mock::transact_as(admin_id, dex, trig_cd.as_slice()).unwrap();
+
+        mock::set_block_number(50);
+        assert_eq!(
+            mock::transact_as(maker_bidder, dex, b90.as_slice()),
+            Err(ERR_CIRCUIT_BREAKER_ACTIVE)
+        );
+
+        let resume_cd = CallEncoder::<16>::new(const { selector("resumeTrading()") });
+        mock::transact_as(admin_id, dex, resume_cd.as_slice()).unwrap();
+        assert!(mock::transact_as(maker_bidder, dex, b90.as_slice()).is_ok());
     }
 }

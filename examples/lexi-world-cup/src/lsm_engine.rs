@@ -922,14 +922,14 @@ pub fn create_initial_match_state_with_dynamics(
     dyn_h: TeamDynamicCtx,
     dyn_a: TeamDynamicCtx,
 ) -> MatchState {
-    let h_sq = get_nation(home_team);
-    let a_sq = get_nation(away_team);
-    let tac_h = select_prematch_tactics_dyn(h_sq, a_sq, dyn_h.live_elo, dyn_a.live_elo, dyn_h.form_bps);
-    let tac_a = select_prematch_tactics_dyn(a_sq, h_sq, dyn_a.live_elo, dyn_h.live_elo, dyn_a.form_bps);
+    let h_sq = crate::population::load_true_active_squad(home_team);
+    let a_sq = crate::population::load_true_active_squad(away_team);
+    let tac_h = select_prematch_tactics_dyn(&h_sq, &a_sq, dyn_h.live_elo, dyn_a.live_elo, dyn_h.form_bps);
+    let tac_a = select_prematch_tactics_dyn(&a_sq, &h_sq, dyn_a.live_elo, dyn_h.live_elo, dyn_a.form_bps);
     let (mut lineup_home, bench_used_home) =
-        build_starting_eleven_dyn(h_sq, tac_h.formation, custom_home_xi, dyn_h);
+        build_starting_eleven_dyn(&h_sq, tac_h.formation, custom_home_xi, dyn_h);
     let (mut lineup_away, bench_used_away) =
-        build_starting_eleven_dyn(a_sq, tac_a.formation, custom_away_xi, dyn_a);
+        build_starting_eleven_dyn(&a_sq, tac_a.formation, custom_away_xi, dyn_a);
 
     // Mirror Away initial x_dm onto `[525..1050]`
     let mut i = 0;
@@ -1110,6 +1110,21 @@ pub fn step_match_window_60s(
                 clamp_i32(anch_a + team_rhythm_a + ((z_a * 430) >> 16), 8_000, 12_000) as u16;
             i += 1;
         }
+        // Bounded VRF Pre-Match Coach Tactical Jitter (`±320 bps` pressing/tempo/directness)
+        // so coaches can spring subtle tactical variations on match day instead of 100% deterministic templates!
+        let press_j_h = ((sample_student_t_q16(5, &mut rng) * 280) >> 16).clamp(-450, 450);
+        let press_j_a = ((sample_student_t_q16(5, &mut rng) * 280) >> 16).clamp(-450, 450);
+        let dir_j_h = ((sample_student_t_q16(5, &mut rng) * 260) >> 16).clamp(-420, 420);
+        let dir_j_a = ((sample_student_t_q16(5, &mut rng) * 260) >> 16).clamp(-420, 420);
+        ms.tactics_home.pressing_bps =
+            clamp_i32((ms.tactics_home.pressing_bps as i32) + press_j_h, 2_000, 9_400) as u16;
+        ms.tactics_away.pressing_bps =
+            clamp_i32((ms.tactics_away.pressing_bps as i32) + press_j_a, 2_000, 9_400) as u16;
+        ms.tactics_home.directness_bps =
+            clamp_i32((ms.tactics_home.directness_bps as i32) + dir_j_h, 1_800, 9_100) as u16;
+        ms.tactics_away.directness_bps =
+            clamp_i32((ms.tactics_away.directness_bps as i32) + dir_j_a, 1_800, 9_100) as u16;
+
         push_ev(ms, new_events, &mut ev_len, EVT_KICKOFF, ko_team, 6, 255, 0);
     }
 
@@ -1337,7 +1352,8 @@ fn coach_live_reactive_manage(
 
     let mut side = 0u8;
     while side < 2 {
-        let sq = get_nation(if side == 0 { ms.home_team } else { ms.away_team });
+        let sq_val = crate::population::load_true_active_squad(if side == 0 { ms.home_team } else { ms.away_team });
+        let sq = &sq_val;
         let score_diff = if side == 0 {
             (ms.score_home as i32) - (ms.score_away as i32)
         } else {
@@ -1400,7 +1416,7 @@ fn coach_live_reactive_manage(
                     tac.formation,
                     minute,
                 ) {
-                    execute_substitution(ms, side, out_slot, in_squad_idx, is_halftime);
+                    execute_substitution(ms, side, out_slot, in_squad_idx, is_halftime, rng);
                     if !is_halftime {
                         add_stoppage_sec(ms, 25);
                     }
@@ -1488,6 +1504,7 @@ fn execute_substitution(
     slot_idx: usize,
     in_squad_idx: u8,
     is_halftime: bool,
+    rng: &mut VrfRng,
 ) {
     let form = if side == 0 {
         ms.tactics_home.formation
@@ -1495,6 +1512,8 @@ fn execute_substitution(
         ms.tactics_away.formation
     };
     let spec = &FORMATIONS[(form as usize) % NUM_FORMATIONS][slot_idx];
+    // Heavy-tailed Student-t(ν=5) VRF substitute sharpness shock (`±550 bps` super-sub / cold-entry variance!)
+    let sub_shock_bps = ((sample_student_t_q16(5, rng) * 420) >> 16).clamp(-1_100, 1_200);
     let fresh = ActivePlayerSlot {
         squad_idx: in_squad_idx,
         role_id: spec.default_role,
@@ -1511,10 +1530,12 @@ fn execute_substitution(
         stamina_capacity: 46_000,
         effort_bps: 10_000,
         day_sharpness_bps: clamp_i32(
-            (if side == 0 { ms.form_home_bps } else { ms.form_away_bps }) as i32 + 150,
-            8_800,
-            11_600,
-        ) as u16, // Fresh-legs sharpness boost anchored on team tournament form!
+            (if side == 0 { ms.form_home_bps } else { ms.form_away_bps }) as i32
+                + 150
+                + sub_shock_bps,
+            8_200,
+            12_000,
+        ) as u16,
         knock_rem_events: 0,
         goals: 0,
         assists: 0,
@@ -1981,8 +2002,8 @@ fn update_spatial_and_physiology(
     new_events: &mut [MatchHighlightEvent; 16],
     ev_len: &mut usize,
 ) {
-    let h_sq = get_nation(ms.home_team);
-    let a_sq = get_nation(ms.away_team);
+    let h_sq = crate::population::load_true_active_squad(ms.home_team);
+    let a_sq = crate::population::load_true_active_squad(ms.away_team);
     let form_h = &FORMATIONS[(ms.tactics_home.formation as usize) % NUM_FORMATIONS];
     let form_a = &FORMATIONS[(ms.tactics_away.formation as usize) % NUM_FORMATIONS];
 
@@ -2261,7 +2282,7 @@ fn handle_player_injury(
 
     let mut replacement = 255u8;
     if subs_used < max_subs {
-        let sq = get_nation(if side == 0 { ms.home_team } else { ms.away_team });
+        let sq = crate::population::load_true_active_squad(if side == 0 { ms.home_team } else { ms.away_team });
         let spec = &FORMATIONS[(form as usize) % NUM_FORMATIONS][slot_idx];
         let mut best_fit = -1i32;
         let mut b = 11usize;
@@ -2279,7 +2300,7 @@ fn handle_player_injury(
     }
 
     if replacement != 255 {
-        execute_substitution(ms, side, slot_idx, replacement, false);
+        execute_substitution(ms, side, slot_idx, replacement, false, rng);
     } else {
         // Out of substitutions: team forced to play a man down!
         if side == 0 {
@@ -3747,8 +3768,8 @@ fn resolve_penalty_shootout(
     new_events: &mut [MatchHighlightEvent; 16],
     ev_len: &mut usize,
 ) {
-    let h_sq = get_nation(ms.home_team);
-    let a_sq = get_nation(ms.away_team);
+    let h_sq = crate::population::load_true_active_squad(ms.home_team);
+    let a_sq = crate::population::load_true_active_squad(ms.away_team);
     let gk_h = h_sq.players[(ms.lineup_home[0].squad_idx as usize) % SQUAD_SIZE]
         .expand()
         .attrs[ATTR_GK_REFLEXES] as i32;

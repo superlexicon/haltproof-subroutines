@@ -164,6 +164,64 @@ pub const fn pack_player_36(
     PlayerBlueprint(out)
 }
 
+/// Packs a dynamic/evolved player blueprint including a `3`-bit non-zero `micro_tag ∈ 1..=7`
+/// in bits `61..63` of `lo` so `expand()` deterministically applies `±260 bps` per-attribute
+/// idiosyncratic individuality across all 34 attributes.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_dynamic_player(
+    name_13: &[u8; 13],
+    p1: u16,
+    p2: u16,
+    role: u8,
+    ovr: u8,
+    offs: [i8; 7],
+    h: u8,
+    w: u8,
+    age: u8,
+    foot: u8,
+    tr: u16,
+    micro_tag: u8,
+) -> PlayerBlueprint {
+    let mut out = [0u8; 26];
+    out[0..13].copy_from_slice(name_13);
+
+    let clamped_ovr = ovr.clamp(64, 95);
+    let clamped_h = h.clamp(155, 218);
+    let clamped_w = w.clamp(55, 118);
+    let clamped_age = age.clamp(16, 47);
+
+    let lo: u64 = ((p1 as u64) & 0xfff)
+        | (((p2 as u64) & 0xfff) << 12)
+        | (((tr as u64) & 0xfff) << 24)
+        | (((role as u64) & 0x1f) << 36)
+        | (((foot as u64) & 0x07) << 41)
+        | ((((clamped_ovr - 64) as u64) & 0x1f) << 44)
+        | ((((clamped_h - 155) as u64) & 0x3f) << 49)
+        | ((((clamped_w - 55) as u64) & 0x3f) << 55)
+        | (((micro_tag as u64) & 0x07) << 61);
+
+    let mut b = 0;
+    while b < 8 {
+        out[13 + b] = ((lo >> (b * 8)) & 0xff) as u8;
+        b += 1;
+    }
+
+    let mut hi: u64 = (((clamped_age - 16) as u64) & 0x1f) << 35;
+    let mut k = 0;
+    while k < 7 {
+        let clamped_off = (offs[k] as i16).clamp(-12, 19);
+        let u = ((clamped_off + 12) as u64) & 0x1f;
+        hi |= u << (k * 5);
+        k += 1;
+    }
+    out[21] = (hi & 0xff) as u8;
+    out[22] = ((hi >> 8) & 0xff) as u8;
+    out[23] = ((hi >> 16) & 0xff) as u8;
+    out[24] = ((hi >> 24) & 0xff) as u8;
+    out[25] = ((hi >> 32) & 0xff) as u8;
+    PlayerBlueprint(out)
+}
+
 /// Compact `26`-byte `align(1)` static player definition in `.rodata`.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -249,6 +307,21 @@ impl PlayerBlueprint {
     #[inline]
     pub fn age(&self) -> u8 {
         (((self.hi_u64() >> 35) & 0x1f) as u8) + 16
+    }
+    #[inline]
+    pub fn micro_tag(&self) -> u8 {
+        ((self.lo_u64() >> 61) & 0x07) as u8
+    }
+    #[inline]
+    pub fn skill_offsets(&self) -> [i8; 7] {
+        let acc = self.hi_u64();
+        let mut out = [0i8; 7];
+        let mut k = 0usize;
+        while k < 7 {
+            out[k] = ((((acc >> (k * 5)) & 0x1f) as i16) - 12) as i8;
+            k += 1;
+        }
+        out
     }
 
     #[inline(never)]
@@ -431,6 +504,40 @@ impl PlayerBlueprint {
         } else {
             2_100
         };
+
+        // Per-player 34-attribute idiosyncratic micro-variance (`±260 bps`) for evolved/graduated
+        // `DynamicPlayerRecord` cohorts (`micro_tag != 0`), ensuring no two same-OVR players in an
+        // archetype share identical fine-grained attribute vectors while keeping Gen-0 static unit
+        // tests (`micro_tag == 0`) 100% deterministic to the basis point.
+        let mtag = self.micro_tag();
+        if mtag != 0 {
+            let mut st = (self.lo_u64() as u32)
+                ^ ((self.lo_u64() >> 32) as u32).rotate_left(7)
+                ^ (self.hi_u64() as u32).rotate_left(13)
+                ^ ((mtag as u32).wrapping_mul(0x9E37_79B9));
+            let mut nb = 0usize;
+            while nb < 13 {
+                st = st.wrapping_add((self.0[nb] as u32).wrapping_mul(0x85EB_CA6B)).rotate_left(5);
+                nb += 1;
+            }
+            let mut ai = 0usize;
+            while ai < NUM_ATTRS {
+                if (!is_gk && ai >= ATTR_GK_REFLEXES && ai <= ATTR_GK_COMMAND_AREA)
+                    || (is_gk && ai >= ATTR_FINISHING && ai <= ATTR_HEADING)
+                {
+                    ai += 1;
+                    continue;
+                }
+                st = st.wrapping_add(0x9E37_79B9);
+                let mut z = st;
+                z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6B);
+                z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35);
+                z ^= z >> 16;
+                let jitter = ((z % 521) as i32) - 260; // [-260..+260] bps
+                attrs[ai] = b((attrs[ai] as i32) + jitter);
+                ai += 1;
+            }
+        }
 
         PlayerProfile {
             primary_pos: p_pos,
