@@ -1358,9 +1358,22 @@ pub fn evaluate_markov_trajectory_model(
     let neg_vel = (-vel_bps).max(0) as u64;
     let pos_acc = accel_bps.max(0) as u64;
 
-    let drive_up = ((pos_vel * 2) + pos_acc + (precursor_boost_bps / 2) + (spread_bps / 3)).min(5_200);
+    let eff_prec = if pos_vel > 0 || pos_acc > 0 {
+        precursor_boost_bps / 2
+    } else {
+        precursor_boost_bps / 5
+    };
+    let drive_up = ((pos_vel * 2) + pos_acc + eff_prec + (spread_bps / 4)).min(5_200);
     let drive_down = ((neg_vel * 2) + if accel_bps < 0 { (-accel_bps) as u64 / 2 } else { 0 }).min(4_800);
-    let prox_push = (proximity_bps / 4).min(2_500);
+    // Gate proximity push by active trajectory/precursors so flat sub-threshold readings don't compound into S3
+    let raw_prox_push = (proximity_bps / 4).min(2_500);
+    let prox_push = if pos_vel > 40 || pos_acc > 40 {
+        raw_prox_push
+    } else if precursor_boost_bps >= 2_500 {
+        raw_prox_push / 3
+    } else {
+        raw_prox_push / 5
+    };
 
     let mut p = [[0u64; 5]; 5];
 
