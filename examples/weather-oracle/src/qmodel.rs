@@ -1039,20 +1039,22 @@ pub fn evaluate_onchain_actuarial_model_with_regime(
         synop_amp_bps = synop_amp_bps.clamp(10_000, 19_500);
     }
 
-    // Horizon-Aware Bayesian Shrinkage:
-    // Short horizon (<= 72h): ~82% live 5-agency NWP + ~18% Climatology/Regime.
-    // Beyond 72h -> 30d+ Seasonal Cat Bonds: deterministic NWP skill decays smoothly to 12%,
-    // shifting 88% weight onto Seasonal Climatology + External Regime Prior (`ECMWF-SEAS5` / Institutional)!
+    // Markov-First Recency Weighting (v3.0):
+    // Disasters & extreme weather evolve along recent synoptic/geophysical trajectories rather than
+    // reverting to 40-year historical averages. Even on multi-week horizons, keep >= 75% weight on
+    // live 5-agency state & recent observations unless an explicit forward ensemble (`active_prior`) is set.
     const BLOCKS_PER_14D: u64 = 302_400;
     let w_nwp_bps: u64 = if n == 0 {
         0
     } else if rem_blks <= BLOCKS_PER_72H {
-        8_600u64.saturating_sub((lead_72h_bps * 1_200) / 10_000)
+        9_400u64.saturating_sub((lead_72h_bps * 600) / 10_000)
     } else if rem_blks <= BLOCKS_PER_14D {
         let frac_14d = ((rem_blks - BLOCKS_PER_72H) * 10_000) / (BLOCKS_PER_14D - BLOCKS_PER_72H);
-        7_400u64.saturating_sub((frac_14d * 5_600) / 10_000)
+        8_800u64.saturating_sub((frac_14d * 1_300) / 10_000)
+    } else if active_prior {
+        6_500u64
     } else {
-        1_200u64
+        7_500u64
     };
     let w_clim_bps: u64 = 10_000 - w_nwp_bps;
 
@@ -1206,5 +1208,326 @@ pub fn evaluate_onchain_actuarial_model_with_regime(
         pure_loss_bps,
         wang_technical_bps,
         locked_floor_bps,
+    }
+}
+
+// ============================================================================
+// v3.0 5-STATE NON-HOMOGENEOUS MARKOV REGIME-TRAJECTORY ENGINE
+// ============================================================================
+//
+// Models extreme weather & natural disasters as a state-dependent Markov process driven by
+// recent velocity (`dx/dt`), acceleration (`d²x/dt²`), and physical precursor couplings rather
+// than reverting to static historical climatology:
+//   S0: QUIESCENT    (Calm / stable baseline, flat or receding gradient)
+//   S1: PRECURSOR    (Early physical precursor active or positive drift toward trigger)
+//   S2: INTENSIFYING (Rapid intensification: positive velocity + acceleration / coupling)
+//   S3: CRITICAL     (Trigger threshold breached or imminent on current trajectory)
+//   S4: DECAYING     (Post-peak / receding away from trigger)
+
+pub const MARKOV_STATE_QUIESCENT: u8 = 0;
+pub const MARKOV_STATE_PRECURSOR: u8 = 1;
+pub const MARKOV_STATE_INTENSIFYING: u8 = 2;
+pub const MARKOV_STATE_CRITICAL: u8 = 3;
+pub const MARKOV_STATE_DECAYING: u8 = 4;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarkovTrajectoryOutput {
+    pub current_state: u8,
+    pub velocity_bps: i32,
+    pub accel_bps: i32,
+    pub proximity_bps: u16,
+    pub horizon_probs_bps: [u16; 5],
+    pub markov_pure_bps: u64,
+    pub markov_wang_bps: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_markov_trajectory_model(
+    metric_kind: u8,
+    direction: u8,
+    payout_mode: u8,
+    attach_val: i64,
+    exhaust_val: i64,
+    live_med_x100: i64,
+    ens_spread_x100: u64,
+    synop_amp_bps: u64,
+    rem_horizon_bps: u16,
+    locked_floor_bps: u64,
+    history_chronological: &[(u64, i64, u64)],
+) -> MarkovTrajectoryOutput {
+    let sgn: i128 = if direction == 2 { -1 } else { 1 };
+    let raw_span = (exhaust_val as i128 - attach_val as i128).unsigned_abs();
+    let char_span = raw_span
+        .max((attach_val.unsigned_abs() as u128) / 4)
+        .max(200) as i128;
+
+    // 1. Proximity to Attachment in `[0 .. 10_000]` bps (`10_000` = at or past Attachment)
+    let signed_gap_to_attach = (attach_val as i128 - live_med_x100 as i128) * sgn;
+    let proximity_bps: u64 = if signed_gap_to_attach <= 0 {
+        10_000
+    } else {
+        let ratio = ((signed_gap_to_attach * 10_000) / (char_span * 2)).min(10_000) as u64;
+        10_000u64.saturating_sub(ratio)
+    };
+
+    // 2. Exponentially-weighted recent velocity (`dx/dt`) & acceleration (`d²x/dt²`)
+    //    Positive `vel_bps` ALWAYS means moving TOWARD the disaster threshold!
+    let h_len = history_chronological.len();
+    let (vel_bps, accel_bps): (i64, i64) = if h_len >= 2 {
+        let start = h_len.saturating_sub(9);
+        let slice = &history_chronological[start..];
+        let m = slice.len();
+        let mut recent_num: i128 = 0;
+        let mut recent_den: i128 = 0;
+        let mut prior_num: i128 = 0;
+        let mut prior_den: i128 = 0;
+        let split_idx = m / 2;
+
+        let mut i = 1usize;
+        while i < m {
+            let d_val = (slice[i].1 as i128 - slice[i - 1].1 as i128) * sgn;
+            let step_bps = ((d_val * 10_000) / char_span).clamp(-8_000, 8_000);
+            // Geometric recency weight: newest step gets 2^(i)
+            let w: i128 = 1i128 << (i.min(8) as u32);
+            if i > split_idx {
+                recent_num += step_bps * w;
+                recent_den += w;
+            } else {
+                prior_num += step_bps * w;
+                prior_den += w;
+            }
+            i += 1;
+        }
+        let v_rec = if recent_den > 0 { (recent_num / recent_den) as i64 } else { 0 };
+        let v_pri = if prior_den > 0 { (prior_num / prior_den) as i64 } else { v_rec };
+        (v_rec.clamp(-6_000, 6_000), (v_rec - v_pri).clamp(-6_000, 6_000))
+    } else {
+        (0, 0)
+    };
+
+    let precursor_boost_bps = synop_amp_bps.saturating_sub(10_000).min(12_000);
+    let spread_bps = (((ens_spread_x100 as i128) * 10_000) / char_span).clamp(0, 6_000) as u64;
+
+    // 3. Classify current synoptic/geophysical state S_t in {0..4}
+    let current_state: u8 = if proximity_bps >= 9_500 || locked_floor_bps >= 2_500 {
+        MARKOV_STATE_CRITICAL
+    } else if vel_bps >= 220 && (accel_bps >= -40 || proximity_bps >= 6_200 || precursor_boost_bps >= 1_800) {
+        MARKOV_STATE_INTENSIFYING
+    } else if vel_bps <= -180 && proximity_bps >= 3_500 {
+        MARKOV_STATE_DECAYING
+    } else if vel_bps > 45 || precursor_boost_bps >= 900 || proximity_bps >= 8_200 || spread_bps >= 1_800 {
+        MARKOV_STATE_PRECURSOR
+    } else {
+        MARKOV_STATE_QUIESCENT
+    };
+
+    // Initial state belief vector pi_0 (softened around `current_state` for smooth transitions, sum == 10_000)
+    let mut pi = [0u64; 5];
+    pi[current_state as usize] = 7_600;
+    match current_state {
+        MARKOV_STATE_QUIESCENT => {
+            pi[1] = 1_800;
+            pi[4] = 600;
+        }
+        MARKOV_STATE_PRECURSOR => {
+            pi[0] = 900;
+            pi[2] = 1_200;
+            pi[3] = 300;
+        }
+        MARKOV_STATE_INTENSIFYING => {
+            pi[1] = 800;
+            pi[3] = 1_300;
+            pi[4] = 300;
+        }
+        MARKOV_STATE_CRITICAL => {
+            pi[2] = 1_800;
+            pi[4] = 600;
+        }
+        _ => {
+            pi[0] = 1_600;
+            pi[1] = 800;
+        }
+    }
+
+    // 4. Construct trajectory-conditioned 5x5 row-stochastic transition matrix P (rows sum to 10_000 bps)
+    let pos_vel = vel_bps.max(0) as u64;
+    let neg_vel = (-vel_bps).max(0) as u64;
+    let pos_acc = accel_bps.max(0) as u64;
+
+    let drive_up = ((pos_vel * 2) + pos_acc + (precursor_boost_bps / 2) + (spread_bps / 3)).min(5_200);
+    let drive_down = ((neg_vel * 2) + if accel_bps < 0 { (-accel_bps) as u64 / 2 } else { 0 }).min(4_800);
+    let prox_push = (proximity_bps / 4).min(2_500);
+
+    let mut p = [[0u64; 5]; 5];
+
+    // Row 0 (Quiescent -> can wake into Precursor or Intensifying on sudden precursor/velocity jump)
+    let p01 = (900 + drive_up / 2).min(4_800);
+    let p02 = (120 + drive_up / 5).min(2_000);
+    p[0] = [10_000 - p01 - p02, p01, p02, 0, 0];
+
+    // Row 1 (Precursor -> escalates to Intensifying on positive velocity/precursors, or relaxes to Quiescent/Decaying)
+    let p12 = (1_400 + (drive_up * 3) / 5 + prox_push / 3).min(5_800);
+    let p13 = (150 + prox_push / 3 + pos_acc / 4).min(2_200);
+    let p14 = (600 + drive_down / 2).min(10_000 - p12 - p13 - 500);
+    let p10 = 400.min(10_000 - p12 - p13 - p14);
+    p[1] = [p10, 10_000 - p10 - p12 - p13 - p14, p12, p13, p14];
+
+    // Row 2 (Intensifying -> surges into Critical Trigger if trajectory sustains, or stalls into Precursor/Decaying)
+    let p23 = (1_800 + (drive_up * 3) / 5 + (prox_push * 3) / 4).min(6_800);
+    let p24 = (450 + drive_down / 2).min(10_000 - p23 - 800);
+    let p21 = 550.min(10_000 - p23 - p24);
+    p[2] = [0, p21, 10_000 - p21 - p23 - p24, p23, p24];
+
+    // Row 3 (Critical Trigger -> semi-absorbing for extremum perils within coverage window!)
+    let is_extremum_peril = metric_kind != 5;
+    if is_extremum_peril {
+        p[3] = [0, 0, 400, 9_400, 200];
+    } else {
+        let p34 = (1_200 + drive_down / 2).min(4_500);
+        p[3] = [0, 0, 1_000, 9_000 - p34, p34];
+    }
+
+    // Row 4 (Decaying -> relaxes to Quiescent, or re-intensifies if secondary wave/aftershock hits)
+    let p40 = (2_800 + drive_down / 2).min(6_800);
+    let p41 = (600 + drive_up / 3).min(10_000 - p40 - 400);
+    p[4] = [p40, p41, 0, 0, 10_000 - p40 - p41];
+
+    // 5. K-step Chapman-Kolmogorov forward rollout (`pi_{k+1} = pi_k * P`)
+    let k_steps = (2 + ((rem_horizon_bps as usize) * 6) / 10_000).clamp(1, 8);
+    let mut step = 0usize;
+    while step < k_steps {
+        let mut next = [0u64; 5];
+        let mut i = 0usize;
+        while i < 5 {
+            let mut j = 0usize;
+            while j < 5 {
+                next[j] += (pi[i] * p[i][j]) / 10_000;
+                j += 1;
+            }
+            i += 1;
+        }
+        let sum: u64 = next[0] + next[1] + next[2] + next[3] + next[4];
+        if sum < 10_000 {
+            next[current_state as usize] += 10_000 - sum;
+        }
+        pi = next;
+        step += 1;
+    }
+
+    // 6. State-conditioned trajectory emission payoffs (relative to current live state x_t, NOT historical mean!)
+    let drift_proj = ((vel_bps.max(0) as i128) * char_span * (k_steps as i128)) / (10_000 * 2);
+    let spread_step = ens_spread_x100.max((char_span as u64) / 8) as i128;
+
+    let state_proj_offsets: [i128; 5] = [
+        -(spread_step / 4),                                  // S0 Quiescent
+        (drift_proj / 2) + (spread_step / 2),                // S1 Precursor
+        drift_proj + (spread_step * 5) / 4,                  // S2 Intensifying
+        drift_proj + char_span.max(spread_step * 2),         // S3 Critical Trigger
+        -(spread_step / 2),                                  // S4 Decaying
+    ];
+
+    let mut pure_acc: u128 = 0;
+    let mut wang_acc: u128 = 0;
+    // Risk-neutral distortion tilts weight onto S2 (Intensifying) & S3 (Critical) for catastrophe tail load
+    let state_risk_mult_bps: [u128; 5] = [7_800, 9_600, 12_200, 14_200, 8_200];
+    let mut wang_norm: u128 = 0;
+
+    let mut s = 0usize;
+    while s < 5 {
+        let sim_val = (live_med_x100 as i128 + sgn * state_proj_offsets[s])
+            .clamp(i64::MIN as i128 / 2, i64::MAX as i128 / 2) as i64;
+        let state_pay_bps = compute_parametric_payout_bps(
+            sim_val,
+            direction,
+            payout_mode,
+            attach_val,
+            exhaust_val,
+        );
+        // In S3 (Critical), even if linear ramp starts near attachment, ensure realistic conditional severity
+        let eff_pay = if s == 3 {
+            state_pay_bps.max(if payout_mode == 1 { 10_000 } else { 5_800 })
+        } else if s == 2 {
+            state_pay_bps.max(if payout_mode == 1 { 3_500 } else { 2_200 })
+        } else {
+            state_pay_bps
+        } as u128;
+
+        let w_p = pi[s] as u128;
+        let w_q = (w_p * state_risk_mult_bps[s]) / 10_000;
+        pure_acc += eff_pay * w_p;
+        wang_acc += eff_pay * w_q;
+        wang_norm += w_q;
+        s += 1;
+    }
+
+    let markov_pure = ((pure_acc / 10_000) as u64)
+        .max(locked_floor_bps)
+        .clamp(100, 9_900);
+    let raw_wang = if wang_norm > 0 {
+        (wang_acc / wang_norm) as u64
+    } else {
+        markov_pure + 120
+    };
+    let markov_wang = raw_wang
+        .max(markov_pure.saturating_add(85))
+        .max(locked_floor_bps)
+        .clamp(160, 9_900);
+
+    MarkovTrajectoryOutput {
+        current_state,
+        velocity_bps: vel_bps as i32,
+        accel_bps: accel_bps as i32,
+        proximity_bps: proximity_bps as u16,
+        horizon_probs_bps: [
+            pi[0] as u16,
+            pi[1] as u16,
+            pi[2] as u16,
+            pi[3] as u16,
+            pi[4] as u16,
+        ],
+        markov_pure_bps: markov_pure,
+        markov_wang_bps: markov_wang,
+    }
+}
+
+#[cfg(test)]
+mod markov_tests {
+    use super::*;
+
+    #[test]
+    fn test_markov_trajectory_outperforms_flat_history_on_rapid_intensification() {
+        // Rainfall peril: Attach = 50.0mm (5000), Exhaust = 100.0mm (10000)
+        // Case A: Flat / quiescent history around 28.0mm
+        let flat_hist = [
+            (10, 2800, 400),
+            (20, 2790, 400),
+            (30, 2810, 400),
+            (40, 2800, 400),
+        ];
+        let out_flat = evaluate_markov_trajectory_model(
+            1, 1, 2, 5000, 10000, 2800, 180, 10_000, 6_000, 0, &flat_hist,
+        );
+
+        // Case B: Same current level (28.0mm), but rapidly intensifying Markov trajectory (8 -> 13 -> 20 -> 28mm) + falling pressure!
+        let surge_hist = [
+            (10, 800, 200),
+            (20, 1300, 350),
+            (30, 2000, 700),
+            (40, 2800, 1200),
+        ];
+        let out_surge = evaluate_markov_trajectory_model(
+            1, 1, 2, 5000, 10000, 2800, 350, 13_200, 6_000, 0, &surge_hist,
+        );
+
+        assert_eq!(out_flat.current_state, MARKOV_STATE_QUIESCENT);
+        assert_eq!(out_surge.current_state, MARKOV_STATE_INTENSIFYING);
+        assert!(out_surge.velocity_bps > 900);
+        assert!(out_surge.accel_bps > 0);
+        assert!(
+            out_surge.markov_wang_bps > out_flat.markov_wang_bps * 2,
+            "Intensifying trajectory hazard ({}) must dramatically exceed flat state ({})",
+            out_surge.markov_wang_bps,
+            out_flat.markov_wang_bps
+        );
     }
 }

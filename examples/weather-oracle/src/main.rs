@@ -1189,7 +1189,7 @@ fn evaluate_peril_actuarial_snapshot(
         0
     };
 
-    let q_out = qmodel::evaluate_onchain_actuarial_model_with_regime(
+    let mut q_out = qmodel::evaluate_onchain_actuarial_model_with_regime(
         meta.coords_packed,
         meta.metric_kind,
         meta.direction,
@@ -1205,6 +1205,41 @@ fn evaluate_peril_actuarial_snapshot(
         eff_doy,
         ext_prior,
     );
+
+    // Incorporate v3.0 5-State Non-Homogeneous Markov Regime-Trajectory Process over recent telemetry
+    let mut ring_pts = [(0u64, 0i64, 0u64); HISTORY_RING_CAP];
+    let ring_cnt = read_ordered_history(peril_id, meta.history_total, &mut ring_pts);
+    let mut hist_buf = [(0u64, 0i64, 0u64); HISTORY_RING_CAP + 1];
+    hist_buf[..ring_cnt].copy_from_slice(&ring_pts[..ring_cnt]);
+    let mut hist_cnt = ring_cnt;
+    if any_synop || hist_cnt > 0 {
+        if hist_cnt == 0 || hist_buf[hist_cnt - 1].0 < current_block {
+            hist_buf[hist_cnt] = (current_block, live_med, q_out.wang_technical_bps);
+            hist_cnt += 1;
+        }
+        let mkv = qmodel::evaluate_markov_trajectory_model(
+            meta.metric_kind,
+            meta.direction,
+            meta.payout_mode,
+            meta.attach_val,
+            meta.exhaust_val,
+            live_med,
+            q_out.ensemble_spread_x100,
+            q_out.synop_amp_bps,
+            q_out.rem_horizon_bps,
+            q_out.locked_floor_bps,
+            &hist_buf[..hist_cnt],
+        );
+        let w_mkv: u64 = if hist_cnt >= 3 { 7_800 } else { 6_200 };
+        let w_ens: u64 = 10_000 - w_mkv;
+        q_out.pure_loss_bps = ((mkv.markov_pure_bps * w_mkv + q_out.pure_loss_bps * w_ens) / 10_000)
+            .max(q_out.locked_floor_bps)
+            .clamp(100, 9_900);
+        q_out.wang_technical_bps = ((mkv.markov_wang_bps * w_mkv + q_out.wang_technical_bps * w_ens) / 10_000)
+            .max(q_out.pure_loss_bps.saturating_add(50))
+            .max(q_out.locked_floor_bps)
+            .clamp(150, 9_900);
+    }
 
     (q_out, realized_med, live_med, bft_synop)
 }
