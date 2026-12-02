@@ -1323,29 +1323,33 @@ pub fn evaluate_markov_trajectory_model(
 
     // Initial state belief vector pi_0 (softened around `current_state` for smooth transitions, sum == 10_000)
     let mut pi = [0u64; 5];
-    pi[current_state as usize] = 7_600;
     match current_state {
         MARKOV_STATE_QUIESCENT => {
-            pi[1] = 1_800;
-            pi[4] = 600;
+            pi[0] = 8_800;
+            pi[1] = 900;
+            pi[4] = 300;
         }
         MARKOV_STATE_PRECURSOR => {
             pi[0] = 900;
+            pi[1] = 7_600;
             pi[2] = 1_200;
             pi[3] = 300;
         }
         MARKOV_STATE_INTENSIFYING => {
             pi[1] = 800;
+            pi[2] = 7_600;
             pi[3] = 1_300;
             pi[4] = 300;
         }
         MARKOV_STATE_CRITICAL => {
             pi[2] = 1_800;
+            pi[3] = 7_600;
             pi[4] = 600;
         }
         _ => {
             pi[0] = 1_600;
             pi[1] = 800;
+            pi[4] = 7_600;
         }
     }
 
@@ -1360,22 +1364,22 @@ pub fn evaluate_markov_trajectory_model(
 
     let mut p = [[0u64; 5]; 5];
 
-    // Row 0 (Quiescent -> can wake into Precursor or Intensifying on sudden precursor/velocity jump)
-    let p01 = (900 + drive_up / 2).min(4_800);
-    let p02 = (120 + drive_up / 5).min(2_000);
+    // Row 0 (Quiescent -> calm baseline stays mostly S0 unless positive velocity/precursor jump drives S1/S2)
+    let p01 = (240 + (drive_up * 3) / 4).min(5_200);
+    let p02 = (30 + drive_up / 3).min(2_200);
     p[0] = [10_000 - p01 - p02, p01, p02, 0, 0];
 
     // Row 1 (Precursor -> escalates to Intensifying on positive velocity/precursors, or relaxes to Quiescent/Decaying)
-    let p12 = (1_400 + (drive_up * 3) / 5 + prox_push / 3).min(5_800);
-    let p13 = (150 + prox_push / 3 + pos_acc / 4).min(2_200);
-    let p14 = (600 + drive_down / 2).min(10_000 - p12 - p13 - 500);
-    let p10 = 400.min(10_000 - p12 - p13 - p14);
+    let p12 = (550 + (drive_up * 4) / 5 + prox_push / 3).min(6_200);
+    let p13 = (60 + prox_push / 3 + pos_acc / 3).min(2_400);
+    let p14 = (900 + drive_down / 2).min(10_000 - p12 - p13 - 600);
+    let p10 = (1_200 + drive_down / 3).min(10_000 - p12 - p13 - p14);
     p[1] = [p10, 10_000 - p10 - p12 - p13 - p14, p12, p13, p14];
 
     // Row 2 (Intensifying -> surges into Critical Trigger if trajectory sustains, or stalls into Precursor/Decaying)
-    let p23 = (1_800 + (drive_up * 3) / 5 + (prox_push * 3) / 4).min(6_800);
-    let p24 = (450 + drive_down / 2).min(10_000 - p23 - 800);
-    let p21 = 550.min(10_000 - p23 - p24);
+    let p23 = (1_400 + (drive_up * 3) / 4 + (prox_push * 3) / 4).min(7_200);
+    let p24 = (550 + drive_down / 2).min(10_000 - p23 - 800);
+    let p21 = 650.min(10_000 - p23 - p24);
     p[2] = [0, p21, 10_000 - p21 - p23 - p24, p23, p24];
 
     // Row 3 (Critical Trigger -> semi-absorbing for extremum perils within coverage window!)
