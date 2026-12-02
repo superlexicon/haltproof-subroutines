@@ -1,0 +1,13 @@
+[package]
+name = "oracle-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stateless On-Chain Feed, Connector & Reporter Directory HFS for SuperOracle (Zero Local DB)"
+
+[[bin]]
+name = "oracle_registry"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }

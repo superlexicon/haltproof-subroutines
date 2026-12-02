@@ -42,6 +42,8 @@ members = [
     "examples/world-cup-pusd-pool",
     "examples/weather-oracle",
     "examples/weather-insurance",
+    "examples/oracle-registry",
+    "examples/super-oracle",
 ]
 
 [workspace.package]

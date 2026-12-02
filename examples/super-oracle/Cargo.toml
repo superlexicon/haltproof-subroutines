@@ -1,0 +1,13 @@
+[package]
+name = "super-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified Bonded Multi-Domain BFT SuperOracle HFS (Scalar Streams, Discrete Outcomes & Digest Attestations)"
+
+[[bin]]
+name = "super_oracle"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }
