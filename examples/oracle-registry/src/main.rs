@@ -61,7 +61,13 @@ pub const CAP_AIR_ENVIRONMENTAL: u64 = 1 << 11;
 pub const CAP_ENERGY_GRID_CARBON: u64 = 1 << 12;
 pub const CAP_SPACE_WEATHER_RF: u64 = 1 << 13;
 pub const CAP_SHIPPING_TRANSIT: u64 = 1 << 14;
-pub const CAP_ALL_PUBLIC: u64 = 0x7FFF;
+pub const CAP_NET_CLOUD_SLA: u64 = 1 << 15;
+pub const CAP_MARITIME_FREIGHT: u64 = 1 << 16;
+pub const CAP_POWER_COMMODITIES: u64 = 1 << 17;
+pub const CAP_SOVEREIGN_RATES: u64 = 1 << 18;
+pub const CAP_BEACON_ANCHORS: u64 = 1 << 19;
+pub const CAP_CIVIL_CYBER_ALERTS: u64 = 1 << 20;
+pub const CAP_ALL_PUBLIC: u64 = (1u64 << 63) - 1;
 
 pub const ERR_NOT_INITIALIZED: i32 = -10;
 pub const ERR_ALREADY_INITIALIZED: i32 = -11;
@@ -416,7 +422,7 @@ fn handle_register_feed(args: &CalldataReader) -> Result<(), i32> {
 
     let (schema_kind, connector_kind, quorum_m) = unpack_feed_rules(rules_packed);
     if !(1..=3).contains(&schema_kind)
-        || !(1..=15).contains(&connector_kind)
+        || !(1..=63).contains(&connector_kind)
         || !(1..=9).contains(&quorum_m)
         || label.is_empty()
         || label.len() > MAX_LABEL_LEN
