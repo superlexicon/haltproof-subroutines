@@ -118,6 +118,8 @@ Each HFS owns an isolated persistent key-value store. Passing `&[]` to `storage:
 - `storage::set_address(key: &[u8], addr: &[u8; 20])`
 - `storage::get_bytes32(key: &[u8]) -> Option<[u8; 32]>`
 - `storage::get_into(key: &[u8], out: &mut [u8]) -> Option<usize>` — Copies up to `out.len()` bytes into `out` and returns total stored byte length (`None` if key absent).
+- `storage::get_slice(key: &[u8], val_offset: usize, out: &mut [u8]) -> Option<usize>` — Reads a sub-slice `[val_offset .. val_offset + out.len()]` of a large stored blob in $O(\text{slice})$ host gas without reading the full value; returns total stored byte length (`None` if absent).
+- `storage::patch_slice(key: &[u8], val_offset: usize, data: &[u8]) -> Result<usize, i32>` — Overwrites `[val_offset .. val_offset + data.len()]` in place (auto-extending with zero-bytes up to `64 KiB` if needed), ideal for circular time-series ring buffers and bitmaps.
 - `storage::get_ref(key: &[u8]) -> Option<&'static [u8]>` — Borrows `VAL_BUF` directly (**warning**: overwritten by the very next `storage::get_*` call; prefer `get_into` when reading multiple keys).
 - `storage::set(key: &[u8], val: &[u8])` — Writes arbitrary bytes (`val = &[]` clears the key).
 
@@ -170,7 +172,19 @@ let cd = CallEncoder::<128>::new(selector("balanceOf(address)"))
 let enc = CallEncoder::<128>::new(selector("balanceOf(address)")).push_address(&holder);
 let bal: u64 = call::call_u64(&ledger_addr, enc.as_slice())?;
 ```
-Helpers: `call::call_u64`, `call::call_bool`, `call::call_raw`, `call::call_into`, `call::call_abi_bytes_into`. (Specialized domain modules also exist under `hps_sdk::{governance, ifrs, social, spatial, vrf, bulletproofs}`.)
+Helpers: `call::call_u64`, `call::call_bool`, `call::call_raw`, `call::call_into`, `call::call_abi_bytes_into`, plus read-only **`STATICCALL`** helpers (`call::static_call_raw`, `call::static_call_into`, `call::static_call_u64`) that guarantee zero state mutation or event emission across the entire sub-call tree (`Err(-105)` on violation) while skipping `StorageTree` checkpoint clones on the host. (Specialized domain modules also exist under `hps_sdk::{governance, ifrs, social, spatial, vrf, bulletproofs}`.)
+
+### 3.6b `hps_sdk::ml` & `hps_sdk::crypto` — Deterministic TinyML & Hardware Crypto Host Kernels
+All matrix and cryptographic kernels execute inside native C/Rust host syscalls using 100% associative integer arithmetic (zero IEEE-754 floats), guaranteeing bit-identical outputs across x86_64, ARM64, and RISC-V validators:
+- **Quantized `int8` / `Q32` / `GF(2^8)` Linear Algebra (`hps_sdk::ml`)**:
+  - `ml::dense_i8_relu(x: &[i8], w_t: &[i8], bias: &[i32], out: &mut [i8], in_dim, out_dim, mult: i32, shift: u32, act: u32) -> Result<(), i32>` — Single-batch quantized `int8` dense layer (`act = ml::ACT_NONE | ml::ACT_RELU | ml::ACT_RELU6`). Pin model weights as `static` arrays in `.rodata` for zero storage-read overhead!
+  - `ml::conv1d_valid_i8_relu(seq_in: &[i8], kernel_w: &[i8], bias: &[i32], out: &mut [i8], seq_len, in_ch, kernel_len, out_ch, mult, shift, act, col_scratch: &mut [i8], acc_scratch: &mut [i32]) -> Result<usize, i32>` — Valid-padding 1D-CNN layer via `im2col` + host `matmul_i8_acc32`.
+  - Low-level kernels: `ml::matmul_i8_acc32`, `ml::requant_relu_i8`, `ml::matmul_q32` (`i64` fixed-point via `i128` intermediates), and `ml::gf256_matmul` (AES polynomial `0x11B` Reed-Solomon erasure coding).
+- **Hardware Attestation & Classical Signatures (`hps_sdk::crypto`)**:
+  - `crypto::verify_p256_sha256(msg: &[u8], sig64: &[u8; 64], pk: &[u8]) -> bool` — Native **NIST P-256 (`secp256r1`)** ECDSA verification (`33`-byte compressed or `65`-byte SEC1 pubkey, low-$S$ enforced) for `ATECC608B` secure elements and Apple/Android WebAuthn Passkeys.
+  - `crypto::ecrecover_secp256k1(hash32: &[u8; 32], v: u8, sig64: &[u8; 64]) -> Option<[u8; 20]>` & `crypto::verify_secp256k1_eoa(...) -> bool` — EIP-2 low-$S$ `secp256k1` recovery.
+  - `crypto::verify_ed25519_strict(msg: &[u8], sig64: &[u8; 64], pk32: &[u8; 32]) -> bool` — Strict ZIP-215 / RFC 8032 Ed25519 verification.
+  - `crypto::sha256(data: &[u8]) -> [u8; 32]` & `crypto::keccak256_host(data: &[u8]) -> [u8; 32]`.
 
 ### 3.7 Native Unit Tests (`#[cfg(test)]` with `hps_sdk::mock`)
 `std` (`Vec`, `assert_eq!`) **is** available inside `#[cfg(test)] mod tests` for instant native `cargo test` runs:

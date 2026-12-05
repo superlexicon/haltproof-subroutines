@@ -1,0 +1,13 @@
+[package]
+name = "treasury-guard-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stateful Corporate Treasury Drain Anomaly Guard (Passkey 2FA) & Urban Mobility ETA TinyML Haltproof Subroutine"
+
+[[bin]]
+name = "treasury_guard_ml"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }

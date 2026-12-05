@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod host_kernels;
 pub mod pq;
 pub mod short_uuid;
 pub mod sovereign;

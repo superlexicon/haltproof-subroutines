@@ -982,7 +982,11 @@ pub async fn compile_rust_hfs_source(
         .arg("-C")
         .arg("strip=symbols")
         .arg("-C")
-        .arg("link-arg=--initial-memory=2097152")
+        .arg("link-arg=-zstack-size=327680")
+        .arg("-C")
+        .arg("link-arg=--global-base=1310720")
+        .arg("-C")
+        .arg("link-arg=--initial-memory=3145728")
         .arg("-C")
         .arg("link-arg=--max-memory=4194304")
         .arg("--extern")
@@ -1479,7 +1483,9 @@ strip = true
     );
     let cargo_cfg = r#"[target.wasm32-unknown-unknown]
 rustflags = [
-  "-C", "link-arg=--initial-memory=2097152",
+  "-C", "link-arg=-zstack-size=327680",
+  "-C", "link-arg=--global-base=1310720",
+  "-C", "link-arg=--initial-memory=3145728",
   "-C", "link-arg=--max-memory=4194304",
 ]
 "#;

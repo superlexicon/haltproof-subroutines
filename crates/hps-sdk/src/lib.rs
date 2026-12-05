@@ -16,9 +16,11 @@
 
 pub mod bulletproofs;
 pub mod circuit_breaker;
+pub mod crypto;
 pub mod governance;
 pub mod ifrs;
 pub mod keccak;
+pub mod ml;
 pub mod social;
 pub mod spatial;
 pub mod vrf;
@@ -86,6 +88,27 @@ mod sys {
             ret_ptr: i32,
             ret_cap: i32,
         ) -> i32;
+        pub fn host_static_call_contract(
+            target_ptr: i32,
+            cd_ptr: i32,
+            cd_len: i32,
+            ret_ptr: i32,
+            ret_cap: i32,
+        ) -> i32;
+        pub fn host_state_get_slice(
+            key_ptr: i32,
+            key_len: i32,
+            val_offset: i32,
+            out_ptr: i32,
+            out_len: i32,
+        ) -> i32;
+        pub fn host_state_patch_slice(
+            key_ptr: i32,
+            key_len: i32,
+            val_offset: i32,
+            in_ptr: i32,
+            in_len: i32,
+        ) -> i32;
     }
 }
 
@@ -117,6 +140,8 @@ pub mod mock {
         pub chain_id: [u8; 16],
         pub events: Vec<EmittedEvent>,
         pub return_data: Vec<u8>,
+        pub read_only: bool,
+        pub static_violation: bool,
     }
 
     thread_local! {
@@ -190,24 +215,62 @@ pub mod mock {
 
     /// Execute a registered HPS as a top-level transaction with atomic revert semantics on `ret < 0`.
     pub fn transact_as(sender: [u8; 20], target: [u8; 20], calldata: &[u8]) -> Result<Vec<u8>, i32> {
+        transact_with_mode(sender, target, calldata, false)
+    }
+
+    /// Execute a registered HPS in sticky read-only (`static_call`) mode (`Err(-105)` on any state write or event).
+    pub fn transact_static_as(
+        sender: [u8; 20],
+        target: [u8; 20],
+        calldata: &[u8],
+    ) -> Result<Vec<u8>, i32> {
+        transact_with_mode(sender, target, calldata, true)
+    }
+
+    fn transact_with_mode(
+        sender: [u8; 20],
+        target: [u8; 20],
+        calldata: &[u8],
+        force_static: bool,
+    ) -> Result<Vec<u8>, i32> {
         let handler = HOST.with(|h| h.borrow().handlers.get(&target).copied()).ok_or(-101)?;
         let snapshot = HOST.with(|h| {
             let mut b = h.borrow_mut();
-            let snap = (b.states.clone(), b.events.len(), b.sender, b.self_address, b.calldata.clone());
+            let prev_ro = b.read_only;
+            let prev_sv = b.static_violation;
+            let snap = (
+                b.states.clone(),
+                b.events.len(),
+                b.sender,
+                b.self_address,
+                b.calldata.clone(),
+                prev_ro,
+                prev_sv,
+            );
             b.sender = sender;
             b.self_address = target;
             b.calldata = calldata.to_vec();
             b.return_data.clear();
+            b.read_only = prev_ro || force_static;
+            b.static_violation = false;
             snap
         });
 
         let code = handler(calldata);
         HOST.with(|h| {
             let mut b = h.borrow_mut();
+            let violated = b.static_violation;
             b.sender = snapshot.2;
             b.self_address = snapshot.3;
             b.calldata = snapshot.4;
-            if code >= 0 {
+            b.read_only = snapshot.5;
+            b.static_violation = snapshot.6;
+            if violated {
+                b.states = snapshot.0;
+                b.events.truncate(snapshot.1);
+                b.return_data.clear();
+                Err(-105)
+            } else if code >= 0 {
                 Ok(std::mem::take(&mut b.return_data))
             } else {
                 b.states = snapshot.0;
@@ -541,6 +604,10 @@ pub mod storage {
         {
             crate::mock::HOST.with(|h| {
                 let mut b = h.borrow_mut();
+                if b.read_only {
+                    b.static_violation = true;
+                    return;
+                }
                 let addr = b.self_address;
                 let map = b.states.entry(addr).or_default();
                 if val.is_empty() {
@@ -549,6 +616,81 @@ pub mod storage {
                     map.insert(key.to_vec(), val.to_vec());
                 }
             });
+        }
+    }
+
+    /// Read a byte sub-slice `[val_offset .. val_offset + out.len()]` without loading untouched
+    /// `32-byte` storage chunks. Returns `Some(total_stored_len)` if `key` exists, or `None` if absent.
+    pub fn get_slice(key: &[u8], val_offset: usize, out: &mut [u8]) -> Option<usize> {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            let total = sys::host_state_get_slice(
+                key.as_ptr() as i32,
+                key.len() as i32,
+                val_offset as i32,
+                out.as_mut_ptr() as i32,
+                out.len() as i32,
+            );
+            if total <= 0 {
+                None
+            } else {
+                Some(total as usize)
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::mock::HOST.with(|h| {
+                let b = h.borrow();
+                let v = b.states.get(&b.self_address)?.get(key)?;
+                if v.is_empty() {
+                    return None;
+                }
+                if val_offset < v.len() && !out.is_empty() {
+                    let end = val_offset.saturating_add(out.len()).min(v.len());
+                    let n = end - val_offset;
+                    out[..n].copy_from_slice(&v[val_offset..end]);
+                }
+                Some(v.len())
+            })
+        }
+    }
+
+    /// Overwrite `[val_offset .. val_offset + patch.len()]` in-place on an existing value without
+    /// changing its total length, charging modify gas ONLY on the touched `32-byte` chunks.
+    pub fn patch_slice(key: &[u8], val_offset: usize, patch: &[u8]) -> Result<(), i32> {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            let rc = sys::host_state_patch_slice(
+                key.as_ptr() as i32,
+                key.len() as i32,
+                val_offset as i32,
+                patch.as_ptr() as i32,
+                patch.len() as i32,
+            );
+            if rc == 1 {
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::mock::HOST.with(|h| {
+                let mut b = h.borrow_mut();
+                if b.read_only {
+                    b.static_violation = true;
+                    return Err(-105);
+                }
+                let addr = b.self_address;
+                let Some(v) = b.states.get_mut(&addr).and_then(|m| m.get_mut(key)) else {
+                    return Err(-104);
+                };
+                if v.is_empty() || val_offset.saturating_add(patch.len()) > v.len() {
+                    return Err(-104);
+                }
+                v[val_offset..val_offset + patch.len()].copy_from_slice(patch);
+                Ok(())
+            })
         }
     }
 
@@ -785,6 +927,61 @@ pub mod call {
             _ => Err(-104),
         }
     }
+
+    /// Invoke another HPS in sticky read-only (`static_call`) mode: any state mutation or event
+    /// emission inside the callee (or its nested subcalls) fails with `Err(-105)`.
+    pub fn static_call_raw(target: &[u8; 20], calldata: &[u8]) -> Result<&'static [u8], i32> {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            let res = sys::host_static_call_contract(
+                target.as_ptr() as i32,
+                calldata.as_ptr() as i32,
+                calldata.len() as i32,
+                layout::SUBCALL_RET_BUF as i32,
+                layout::SUBCALL_RET_CAP as i32,
+            );
+            if res < 0 {
+                return Err(res);
+            }
+            let n = (res as usize).min(layout::SUBCALL_RET_CAP);
+            Ok(core::slice::from_raw_parts(layout::SUBCALL_RET_BUF as *const u8, n))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let caller_self = crate::mock::HOST.with(|h| h.borrow().self_address);
+            let out = crate::mock::transact_static_as(caller_self, *target, calldata)?;
+            if out.is_empty() {
+                Ok(&[] as &'static [u8])
+            } else {
+                Ok(Box::leak(out.into_boxed_slice()) as &'static [u8])
+            }
+        }
+    }
+
+    /// Read-only `static_call` copying up to `out.len()` bytes of return payload into `out`.
+    pub fn static_call_into(
+        target: &[u8; 20],
+        calldata: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, i32> {
+        let raw = static_call_raw(target, calldata)?;
+        if raw.len() > out.len() {
+            return Err(-105);
+        }
+        out[..raw.len()].copy_from_slice(raw);
+        Ok(raw.len())
+    }
+
+    /// Read-only `static_call` decoding an ABI 32-byte `uint64` return word.
+    pub fn static_call_u64(target: &[u8; 20], calldata: &[u8]) -> Result<u64, i32> {
+        let ret = static_call_raw(target, calldata)?;
+        if ret.len() < 32 || ret[0..24] != [0u8; 24] {
+            return Err(-104);
+        }
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&ret[24..32]);
+        Ok(u64::from_be_bytes(b))
+    }
 }
 
 /// Structured return-buffer helpers for `eth_call` and HPS return data.
@@ -906,6 +1103,10 @@ pub mod events {
         {
             crate::mock::HOST.with(|h| {
                 let mut b = h.borrow_mut();
+                if b.read_only {
+                    b.static_violation = true;
+                    return;
+                }
                 let addr = b.self_address;
                 b.events.push(crate::mock::EmittedEvent {
                     address: addr,

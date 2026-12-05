@@ -1,0 +1,13 @@
+[package]
+name = "weather-hazard-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Autonomous 1D-CNN Synoptic Weather & Catastrophe Hazard Actuarial Pricing TinyML Haltproof Subroutine"
+
+[[bin]]
+name = "weather_hazard_ml"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }

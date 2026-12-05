@@ -42,6 +42,16 @@ const ALLOWED_ENV_IMPORTS: &[&str] = &[
     "host_he_lagrange_decrypt",
     "host_bp_verify_range_u64",
     "host_bp_verify_r1cs",
+    "host_static_call_contract",
+    "host_keccak256",
+    "host_sha256",
+    "host_sig_verify",
+    "host_state_get_slice",
+    "host_state_patch_slice",
+    "host_matmul_i8_acc32",
+    "host_requant_relu_i8",
+    "host_matmul_q32",
+    "host_gf256_matmul",
 ];
 
 #[derive(Debug, Clone)]

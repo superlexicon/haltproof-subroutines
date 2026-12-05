@@ -354,7 +354,9 @@ strip = true
 
     let cargo_config = r#"[target.wasm32-unknown-unknown]
 rustflags = [
-  "-C", "link-arg=--initial-memory=2097152",
+  "-C", "link-arg=-zstack-size=327680",
+  "-C", "link-arg=--global-base=1310720",
+  "-C", "link-arg=--initial-memory=3145728",
   "-C", "link-arg=--max-memory=4194304",
 ]
 "#;
@@ -550,7 +552,7 @@ fn cmd_build(
     }
     build_cmd.env(
         "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
-        "-C link-arg=--initial-memory=2097152 -C link-arg=--max-memory=4194304",
+        "-C link-arg=-zstack-size=327680 -C link-arg=--global-base=1310720 -C link-arg=--initial-memory=3145728 -C link-arg=--max-memory=4194304",
     );
 
     let status = build_cmd

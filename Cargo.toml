@@ -45,6 +45,9 @@ members = [
     "examples/weather-insurance",
     "examples/oracle-registry",
     "examples/super-oracle",
+    "examples/rf-sybil-ml",
+    "examples/weather-hazard-ml",
+    "examples/treasury-guard-ml",
 ]
 
 [workspace.package]

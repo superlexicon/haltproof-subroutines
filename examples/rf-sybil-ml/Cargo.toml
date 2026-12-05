@@ -1,0 +1,13 @@
+[package]
+name = "rf-sybil-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Witness-Signed Multi-Channel Sub-GHz RF Spatial Correlation & Closet-Sybil Detector TinyML Haltproof Subroutine"
+
+[[bin]]
+name = "rf_sybil_ml"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }
