@@ -31,6 +31,8 @@ pub mod layout {
     pub const SELF_ADDR_BUF: usize = 0x20020;
     pub const CODE_HASH_ADDR_BUF: usize = 0x20040;
     pub const CODE_HASH_OUT_BUF: usize = 0x20060;
+    pub const CHAIN_ID_OUT_BUF: usize = 0x20080;
+    pub const BLAKE3_OUT_BUF: usize = 0x200A0;
     pub const SUBCALL_RET_BUF: usize = 0x22000;
     pub const SUBCALL_RET_CAP: usize = 0x8000; // 32 KiB
     pub const KEY_BUF: usize = 0x30000;
@@ -59,6 +61,23 @@ mod sys {
         pub fn get_self_address(buf_ptr: i32);
         pub fn host_get_code_hash(addr_ptr: i32, out_ptr: i32) -> i32;
         pub fn get_block_number(buf_ptr: i32);
+        pub fn get_chain_id(out16_ptr: i32) -> i32;
+        pub fn host_blake3(
+            dom_ptr: i32,
+            dom_len: i32,
+            in_ptr: i32,
+            in_len: i32,
+            out32_ptr: i32,
+        ) -> i32;
+        pub fn host_pq_verify(
+            alg_id: i32,
+            pk_ptr: i32,
+            pk_len: i32,
+            msg_ptr: i32,
+            msg_len: i32,
+            sig_ptr: i32,
+            sig_len: i32,
+        ) -> i32;
         pub fn host_emit_event(topics_ptr: i32, topics_len: i32, data_ptr: i32, data_len: i32);
         pub fn host_call_contract(
             target_ptr: i32,
@@ -95,6 +114,7 @@ pub mod mock {
         pub sender: [u8; 20],
         pub self_address: [u8; 20],
         pub block_number: u64,
+        pub chain_id: [u8; 16],
         pub events: Vec<EmittedEvent>,
         pub return_data: Vec<u8>,
     }
@@ -117,6 +137,10 @@ pub mod mock {
 
     pub fn set_block_number(block_number: u64) {
         HOST.with(|h| h.borrow_mut().block_number = block_number);
+    }
+
+    pub fn set_chain_id(chain_id: [u8; 16]) {
+        HOST.with(|h| h.borrow_mut().chain_id = chain_id);
     }
 
     pub fn dispatch_code_hash(handler: DispatchFn) -> [u8; 32] {
@@ -327,6 +351,98 @@ pub mod context {
         #[cfg(not(target_arch = "wasm32"))]
         {
             crate::mock::HOST.with(|h| h.borrow().block_number)
+        }
+    }
+
+    /// Return this subnet's canonical 128-bit `ChainUuid` (`[u8; 16]`).
+    pub fn chain_id() -> [u8; 16] {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            let mut out = [0u8; 16];
+            let rc = sys::get_chain_id(layout::CHAIN_ID_OUT_BUF as i32);
+            if rc == 1 {
+                core::ptr::copy_nonoverlapping(
+                    layout::CHAIN_ID_OUT_BUF as *const u8,
+                    out.as_mut_ptr(),
+                    16,
+                );
+            }
+            out
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::mock::HOST.with(|h| h.borrow().chain_id)
+        }
+    }
+}
+
+/// Native CNSA-2.0 / FIPS 204-205 Post-Quantum signature verification & domain-separated `BLAKE3`
+/// backed by `WasmtimeAdapter` host instructions (`host_pq_verify`, `host_blake3`).
+pub mod pq {
+    #[cfg(target_arch = "wasm32")]
+    use crate::{layout, sys};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use slx_crypto;
+
+    /// Pure-hash `SLH-DSA-SHAKE-128s` (FIPS 205, `32 B` pubkey, `7,856 B` signature).
+    pub const PQ_ALG_SLH_DSA_SHAKE_128S: u8 = 1;
+    /// Logical-`AND` Hybrid `ML-DSA-87` (FIPS 204) + `secp256k1` (`2,625 B` pubkey, `4,692 B` signature).
+    pub const PQ_ALG_ML_DSA_87_AND_SECP256K1: u8 = 2;
+    pub const SLH_DSA_PK_BYTES: usize = 32;
+    pub const SLH_DSA_SIG_BYTES: usize = 7856;
+    pub const HYBRID_MLDSA87_PK_BYTES: usize = 2592 + 33;
+    pub const HYBRID_MLDSA87_SIG_BYTES: usize = 4627 + 65;
+
+    /// Compute a domain-separated 32-byte `BLAKE3` hash via native host acceleration.
+    pub fn blake3_domain(domain: &[u8], data: &[u8]) -> [u8; 32] {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            let rc = sys::host_blake3(
+                domain.as_ptr() as i32,
+                domain.len() as i32,
+                data.as_ptr() as i32,
+                data.len() as i32,
+                layout::BLAKE3_OUT_BUF as i32,
+            );
+            let mut out = [0u8; 32];
+            if rc == 1 {
+                core::ptr::copy_nonoverlapping(
+                    layout::BLAKE3_OUT_BUF as *const u8,
+                    out.as_mut_ptr(),
+                    32,
+                );
+            }
+            out
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            slx_crypto::pq::blake3_domain_hash(domain, data)
+        }
+    }
+
+    /// Compute `pq_root_hash` (`BLAKE3` domain commitment) for a `32-byte` `SLH-DSA-SHAKE-128s` public key.
+    pub fn pq_root_hash_from_slh_pk(slh_pk32: &[u8; 32]) -> [u8; 32] {
+        blake3_domain(b"SLX_PQ_ROOT_SLH_SHAKE_128S_V1", slh_pk32)
+    }
+
+    /// Verify a post-quantum (`SLH-DSA-SHAKE-128s`) or logical-`AND` hybrid (`ML-DSA-87 + secp256k1`)
+    /// signature via native `WasmtimeAdapter` host execution.
+    pub fn verify_pq_signature(alg_id: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            sys::host_pq_verify(
+                alg_id as i32,
+                pk.as_ptr() as i32,
+                pk.len() as i32,
+                msg.as_ptr() as i32,
+                msg.len() as i32,
+                sig.as_ptr() as i32,
+                sig.len() as i32,
+            ) == 1
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            slx_crypto::pq::verify_pq_signature(alg_id, pk, msg, sig)
         }
     }
 }

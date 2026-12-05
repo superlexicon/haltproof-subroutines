@@ -82,7 +82,7 @@ pub const REC_STATUS_TIMELOCKED: u8 = 2;
 pub const REC_STATUS_FINALIZED: u8 = 3;
 pub const REC_STATUS_CANCELLED: u8 = 4;
 
-pub const IDENTITY_ABI_VERSION: u64 = 5;
+pub const IDENTITY_ABI_VERSION: u64 = 6;
 const MAX_PROFILE_FIELD_LEN: usize = 1024;
 const MAX_HFS_LABEL_LEN: usize = 64;
 const FIXED_HFS_REC_HDR: usize = 83; // [status:1][addr:20][type_id:32][blk:8][actor:20][lbl_len:2]
@@ -95,11 +95,14 @@ const MAX_BATCH_ENTRIES: usize = 32;
 const MAX_OWNER_DEVICES: usize = 16;
 const MAX_DEV_LABEL_LEN: usize = 32;
 const MAX_WRAPPED_SEED_LEN: usize = 192;
+const HYBRID_KEM_EK_LEN: usize = 1600; // ML-KEM-1024 (1568B) || X25519 (32B)
 const MAX_GUARDIAN_SLOTS: usize = 32;
 const MAX_SHAMIR_SHARES: usize = 8;
 const MAX_SHAMIR_THRESHOLD: usize = 6;
 const MAX_SHARE_ENV_LEN: usize = 320;
 const BLINDED_SHARE_PROOF_LEN: usize = 416; // 13 * 32B
+pub const ERR_PQ_CUSTODY_LOCKED: i32 = -42;
+pub const ERR_PQ_SIG_INVALID: i32 = -43;
 
 const KEY_INIT: &[u8] = b"id:init";
 const KEY_OWNER: &[u8] = b"id:owner";
@@ -111,6 +114,9 @@ const KEY_SHIPPING_ADDR: &[u8] = b"id:ship_addr";
 const KEY_HFS_COUNT: &[u8] = b"id:hfs:cnt";
 const KEY_SECP_PUB64: &[u8] = b"id:enc:secp64";
 const KEY_ED_PUB32: &[u8] = b"id:enc:ed32";
+const KEY_HYBRID_KEM_EK: &[u8] = b"id:enc:kem1600";
+const KEY_PQ_ROOT_HASH: &[u8] = b"id:pq:root";
+const KEY_PQ_NONCE: &[u8] = b"id:pq:nonce";
 const KEY_DEV_COUNT: &[u8] = b"id:dev:cnt";
 const KEY_GK_COUNT: &[u8] = b"id:gk:cnt";
 const KEY_REC_CFG: &[u8] = b"id:rec:cfg";
@@ -205,6 +211,12 @@ hps_entry! {
     "encryptionKeys()"                                                                => handle_encryption_keys,
     "secp256k1PubKey()"                                                               => handle_secp256k1_pubkey,
     "ed25519PubKey()"                                                                 => handle_ed25519_pubkey,
+    "setHybridKemKey(bytes)"                                                          => handle_set_hybrid_kem_key,
+    "hybridKemPubKey()"                                                               => handle_hybrid_kem_pubkey,
+    "pqRootHash()"                                                                    => handle_pq_root_hash,
+    "pqNonce()"                                                                       => handle_pq_nonce,
+    "bindPqRoot(bytes32)"                                                             => handle_bind_pq_root,
+    "rotateCustodyPq(address,bytes32,bytes,bytes,bytes)"                              => handle_rotate_custody_pq,
     "initializeWithKeysAndSeed(address,string,string,bytes,bytes32,bytes,bytes)"      => handle_initialize_with_keys_and_seed,
     "addOwnerDevice(address,bytes,string,bytes)"                                      => handle_add_owner_device,
     "updateDeviceWrappedSeed(address,bytes,bytes)"                                    => handle_update_device_wrapped_seed,
@@ -804,9 +816,18 @@ fn handle_set_delegate(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn has_pq_custody_lock() -> bool {
+    storage::get_bytes32(KEY_PQ_ROOT_HASH)
+        .map(|h| h != [0u8; 32])
+        .unwrap_or(false)
+}
+
 fn handle_transfer_ownership(args: &CalldataReader) -> Result<(), i32> {
     let caller = context::msg_sender();
     check_owner(&caller)?;
+    if has_pq_custody_lock() {
+        return Err(ERR_PQ_CUSTODY_LOCKED);
+    }
 
     let new_owner = args.address(0).ok_or(-3)?;
     if new_owner == [0u8; 20] {
@@ -818,6 +839,7 @@ fn handle_transfer_ownership(args: &CalldataReader) -> Result<(), i32> {
     // Clear previous owner's encryption keys unless explicitly rotated via `transferOwnershipWithKeys`.
     storage::set(KEY_SECP_PUB64, &[0u8; 64]);
     storage::set(KEY_ED_PUB32, &[0u8; 32]);
+    storage::set(KEY_HYBRID_KEM_EK, &[]);
     ret::write_bool(true);
     Ok(())
 }
@@ -825,6 +847,9 @@ fn handle_transfer_ownership(args: &CalldataReader) -> Result<(), i32> {
 fn handle_transfer_ownership_with_keys(args: &CalldataReader) -> Result<(), i32> {
     let caller = context::msg_sender();
     check_owner(&caller)?;
+    if has_pq_custody_lock() {
+        return Err(ERR_PQ_CUSTODY_LOCKED);
+    }
 
     let new_owner = args.address(0).ok_or(-3)?;
     let secp_pub64 = args.dynamic_bytes(1).ok_or(-3)?;
@@ -2029,6 +2054,126 @@ fn handle_ed25519_pubkey(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_set_hybrid_kem_key(args: &CalldataReader) -> Result<(), i32> {
+    let caller = context::msg_sender();
+    check_owner(&caller)?;
+    let kem_ek = args.dynamic_bytes(0).ok_or(-3)?;
+    if kem_ek.len() != HYBRID_KEM_EK_LEN || kem_ek.iter().all(|&b| b == 0) {
+        return Err(-23);
+    }
+    storage::set(KEY_HYBRID_KEM_EK, kem_ek);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_hybrid_kem_pubkey(_args: &CalldataReader) -> Result<(), i32> {
+    let mut ek = [0u8; HYBRID_KEM_EK_LEN];
+    if storage::get_into(KEY_HYBRID_KEM_EK, &mut ek) == Some(HYBRID_KEM_EK_LEN) {
+        ret::write(&ek);
+    } else {
+        ret::write(&[]);
+    }
+    Ok(())
+}
+
+fn handle_pq_root_hash(_args: &CalldataReader) -> Result<(), i32> {
+    let r = storage::get_bytes32(KEY_PQ_ROOT_HASH).unwrap_or([0u8; 32]);
+    ret::write(&r);
+    Ok(())
+}
+
+fn handle_pq_nonce(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_u64_word(storage::get_u64(KEY_PQ_NONCE));
+    Ok(())
+}
+
+fn handle_bind_pq_root(args: &CalldataReader) -> Result<(), i32> {
+    let caller = context::msg_sender();
+    check_owner(&caller)?;
+    if has_pq_custody_lock() {
+        return Err(ERR_PQ_CUSTODY_LOCKED);
+    }
+    let root = args.bytes32(0).ok_or(-3)?;
+    if root == [0u8; 32] {
+        return Err(-23);
+    }
+    storage::set(KEY_PQ_ROOT_HASH, &root);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_rotate_custody_pq(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    let new_owner = args.address(0).ok_or(-3)?;
+    let next_pq_root = args.bytes32(1).ok_or(-3)?;
+    let hybrid_kem_ek = args.dynamic_bytes(2).ok_or(-3)?;
+    let slh_pk = args.dynamic_bytes(3).ok_or(-3)?;
+    let slh_sig = args.dynamic_bytes(4).ok_or(-3)?;
+
+    if new_owner == [0u8; 20]
+        || slh_pk.len() != hps_sdk::pq::SLH_DSA_PK_BYTES
+        || slh_sig.len() != hps_sdk::pq::SLH_DSA_SIG_BYTES
+        || (!hybrid_kem_ek.is_empty() && hybrid_kem_ek.len() != HYBRID_KEM_EK_LEN)
+    {
+        return Err(-23);
+    }
+
+    let bound_root = storage::get_bytes32(KEY_PQ_ROOT_HASH).unwrap_or([0u8; 32]);
+    let mut pk32 = [0u8; 32];
+    pk32.copy_from_slice(slh_pk);
+    let presented_root = hps_sdk::pq::pq_root_hash_from_slh_pk(&pk32);
+    if bound_root != [0u8; 32] {
+        if presented_root != bound_root {
+            return Err(ERR_PQ_SIG_INVALID);
+        }
+    } else {
+        // First-time bind if no PQ root was previously pinned requires active owner caller
+        let caller = context::msg_sender();
+        check_owner(&caller)?;
+    }
+
+    let pq_nonce = storage::get_u64(KEY_PQ_NONCE);
+    let chain_uuid = context::chain_id();
+    let self_addr = context::self_address();
+    let kem_hash = hps_sdk::pq::blake3_domain(b"SLX_ID_KEM_EK_HASH_V1", hybrid_kem_ek);
+
+    let mut pre = [0u8; 16 + 20 + 8 + 20 + 32 + 32];
+    pre[0..16].copy_from_slice(&chain_uuid);
+    pre[16..36].copy_from_slice(&self_addr);
+    pre[36..44].copy_from_slice(&pq_nonce.to_le_bytes());
+    pre[44..64].copy_from_slice(&new_owner);
+    pre[64..96].copy_from_slice(&next_pq_root);
+    pre[96..128].copy_from_slice(&kem_hash);
+
+    let msg_digest = hps_sdk::pq::blake3_domain(b"SLX_IDENTITY_PQ_CUSTODY_V1", &pre);
+    if !hps_sdk::pq::verify_pq_signature(
+        hps_sdk::pq::PQ_ALG_SLH_DSA_SHAKE_128S,
+        slh_pk,
+        &msg_digest,
+        slh_sig,
+    ) {
+        return Err(ERR_PQ_SIG_INVALID);
+    }
+
+    storage::set_u64(KEY_PQ_NONCE, pq_nonce.saturating_add(1));
+    revoke_all_owner_devices_internal();
+    storage::set_address(KEY_OWNER, &new_owner);
+    let _ = upsert_owner_device_internal(&new_owner, &[0u8; 64], b"PQ Primary Device", &[]);
+    let eff_next_root = if next_pq_root != [0u8; 32] {
+        next_pq_root
+    } else {
+        presented_root
+    };
+    storage::set(KEY_PQ_ROOT_HASH, &eff_next_root);
+    if hybrid_kem_ek.len() == HYBRID_KEM_EK_LEN {
+        storage::set(KEY_HYBRID_KEM_EK, hybrid_kem_ek);
+    }
+    ret::write_bool(true);
+    Ok(())
+}
+
 // ============================================================================
 // Multi-Device Owner Ring (`Identity` v4)
 // ============================================================================
@@ -2181,8 +2326,10 @@ fn upsert_owner_device_internal(
     };
     let mut lbl_arr = [0u8; MAX_DEV_LABEL_LEN];
     lbl_arr[..eff_lbl.len()].copy_from_slice(eff_lbl);
-    let mut wrap_arr = [0u8; MAX_WRAPPED_SEED_LEN];
-    wrap_arr[..wrapped_seed.len()].copy_from_slice(wrapped_seed);
+    // CNSA 2.0 / HNDL Defense (`Identity` v6): NEVER persist classical ECIES-wrapped master seeds
+    // on public chain state (`wrap_len` is strictly `0`).
+    let _ = wrapped_seed;
+    let wrap_arr = [0u8; MAX_WRAPPED_SEED_LEN];
 
     let rec = OwnerDeviceRec {
         status: DEV_STATUS_ACTIVE,
@@ -2191,7 +2338,7 @@ fn upsert_owner_device_internal(
         secp_pub64: secp,
         label_len: eff_lbl.len() as u8,
         label: lbl_arr,
-        wrap_len: wrapped_seed.len() as u16,
+        wrap_len: 0,
         wrapped_seed: wrap_arr,
     };
     rec.save(slot_idx);
@@ -2273,9 +2420,9 @@ fn handle_update_device_wrapped_seed(args: &CalldataReader) -> Result<(), i32> {
     if dev_secp64.len() == 64 {
         rec.secp_pub64.copy_from_slice(dev_secp64);
     }
-    rec.wrap_len = wrapped_seed.len() as u16;
+    let _ = wrapped_seed;
+    rec.wrap_len = 0;
     rec.wrapped_seed = [0u8; MAX_WRAPPED_SEED_LEN];
-    rec.wrapped_seed[..wrapped_seed.len()].copy_from_slice(wrapped_seed);
     rec.save(idx_plus_one - 1);
     ret::write_bool(true);
     Ok(())
@@ -2350,10 +2497,8 @@ fn handle_remove_owner_device(args: &CalldataReader) -> Result<(), i32> {
                 if d_plus_one > 0 {
                     if let Some(mut d_rec) = OwnerDeviceRec::load(d_plus_one - 1) {
                         if d_rec.status == DEV_STATUS_ACTIVE {
-                            d_rec.wrap_len = wl as u16;
+                            d_rec.wrap_len = 0;
                             d_rec.wrapped_seed = [0u8; MAX_WRAPPED_SEED_LEN];
-                            d_rec.wrapped_seed[..wl]
-                                .copy_from_slice(&rewrapped_packed[pos..pos + wl]);
                             d_rec.save(d_plus_one - 1);
                         }
                     }
@@ -4414,7 +4559,7 @@ mod tests {
         mock::transact_as(alice_eoa, alice_id, &init_cd).unwrap();
 
         let ver = mock::transact_as(alice_eoa, alice_id, &selector("identityVersion()")).unwrap();
-        assert_eq!(u64::from_be_bytes(ver[24..32].try_into().unwrap()), 5);
+        assert_eq!(u64::from_be_bytes(ver[24..32].try_into().unwrap()), 6);
 
         let fn_out = mock::transact_as(alice_eoa, alice_id, &selector("fullName()")).unwrap();
         let fn_len = u64::from_be_bytes(fn_out[56..64].try_into().unwrap()) as usize;
@@ -4451,5 +4596,152 @@ mod tests {
             &ship_out[64..64 + ship_len],
             b"enc1:1 Raffles Place, Singapore 048616"
         );
+    }
+
+    #[test]
+    fn pq_custody_slh_dsa_lock_hybrid_kem_and_zero_onchain_wrapped_seed() {
+        mock::reset();
+        let chain_a = [0xA1u8; 16];
+        let chain_b = [0xB2u8; 16];
+        mock::set_chain_id(chain_a);
+
+        use hps_sdk::pq::slx_crypto;
+        let roots1 = slx_crypto::sovereign::derive_sovereign_roots(b"alice-master-pq-seed-v1", 0).unwrap();
+        let roots2 = slx_crypto::sovereign::derive_sovereign_roots(b"alice-rotated-pq-seed-v2", 0).unwrap();
+        let alice_eoa = roots1.sender;
+        let new_eoa = roots2.sender;
+        let alice_id = [0x77u8; 20];
+        mock::register_hps_with_code_hash(alice_id, [0xd1; 32], dispatch_calldata);
+
+        let secp64 = [0x44u8; 64];
+        let (_sk, ed32) =
+            hps_sdk::vrf::mock_crypto::derive_ed25519_keypair(&[0x12; 32], &alice_id);
+
+        let push_dyn = |dst: &mut Vec<u8>, bytes: &[u8]| {
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+            dst.extend_from_slice(&lw);
+            dst.extend_from_slice(bytes);
+            dst.resize(dst.len() + (32 - bytes.len() % 32) % 32, 0);
+        };
+
+        let mut init_cd = Vec::new();
+        init_cd.extend_from_slice(&selector("initializeWithKeys(address,string,string,bytes,bytes32)"));
+        let mut head = Vec::new();
+        let mut tail = Vec::new();
+        let mut w_addr = [0u8; 32];
+        w_addr[12..32].copy_from_slice(&alice_eoa);
+        head.extend_from_slice(&w_addr);
+        for dyn_arg in [b"alice.pq".as_slice(), b"Alice PQ".as_slice(), &secp64[..]] {
+            let mut off = [0u8; 32];
+            off[24..32].copy_from_slice(&(5 * 32 + tail.len() as u64).to_be_bytes());
+            head.extend_from_slice(&off);
+            push_dyn(&mut tail, dyn_arg);
+        }
+        head.extend_from_slice(&ed32);
+        init_cd.extend_from_slice(&head);
+        init_cd.extend_from_slice(&tail);
+        mock::transact_as(alice_eoa, alice_id, &init_cd).unwrap();
+
+        // 1. Adding a secondary device MUST NOT store wrapped_seed on-chain (HNDL defense: wrap_len == 0)
+        let dev2_eoa = [0x55u8; 20];
+        let mut add_dev_cd = Vec::new();
+        add_dev_cd.extend_from_slice(&selector("addOwnerDevice(address,bytes,string,bytes)"));
+        let mut d_head = Vec::new();
+        let mut d_tail = Vec::new();
+        let mut w2 = [0u8; 32];
+        w2[12..32].copy_from_slice(&dev2_eoa);
+        d_head.extend_from_slice(&w2);
+        for dyn_arg in [
+            &[0x66u8; 64][..],
+            b"Phone".as_slice(),
+            &[0xEEu8; 112][..],
+        ] {
+            let mut off = [0u8; 32];
+            off[24..32].copy_from_slice(&(4 * 32 + d_tail.len() as u64).to_be_bytes());
+            d_head.extend_from_slice(&off);
+            push_dyn(&mut d_tail, dyn_arg);
+        }
+        add_dev_cd.extend_from_slice(&d_head);
+        add_dev_cd.extend_from_slice(&d_tail);
+        mock::transact_as(alice_eoa, alice_id, &add_dev_cd).unwrap();
+
+        let devs_raw = mock::transact_as(alice_eoa, alice_id, &selector("getOwnerDevices()")).unwrap();
+        // Ensure the 112B 0xEE payload never appears anywhere in on-chain `getOwnerDevices()` output
+        assert!(!devs_raw.windows(16).any(|w| w == [0xEEu8; 16]));
+
+        // 2. Store 1,600-byte Hybrid ML-KEM-1024 + X25519 encapsulation key
+        let (ek1600, _dk3200) = slx_crypto::pq::hybrid_kem_keygen_from_seed(&[0x33u8; 32]).unwrap();
+        let mut kem_cd = Vec::new();
+        kem_cd.extend_from_slice(&selector("setHybridKemKey(bytes)"));
+        let mut off32 = [0u8; 32];
+        off32[31] = 32;
+        kem_cd.extend_from_slice(&off32);
+        push_dyn(&mut kem_cd, &ek1600);
+        mock::transact_as(alice_eoa, alice_id, &kem_cd).unwrap();
+
+        let got_kem = mock::transact_as(alice_eoa, alice_id, &selector("hybridKemPubKey()")).unwrap();
+        assert_eq!(got_kem.len(), 1600);
+        assert_eq!(&got_kem[..], &ek1600[..]);
+
+        // 3. Bind PQ root (`roots1.pq_root_hash`) -> classical `transferOwnership` is permanently locked (-42)
+        let mut bind_cd = Vec::new();
+        bind_cd.extend_from_slice(&selector("bindPqRoot(bytes32)"));
+        bind_cd.extend_from_slice(&roots1.pq_root_hash);
+        mock::transact_as(alice_eoa, alice_id, &bind_cd).unwrap();
+
+        let mut xfer_cd = Vec::new();
+        xfer_cd.extend_from_slice(&selector("transferOwnership(address)"));
+        let mut wn = [0u8; 32];
+        wn[12..32].copy_from_slice(&new_eoa);
+        xfer_cd.extend_from_slice(&wn);
+        assert_eq!(
+            mock::transact_as(alice_eoa, alice_id, &xfer_cd),
+            Err(ERR_PQ_CUSTODY_LOCKED)
+        );
+
+        // 4. Sign `rotateCustodyPq` with `SLH-DSA-SHAKE-128s` bound to `chain_a`
+        let (ek2, _) = slx_crypto::pq::hybrid_kem_keygen_from_seed(&[0x77u8; 32]).unwrap();
+        let kem2_hash = slx_crypto::pq::blake3_domain_hash(b"SLX_ID_KEM_EK_HASH_V1", &ek2);
+        let mut pre = [0u8; 128];
+        pre[0..16].copy_from_slice(&chain_a);
+        pre[16..36].copy_from_slice(&alice_id);
+        pre[36..44].copy_from_slice(&0u64.to_le_bytes());
+        pre[44..64].copy_from_slice(&new_eoa);
+        pre[64..96].copy_from_slice(&roots2.pq_root_hash);
+        pre[96..128].copy_from_slice(&kem2_hash);
+        let digest = slx_crypto::pq::blake3_domain_hash(b"SLX_IDENTITY_PQ_CUSTODY_V1", &pre);
+        let slh_sig = slx_crypto::pq::slh_sign(&roots1.slh_sk, &digest, b"unit-test").unwrap();
+
+        let mut rot_cd = Vec::new();
+        rot_cd.extend_from_slice(&selector("rotateCustodyPq(address,bytes32,bytes,bytes,bytes)"));
+        let mut r_head = Vec::new();
+        let mut r_tail = Vec::new();
+        r_head.extend_from_slice(&wn);
+        r_head.extend_from_slice(&roots2.pq_root_hash);
+        for dyn_arg in [&ek2[..], &roots1.slh_pk[..], &slh_sig[..]] {
+            let mut off = [0u8; 32];
+            off[24..32].copy_from_slice(&(5 * 32 + r_tail.len() as u64).to_be_bytes());
+            r_head.extend_from_slice(&off);
+            push_dyn(&mut r_tail, dyn_arg);
+        }
+        rot_cd.extend_from_slice(&r_head);
+        rot_cd.extend_from_slice(&r_tail);
+
+        // Cross-subnet replay on `chain_b` MUST fail with `ERR_PQ_SIG_INVALID` (-43)!
+        mock::set_chain_id(chain_b);
+        assert_eq!(
+            mock::transact_as(dev2_eoa, alice_id, &rot_cd),
+            Err(ERR_PQ_SIG_INVALID)
+        );
+
+        // On `chain_a`, even an unprivileged relayer (`[0x99; 20]`) can submit the valid PQ rotation!
+        mock::set_chain_id(chain_a);
+        mock::transact_as([0x99u8; 20], alice_id, &rot_cd).unwrap();
+
+        let own_after = mock::transact_as(new_eoa, alice_id, &selector("owner()")).unwrap();
+        assert_eq!(&own_after[12..32], &new_eoa);
+        let pq_n = mock::transact_as(new_eoa, alice_id, &selector("pqNonce()")).unwrap();
+        assert_eq!(u64::from_be_bytes(pq_n[24..32].try_into().unwrap()), 1);
     }
 }

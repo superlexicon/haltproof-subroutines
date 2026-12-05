@@ -47,7 +47,7 @@ const MAX_CHAN_MEMBERS: usize = 16;
 const MAX_CHAN_LABEL_LEN: usize = 48;
 const MAX_TOPIC_TITLE_LEN: usize = 64;
 const MAX_TOPICS_PER_CHANNEL: usize = 64;
-const MAX_WRAP_LEN: usize = 160;
+const MAX_WRAP_LEN: usize = 1728; // Supports 1,660-byte ML-KEM-1024 + X25519 hybrid PQ wraps!
 const MAX_ECIES_CT_LEN: usize = 4096;
 const MAX_ID_CHANNELS: usize = 128;
 
@@ -74,6 +74,7 @@ hps_entry! {
     "openChannelOrTopic(bytes,string,string,bytes)"             => handle_open_channel_or_topic,
     "createTopic(bytes32,string)"                               => handle_create_topic,
     "rotateChannelKey(bytes32,bytes)"                           => handle_rotate_channel_key,
+    "appendChannelEpochWraps(bytes32,uint64,bytes)"             => handle_append_channel_epoch_wraps,
     "addChannelMember(bytes32,address,bytes)"                   => handle_add_channel_member,
     "removeChannelMember(bytes32,address,bytes)"                => handle_remove_channel_member,
     "leaveChannel(bytes32)"                                     => handle_leave_channel,
@@ -778,11 +779,21 @@ fn store_epoch_wraps_checked(
     active_members: &[[u8; 20]],
     wraps_packed: &[u8],
 ) -> Result<(), i32> {
+    store_epoch_wraps_subset_checked(cid, epoch, active_members, wraps_packed, false)
+}
+
+fn store_epoch_wraps_subset_checked(
+    cid: &[u8; 32],
+    epoch: u32,
+    active_members: &[[u8; 20]],
+    wraps_packed: &[u8],
+    require_all: bool,
+) -> Result<(), i32> {
     if wraps_packed.is_empty() {
         return Err(ERR_INVALID_EPOCH_WRAPS);
     }
     let count = wraps_packed[0] as usize;
-    if count != active_members.len() {
+    if count == 0 || count > active_members.len() || (require_all && count != active_members.len()) {
         return Err(ERR_INVALID_EPOCH_WRAPS);
     }
 
@@ -822,7 +833,10 @@ fn store_epoch_wraps_checked(
         i += 1;
     }
 
-    if pos != wraps_packed.len() || seen_mask != ((1u32 << active_members.len()) - 1) {
+    if pos != wraps_packed.len() {
+        return Err(ERR_INVALID_EPOCH_WRAPS);
+    }
+    if require_all && seen_mask != ((1u32 << active_members.len()) - 1) {
         return Err(ERR_INVALID_EPOCH_WRAPS);
     }
     Ok(())
@@ -1020,6 +1034,29 @@ fn handle_rotate_channel_key(args: &CalldataReader) -> Result<(), i32> {
     let new_epoch = rotate_key_internal(&cid, &mut hdr, &caller, wraps_packed, 1)?;
     hdr.save(&cid);
     ret::write_u64_word(new_epoch as u64);
+    Ok(())
+}
+
+/// Append a subsequent chunk of `ML-KEM-1024 + X25519` epoch wraps (`<= 10` members/tx)
+/// for `epoch == hdr.current_epoch` so `16`-member post-quantum channels stay comfortably
+/// under the `24 KB` single FLRC burst budget.
+fn handle_append_channel_epoch_wraps(args: &CalldataReader) -> Result<(), i32> {
+    let cid = args.bytes32(0).ok_or(-3)?;
+    let epoch = args.u64(1).ok_or(-3)? as u32;
+    let wraps_packed = args.dynamic_bytes(2).ok_or(-3)?;
+    let caller = context::msg_sender();
+    let mut hdr = EciesChannelHdr::load(&cid).ok_or(-1)?;
+    if !hdr.has_member(&caller) {
+        return Err(ERR_NOT_CHANNEL_MEMBER);
+    }
+    if epoch != hdr.current_epoch {
+        return Err(ERR_STALE_KEY_EPOCH);
+    }
+    let mc = hdr.member_count as usize;
+    store_epoch_wraps_subset_checked(&cid, epoch, &hdr.members[..mc], wraps_packed, false)?;
+    hdr.last_block = context::block_number();
+    hdr.save(&cid);
+    ret::write_bool(true);
     Ok(())
 }
 

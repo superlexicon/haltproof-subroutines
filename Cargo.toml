@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/slx-crypto",
     "crates/hps-sdk",
     "crates/hps-client",
     "crates/cargo-hps",

@@ -1,0 +1,28 @@
+[package]
+name = "slx-crypto"
+version = "0.1.0"
+edition = "2021"
+description = "SuperLexicon CNSA-2.0 / FIPS 203-204-205 & 0x54 Sovereign Account cryptographic core (native + rtsmart + wasm32)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["std"]
+std = []
+wasm-exports = []
+
+[dependencies]
+blake3 = { version = "1.5", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+sha3 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-1024"] }
+fips204 = { version = "0.5.0", default-features = false, features = ["ml-dsa-87"] }
+fips205 = { version = "0.5.0", default-features = false, features = ["slh-dsa-shake-128s"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh", "arithmetic"] }
+ed25519-dalek = { version = "2.0", default-features = false, features = ["fast"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+rand_core = { version = "0.6", default-features = false }
+zeroize = { version = "1", default-features = false }
