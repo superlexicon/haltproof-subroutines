@@ -1,0 +1,14 @@
+[package]
+name = "diligence-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Post-Quantum E2EE Due Diligence Data Room Vault HFS — on-chain Identity access requests, 1-click per-user ML-KEM-1024/ECIES key grants, instant revocation, and 1-time bootstrap admin claim"
+
+[[bin]]
+name = "diligence_vault"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }
+

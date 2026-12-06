@@ -48,6 +48,7 @@ members = [
     "examples/rf-sybil-ml",
     "examples/weather-hazard-ml",
     "examples/treasury-guard-ml",
+    "examples/diligence-vault",
 ]
 
 [workspace.package]
