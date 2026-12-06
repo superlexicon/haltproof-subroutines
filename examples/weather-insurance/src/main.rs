@@ -186,6 +186,8 @@ hps_entry! {
     "escrowIdentity()"                                   => handle_escrow_identity,
     "identityRegistry()"                                 => handle_identity_registry,
     "hfsRegistry()"                                      => handle_hfs_registry,
+    "pushSynopticTelemetry(bytes32,uint64,uint64,uint64,uint64)" => handle_push_synoptic_telemetry,
+    "getMlHazardScore(bytes32)"                          => handle_get_ml_hazard_score,
 }
 
 const ORDER_MODE_PRIMARY: u8 = 0;
@@ -3074,6 +3076,160 @@ fn handle_hfs_registry(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+// ============================================================================
+// Deterministic `int8` 1D-CNN Multi-Peril Synoptic Scorer (`host_matmul_i8_acc32` + `patch_slice`)
+// ============================================================================
+//
+// Per-market circular 12-frame × 4-channel synoptic ring buffer (`wi:ml:<peril_id>`, 64B):
+//   [write_idx:8 LE][sample_cnt:8 LE][frames: 12 * 4 = 48B (`[press_drop, gust, rain_hr, dry_days]`)]
+const ML_SEQ_LEN: usize = 12;
+const ML_IN_CH: usize = 4;
+const ML_K_LEN: usize = 3;
+const ML_OUT_CH: usize = 4;
+const ML_RING_HDR: usize = 16;
+const ML_RING_TOTAL: usize = ML_RING_HDR + ML_SEQ_LEN * ML_IN_CH; // 64 bytes
+
+static WI_CONV_W: [i8; (ML_K_LEN * ML_IN_CH) * ML_OUT_CH] = [
+    // Ch0: Typhoon barometric + wind surge, Ch1: Flash-flood rain accumulation,
+    // Ch2: Sustained drought heat,          Ch3: Compound cyclone + rain interaction
+    12,  2, -4,  8,   10,  1, -3,  6,    2, 14, -6,  9,   -4, -6, 15, -5,
+    14,  3, -4, 10,   12,  2, -3,  8,    3, 15, -6, 11,   -4, -6, 16, -5,
+    18,  4, -5, 13,   15,  3, -4, 10,    4, 18, -7, 13,   -5, -7, 18, -6,
+];
+static WI_CONV_B: [i32; ML_OUT_CH] = [-120, -100, -140, -160];
+
+// Pooled `4` conv channels -> `1` composite hazard logit (`100..=9900` bps)
+static WI_HEAD_W: [i8; 4] = [26, 24, 22, 30];
+static WI_HEAD_B: [i32; 1] = [100];
+
+fn ml_ring_key(peril_id: &[u8; 32]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new().push(b"wi:ml:").push(peril_id)
+}
+
+fn eval_synoptic_1d_cnn(ring64: &[u8; ML_RING_TOTAL]) -> Result<u64, i32> {
+    let mut w_b = [0u8; 8];
+    w_b.copy_from_slice(&ring64[0..8]);
+    let write_idx = (u64::from_le_bytes(w_b) as usize) % ML_SEQ_LEN;
+
+    // Unroll chronological 12-frame sequence `[oldest .. newest]` into `seq_i8`
+    let mut seq_i8 = [0i8; ML_SEQ_LEN * ML_IN_CH];
+    let mut step = 0usize;
+    while step < ML_SEQ_LEN {
+        let slot = (write_idx + step) % ML_SEQ_LEN;
+        let src_off = ML_RING_HDR + slot * ML_IN_CH;
+        let dst_off = step * ML_IN_CH;
+        let mut c = 0usize;
+        while c < ML_IN_CH {
+            seq_i8[dst_off + c] = (ring64[src_off + c].min(127)) as i8;
+            c += 1;
+        }
+        step += 1;
+    }
+
+    const OUT_LEN: usize = ML_SEQ_LEN - ML_K_LEN + 1; // 10
+    let mut conv_out = [0i8; OUT_LEN * ML_OUT_CH];
+    let mut col_scratch = [0i8; OUT_LEN * (ML_K_LEN * ML_IN_CH)];
+    let mut acc_scratch = [0i32; OUT_LEN * ML_OUT_CH];
+    hps_sdk::ml::conv1d_valid_i8_relu(
+        &seq_i8,
+        ML_SEQ_LEN,
+        ML_IN_CH,
+        ML_K_LEN,
+        ML_OUT_CH,
+        &WI_CONV_W,
+        &WI_CONV_B,
+        1,
+        5,
+        0,
+        &mut col_scratch,
+        &mut acc_scratch,
+        &mut conv_out,
+    )?;
+
+    // Max-pool over the 10 temporal steps per filter channel
+    let mut pooled = [0i8; ML_OUT_CH];
+    let mut t = 0usize;
+    while t < OUT_LEN {
+        let mut c = 0usize;
+        while c < ML_OUT_CH {
+            let v = conv_out[t * ML_OUT_CH + c];
+            if v > pooled[c] {
+                pooled[c] = v;
+            }
+            c += 1;
+        }
+        t += 1;
+    }
+
+    let mut logit = [0i32; 1];
+    hps_sdk::ml::matmul_i8_acc32(&pooled, &WI_HEAD_W, Some(&WI_HEAD_B), 1, ML_OUT_CH, 1, &mut logit)?;
+    let raw_bps = (logit[0].max(100) as u64).min(9_900);
+    Ok(raw_bps)
+}
+
+fn handle_push_synoptic_telemetry(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-10);
+    }
+    let peril_id = args.bytes32(0).ok_or(-3)?;
+    let press_hpa = args.u64(1).ok_or(-3)?;
+    let gust_kmh = args.u64(2).ok_or(-3)?;
+    let rain_mm_hr = args.u64(3).ok_or(-3)?;
+    let dry_days = args.u64(4).ok_or(-3)?;
+
+    let p_drop_q = 1013u64.saturating_sub(press_hpa).min(127) as u8;
+    let gust_q = (gust_kmh / 2).min(127) as u8;
+    let rain_q = rain_mm_hr.min(127) as u8;
+    let dry_q = (dry_days * 2).min(127) as u8;
+    let frame = [p_drop_q, gust_q, rain_q, dry_q];
+
+    let rk = ml_ring_key(&peril_id);
+    let mut hdr = [0u8; ML_RING_HDR];
+    if storage::get_slice(rk.as_slice(), 0, &mut hdr).is_none() {
+        let mut init_ring = [0u8; ML_RING_TOTAL];
+        init_ring[0..8].copy_from_slice(&1u64.to_le_bytes());
+        init_ring[8..16].copy_from_slice(&1u64.to_le_bytes());
+        init_ring[ML_RING_HDR..ML_RING_HDR + 4].copy_from_slice(&frame);
+        storage::set(rk.as_slice(), &init_ring);
+        let bps = eval_synoptic_1d_cnn(&init_ring)?;
+        ret::write_u64_word(bps);
+        return Ok(());
+    }
+
+    let mut wb = [0u8; 8];
+    let mut cb = [0u8; 8];
+    wb.copy_from_slice(&hdr[0..8]);
+    cb.copy_from_slice(&hdr[8..16]);
+    let w_idx = (u64::from_le_bytes(wb) as usize) % ML_SEQ_LEN;
+    let cnt = u64::from_le_bytes(cb).saturating_add(1);
+    let next_w = ((w_idx + 1) % ML_SEQ_LEN) as u64;
+
+    let mut new_hdr = [0u8; ML_RING_HDR];
+    new_hdr[0..8].copy_from_slice(&next_w.to_le_bytes());
+    new_hdr[8..16].copy_from_slice(&cnt.to_le_bytes());
+    storage::patch_slice(rk.as_slice(), 0, &new_hdr)?;
+    storage::patch_slice(rk.as_slice(), ML_RING_HDR + w_idx * ML_IN_CH, &frame)?;
+
+    let mut full_ring = [0u8; ML_RING_TOTAL];
+    let _ = storage::get_slice(rk.as_slice(), 0, &mut full_ring);
+    let bps = eval_synoptic_1d_cnn(&full_ring)?;
+    ret::write_u64_word(bps);
+    Ok(())
+}
+
+fn handle_get_ml_hazard_score(args: &CalldataReader) -> Result<(), i32> {
+    let peril_id = args.bytes32(0).ok_or(-3)?;
+    let rk = ml_ring_key(&peril_id);
+    let mut full_ring = [0u8; ML_RING_TOTAL];
+    if storage::get_slice(rk.as_slice(), 0, &mut full_ring).is_none() {
+        ret::write_u64_word(0);
+        return Ok(());
+    }
+    let bps = eval_synoptic_1d_cnn(&full_ring)?;
+    ret::write_u64_word(bps);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3467,5 +3623,60 @@ mod tests {
         let lr_cd = CallEncoder::<16>::new(selector("lockedReserveUnits()"));
         let lr_res = mock::transact_as(FARMER_BUYER, INS_EXCH, lr_cd.as_slice()).unwrap();
         assert_eq!(read_u64_be(&lr_res, 24), 0);
+    }
+
+    #[test]
+    fn test_synoptic_1d_cnn_patch_slice_ring_hazard() {
+        mock::reset();
+        mock::set_self_address(INS_EXCH);
+        mock::register_hps(REG_ADDR, mock_registry);
+        mock::register_hps(HFS_REG, mock_hfs_reg);
+        mock::register_hps(QUOTE_LED, mock_ledger);
+        mock::register_hps(INS_EXCH, dispatch_calldata);
+
+        let init_cd = CallEncoder::<160>::new(selector(
+            "initialize(address,address,address,address)",
+        ))
+        .push_address(&REG_ADDR)
+        .push_address(&HFS_REG)
+        .push_address(&QUOTE_LED)
+        .push_address(&ESCROW_ID);
+        mock::transact_as(ESCROW_ID, INS_EXCH, init_cd.as_slice()).unwrap();
+
+        let peril_id = keccak256(b"MANILA_SUPER_TYPHOON_CNN_RING");
+        let mut calm_bps = 0u64;
+        for _ in 0..12 {
+            let push_cd = CallEncoder::<192>::new(selector(
+                "pushSynopticTelemetry(bytes32,uint64,uint64,uint64,uint64)",
+            ))
+            .push_bytes32(&peril_id)
+            .push_u64(1012) // calm 1012 hPa
+            .push_u64(16)   // 16 km/h breeze
+            .push_u64(1)    // 1 mm/hr
+            .push_u64(0);
+            let out = mock::transact_as(ESCROW_ID, INS_EXCH, push_cd.as_slice()).unwrap();
+            calm_bps = read_u64_be(&out, 24);
+        }
+
+        // Now push 4 typhoon frames via O(slice) `patch_slice` ring updates
+        let mut storm_bps = 0u64;
+        for _ in 0..4 {
+            let push_cd = CallEncoder::<192>::new(selector(
+                "pushSynopticTelemetry(bytes32,uint64,uint64,uint64,uint64)",
+            ))
+            .push_bytes32(&peril_id)
+            .push_u64(942) // severe 942 hPa eyewall drop
+            .push_u64(210) // 210 km/h gusts
+            .push_u64(95)  // 95 mm/hr torrential rain
+            .push_u64(0);
+            let out = mock::transact_as(ESCROW_ID, INS_EXCH, push_cd.as_slice()).unwrap();
+            storm_bps = read_u64_be(&out, 24);
+        }
+        assert!(storm_bps > calm_bps + 3_000, "storm={storm_bps} calm={calm_bps}");
+
+        let q_cd = CallEncoder::<64>::new(selector("getMlHazardScore(bytes32)"))
+            .push_bytes32(&peril_id);
+        let q_out = mock::transact_as(FARMER_BUYER, INS_EXCH, q_cd.as_slice()).unwrap();
+        assert_eq!(read_u64_be(&q_out, 24), storm_bps);
     }
 }

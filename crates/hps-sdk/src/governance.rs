@@ -808,17 +808,17 @@ impl<const CAP: usize> ActionHasher<CAP> {
     }
 
     pub fn push_bytes_digest(self, data: &[u8]) -> Self {
-        let d = action_commit_256(data);
+        let d = crate::crypto::keccak256_host(data);
         self.push_raw(&d)
     }
 
     pub fn finish(&self) -> [u8; 32] {
         debug_assert!(!self.overflowed);
-        action_commit_256(&self.buf[..self.len])
+        crate::crypto::keccak256_host(&self.buf[..self.len])
     }
 }
 
-/// Verify via cross-HPS call into `IdentityRegistry` (`isValidIdentity(address)`) that `identity`
+/// Verify via read-only `static_call` into `IdentityRegistry` (`isValidIdentity(address)`) that `identity`
 /// is registered, currently active (`status == 1`), **and** deployed from an approved `Identity`
 /// WASM bytecode hash (`code_hash`).
 pub fn require_valid_identity(registry: &[u8; 20], identity: &[u8; 20]) -> Result<(), i32> {
@@ -827,13 +827,13 @@ pub fn require_valid_identity(registry: &[u8; 20], identity: &[u8; 20]) -> Resul
     }
     let cd =
         CallEncoder::<64>::new(const { selector("isValidIdentity(address)") }).push_address(identity);
-    match call::call_bool(registry, cd.as_slice()) {
+    match call::static_call_bool(registry, cd.as_slice()) {
         Ok(true) => Ok(()),
         _ => Err(ERR_INVALID_IDENTITY),
     }
 }
 
-/// Verify via cross-HPS call into `IdentityRegistry` (`isValidAuthorizationHps(address)`) that
+/// Verify via read-only `static_call` into `IdentityRegistry` (`isValidAuthorizationHps(address)`) that
 /// `auth_obj` is deployed from an approved `Authorization` WASM bytecode hash (`code_hash`),
 /// preventing spoofed/clone `Authorization` subroutines.
 pub fn require_valid_authorization_hps(
@@ -845,7 +845,7 @@ pub fn require_valid_authorization_hps(
     }
     let cd = CallEncoder::<64>::new(const { selector("isValidAuthorizationHps(address)") })
         .push_address(auth_obj);
-    match call::call_bool(registry, cd.as_slice()) {
+    match call::static_call_bool(registry, cd.as_slice()) {
         Ok(true) => Ok(()),
         _ => Err(ERR_UNAPPROVED_CODE_HASH),
     }
@@ -857,7 +857,7 @@ pub fn require_active_charter(charter: &[u8; 20]) -> Result<(), i32> {
         return Err(ERR_CHARTER_NOT_ACTIVE);
     }
     let st_cd = CallEncoder::<16>::new(const { selector("state()") });
-    match call::call_u64(charter, st_cd.as_slice()) {
+    match call::static_call_u64(charter, st_cd.as_slice()) {
         Ok(CHARTER_STATE_ACTIVE) => Ok(()),
         _ => Err(ERR_CHARTER_NOT_ACTIVE),
     }
@@ -875,7 +875,7 @@ pub fn is_authorized_charter_module(
     let cd = CallEncoder::<96>::new(const { selector("isAuthorizedModule(address,bytes32)") })
         .push_address(module_hps)
         .push_bytes32(capability);
-    matches!(call::call_bool(charter, cd.as_slice()), Ok(true))
+    matches!(call::static_call_bool(charter, cd.as_slice()), Ok(true))
 }
 
 /// Query `CorporateCharter.equitySettlementModule()` (returns `[0u8; 20]` if unconfigured or unsupported).
@@ -884,7 +884,7 @@ pub fn query_charter_equity_module(charter: &[u8; 20]) -> [u8; 20] {
         return [0u8; 20];
     }
     let cd = CallEncoder::<16>::new(const { selector("equitySettlementModule()") });
-    let Ok(raw) = call::call_raw(charter, cd.as_slice()) else {
+    let Ok(raw) = call::static_call_raw(charter, cd.as_slice()) else {
         return [0u8; 20];
     };
     if raw.len() < 32 {
@@ -901,7 +901,7 @@ pub fn query_charter_treasury(charter: &[u8; 20]) -> Option<[u8; 20]> {
         return None;
     }
     let cd = CallEncoder::<16>::new(const { selector("treasuryAccount()") });
-    let raw = call::call_raw(charter, cd.as_slice()).ok()?;
+    let raw = call::static_call_raw(charter, cd.as_slice()).ok()?;
     if raw.len() < 32 {
         return None;
     }
@@ -925,7 +925,7 @@ pub fn query_charter_share_class_spec(
     }
     let cd = CallEncoder::<64>::new(const { selector("getShareClassByLedger(address)") })
         .push_address(ledger);
-    let raw = call::call_raw(charter, cd.as_slice()).ok()?;
+    let raw = call::static_call_raw(charter, cd.as_slice()).ok()?;
     if raw.len() < 128 || raw[31] != 1 {
         return None;
     }
@@ -955,7 +955,7 @@ pub fn query_charter_function_auth(
     let cd = CallEncoder::<96>::new(const { selector("getFunctionAuth(address,bytes4)") })
         .push_address(target_hps)
         .push_bytes4(fn_selector);
-    let raw = call::call_raw(charter, cd.as_slice()).ok()?;
+    let raw = call::static_call_raw(charter, cd.as_slice()).ok()?;
     if raw.len() < 32 {
         return None;
     }
@@ -1313,7 +1313,7 @@ pub fn validate_charter_capital_auth(
     }
     let cd = CallEncoder::<64>::new(const { selector("validateCapitalProcessAuth(address)") })
         .push_address(auth_obj);
-    match call::call_bool(charter, cd.as_slice()) {
+    match call::static_call_bool(charter, cd.as_slice()) {
         Ok(true) => Ok(()),
         Ok(false) => Err(ERR_NO_BIDS_IN_STAGE),
         // Graceful fallback only when talking to a minimal unit-test stub without this selector (`-2`)
@@ -1442,7 +1442,8 @@ pub fn require_approved_hfs_code_hash(
     let cd = CallEncoder::<96>::new(const { selector("allowedAbiVersion(bytes32,bytes32)") })
         .push_bytes32(type_id)
         .push_bytes32(&ch);
-    let ver = call::call_u64(hfs_registry, cd.as_slice()).map_err(|_| ERR_UNAPPROVED_CODE_HASH)?;
+    let ver =
+        call::static_call_u64(hfs_registry, cd.as_slice()).map_err(|_| ERR_UNAPPROVED_CODE_HASH)?;
     if ver == 0 {
         return Err(ERR_UNAPPROVED_CODE_HASH);
     }
@@ -1455,7 +1456,7 @@ pub fn query_charter_accounting_ledger(charter: &[u8; 20]) -> Option<[u8; 20]> {
         return None;
     }
     let cd = CallEncoder::<16>::new(const { selector("accountingLedger()") });
-    let Ok(raw) = call::call_raw(charter, cd.as_slice()) else {
+    let Ok(raw) = call::static_call_raw(charter, cd.as_slice()) else {
         return None;
     };
     if raw.len() < 32 {
@@ -1477,7 +1478,7 @@ pub fn query_sovereign_charter(hfs_registry: &[u8; 20]) -> Option<[u8; 20]> {
         return None;
     }
     let cd = CallEncoder::<16>::new(const { selector("sovereignCharter()") });
-    let Ok(raw) = call::call_raw(hfs_registry, cd.as_slice()) else {
+    let Ok(raw) = call::static_call_raw(hfs_registry, cd.as_slice()) else {
         return None;
     };
     if raw.len() < 32 {
@@ -1505,7 +1506,7 @@ pub fn company_group_channel_hash(charter: &[u8; 20], subgroup_slug: &[u8; 32]) 
     pre[0..17].copy_from_slice(b"SLX_CORP_GROUP_V1");
     pre[17..37].copy_from_slice(charter);
     pre[37..69].copy_from_slice(&canonical);
-    keccak256(&pre)
+    crate::crypto::keccak256_host(&pre)
 }
 
 #[inline]

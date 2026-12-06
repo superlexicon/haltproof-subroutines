@@ -593,7 +593,7 @@ fn bank_unit_scale(bank: &[u8; 20]) -> u64 {
         return 1;
     }
     let cd = CallEncoder::<16>::new(const { selector("decimals()") });
-    let d = call::call_u64(bank, cd.as_slice()).unwrap_or(0);
+    let d = call::static_call_u64(bank, cd.as_slice()).unwrap_or(0);
     if d == 0 || d > 9 {
         1
     } else {
@@ -605,7 +605,7 @@ fn query_bank_balance_of_treasury() -> Result<u64, i32> {
     let bank = storage::get_address(KEY_BANK_LEDGER).ok_or(-10)?;
     let treas = storage::get_address(KEY_TREASURY_ID).ok_or(-10)?;
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(&treas);
-    let raw = call::call_u64(&bank, cd.as_slice())?;
+    let raw = call::static_call_u64(&bank, cd.as_slice())?;
     Ok(raw / bank_unit_scale(&bank))
 }
 
@@ -672,7 +672,7 @@ fn detect_related_party(charter: &[u8; 20], party: &[u8; 20]) -> bool {
     }
     let dir_cd =
         CallEncoder::<64>::new(const { selector("isDirector(address)") }).push_address(party);
-    if matches!(call::call_bool(charter, dir_cd.as_slice()), Ok(true)) {
+    if matches!(call::static_call_bool(charter, dir_cd.as_slice()), Ok(true)) {
         return true;
     }
     let kmp_roles = [
@@ -688,14 +688,14 @@ fn detect_related_party(charter: &[u8; 20], party: &[u8; 20]) -> bool {
         let r_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
             .push_bytes32(&kmp_roles[r])
             .push_address(party);
-        if matches!(call::call_bool(charter, r_cd.as_slice()), Ok(true)) {
+        if matches!(call::static_call_bool(charter, r_cd.as_slice()), Ok(true)) {
             return true;
         }
         r += 1;
     }
     let sh_cd = CallEncoder::<64>::new(const { selector("convertedCommonTotals(address)") })
         .push_address(party);
-    if let Ok(raw) = call::call_raw(charter, sh_cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(charter, sh_cd.as_slice()) {
         if raw.len() >= 64 {
             let mut hb = [0u8; 8];
             let mut tb = [0u8; 8];
@@ -3608,7 +3608,7 @@ fn handle_fund_shielded_batch_from_module(args: &CalldataReader) -> Result<(), i
     let bank = storage::get_address(KEY_BANK_LEDGER).ok_or(-10)?;
     let me = context::self_address();
 
-    let notes_hash = keccak256(packed_notes);
+    let notes_hash = hps_sdk::crypto::keccak256_host(packed_notes);
     let mut stamp = [0u8; 60];
     stamp[0..20].copy_from_slice(&treas);
     stamp[20..28].copy_from_slice(&total_amount.to_be_bytes());
@@ -4061,12 +4061,15 @@ mod tests {
         }
         mock::register_hps(TREAS, treas_dispatch);
 
+        const PROD_HASH: [u8; 32] = [0xC1; 32];
+        const SHARE_HASH: [u8; 32] = [0xC2; 32];
+        const ROGUE_HASH: [u8; 32] = [0xEE; 32];
         fn prod_dispatch(_raw: &[u8]) -> i32 { 0 }
-        fn rogue_dispatch(_raw: &[u8]) -> i32 { 0 }
-        fn share_dispatch(_raw: &[u8]) -> i32 { 0 }
-        mock::register_hps(PROD_MOD, prod_dispatch);
-        mock::register_hps(ROGUE_MOD, rogue_dispatch);
-        mock::register_hps(SHARE_MOD, share_dispatch);
+        fn rogue_dispatch(_raw: &[u8]) -> i32 { -99 }
+        fn share_dispatch(_raw: &[u8]) -> i32 { 1 }
+        mock::register_hps_with_code_hash(PROD_MOD, PROD_HASH, prod_dispatch);
+        mock::register_hps_with_code_hash(ROGUE_MOD, ROGUE_HASH, rogue_dispatch);
+        mock::register_hps_with_code_hash(SHARE_MOD, SHARE_HASH, share_dispatch);
 
         mock::register_hps(REGISTRY, |raw| {
             let Some((sel, args)) = CalldataReader::parse(raw) else { return -1; };
@@ -4087,10 +4090,8 @@ mod tests {
             if sel == const { selector("allowedAbiVersion(bytes32,bytes32)") } {
                 let tid = args.bytes32(0).unwrap();
                 let ch = args.bytes32(1).unwrap();
-                let ok = (tid == HFS_TYPE_PRODUCT_LEDGER
-                    && ch == mock::dispatch_code_hash(prod_dispatch))
-                    || (tid == HFS_TYPE_SHARE_CAPITAL
-                        && ch == mock::dispatch_code_hash(share_dispatch));
+                let ok = (tid == HFS_TYPE_PRODUCT_LEDGER && ch == PROD_HASH)
+                    || (tid == HFS_TYPE_SHARE_CAPITAL && ch == SHARE_HASH);
                 ret::write_u64_word(if ok { 1 } else { 0 });
                 return 0;
             }

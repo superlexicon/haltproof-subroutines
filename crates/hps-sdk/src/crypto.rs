@@ -6,12 +6,22 @@ pub const SIG_ALG_P256_SHA256: u8 = 2;
 pub const SIG_ALG_P256_PREHASH: u8 = 3;
 pub const SIG_ALG_ED25519_STRICT: u8 = 4;
 
+pub const HASH_ALG_KECCAK256: u8 = 1;
+pub const HASH_ALG_SHA256: u8 = 2;
+pub const HASH_ALG_BLAKE3: u8 = 3;
+
 #[cfg(target_arch = "wasm32")]
 mod sys {
     #[link(wasm_import_module = "env")]
     extern "C" {
-        pub fn host_keccak256(in_ptr: i32, in_len: i32, out32_ptr: i32) -> i32;
-        pub fn host_sha256(in_ptr: i32, in_len: i32, out32_ptr: i32) -> i32;
+        pub fn host_hash(
+            alg_id: i32,
+            dom_ptr: i32,
+            dom_len: i32,
+            in_ptr: i32,
+            in_len: i32,
+            out32_ptr: i32,
+        ) -> i32;
         pub fn host_sig_verify(
             alg_id: i32,
             pk_ptr: i32,
@@ -31,7 +41,14 @@ pub fn keccak256_host(data: &[u8]) -> [u8; 32] {
     #[cfg(target_arch = "wasm32")]
     unsafe {
         let mut out = [0u8; 32];
-        let _ = sys::host_keccak256(data.as_ptr() as i32, data.len() as i32, out.as_mut_ptr() as i32);
+        let _ = sys::host_hash(
+            HASH_ALG_KECCAK256 as i32,
+            0,
+            0,
+            data.as_ptr() as i32,
+            data.len() as i32,
+            out.as_mut_ptr() as i32,
+        );
         out
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -45,12 +62,40 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     #[cfg(target_arch = "wasm32")]
     unsafe {
         let mut out = [0u8; 32];
-        let _ = sys::host_sha256(data.as_ptr() as i32, data.len() as i32, out.as_mut_ptr() as i32);
+        let _ = sys::host_hash(
+            HASH_ALG_SHA256 as i32,
+            0,
+            0,
+            data.as_ptr() as i32,
+            data.len() as i32,
+            out.as_mut_ptr() as i32,
+        );
         out
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         slx_crypto::host_kernels::sha256(data)
+    }
+}
+
+/// Compute raw 32-byte `BLAKE3` (`domain = ""`) via native host hardware instructions.
+pub fn blake3(data: &[u8]) -> [u8; 32] {
+    #[cfg(target_arch = "wasm32")]
+    unsafe {
+        let mut out = [0u8; 32];
+        let _ = sys::host_hash(
+            HASH_ALG_BLAKE3 as i32,
+            0,
+            0,
+            data.as_ptr() as i32,
+            data.len() as i32,
+            out.as_mut_ptr() as i32,
+        );
+        out
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        slx_crypto::host_kernels::compute_host_hash(HASH_ALG_BLAKE3, &[], data).unwrap_or([0u8; 32])
     }
 }
 

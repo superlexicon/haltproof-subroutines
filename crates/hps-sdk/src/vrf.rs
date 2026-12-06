@@ -182,13 +182,6 @@ mod sys {
             ctx_len: i32,
             proof_128_ptr: i32,
         ) -> i32;
-        pub fn host_he_verify_pok(
-            pk_32_ptr: i32,
-            ct_64_ptr: i32,
-            ctx_ptr: i32,
-            ctx_len: i32,
-            proof_96_ptr: i32,
-        ) -> i32;
         pub fn host_he_verify_decryption_share(
             share_pk_ptr: i32,
             c1_ptr: i32,
@@ -585,29 +578,6 @@ pub fn he_verify_zero_or_one(
     #[cfg(not(target_arch = "wasm32"))]
     {
         mock_crypto::verify_he_zero_or_one(pk_32, ct_64, ctx, proof_128)
-    }
-}
-
-/// Verifies a 96-byte Schnorr Ciphertext Proof of Knowledge `[c_32, zm_32, zr_32]`.
-pub fn he_verify_pok(
-    pk_32: &[u8; 32],
-    ct_64: &[u8; 64],
-    ctx: &[u8],
-    proof_96: &[u8; 96],
-) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    unsafe {
-        sys::host_he_verify_pok(
-            pk_32.as_ptr() as i32,
-            ct_64.as_ptr() as i32,
-            ctx.as_ptr() as i32,
-            ctx.len() as i32,
-            proof_96.as_ptr() as i32,
-        ) == 1
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        mock_crypto::verify_he_ciphertext_pok(pk_32, ct_64, ctx, proof_96)
     }
 }
 

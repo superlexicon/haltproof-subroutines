@@ -177,14 +177,14 @@ Helpers: `call::call_u64`, `call::call_bool`, `call::call_raw`, `call::call_into
 ### 3.6b `hps_sdk::ml` & `hps_sdk::crypto` — Deterministic TinyML & Hardware Crypto Host Kernels
 All matrix and cryptographic kernels execute inside native C/Rust host syscalls using 100% associative integer arithmetic (zero IEEE-754 floats), guaranteeing bit-identical outputs across x86_64, ARM64, and RISC-V validators:
 - **Quantized `int8` / `Q32` / `GF(2^8)` Linear Algebra (`hps_sdk::ml`)**:
-  - `ml::dense_i8_relu(x: &[i8], w_t: &[i8], bias: &[i32], out: &mut [i8], in_dim, out_dim, mult: i32, shift: u32, act: u32) -> Result<(), i32>` — Single-batch quantized `int8` dense layer (`act = ml::ACT_NONE | ml::ACT_RELU | ml::ACT_RELU6`). Pin model weights as `static` arrays in `.rodata` for zero storage-read overhead!
-  - `ml::conv1d_valid_i8_relu(seq_in: &[i8], kernel_w: &[i8], bias: &[i32], out: &mut [i8], seq_len, in_ch, kernel_len, out_ch, mult, shift, act, col_scratch: &mut [i8], acc_scratch: &mut [i32]) -> Result<usize, i32>` — Valid-padding 1D-CNN layer via `im2col` + host `matmul_i8_acc32`.
+  - `ml::dense_i8_relu(inp: &[i8], weights: &[i8], bias: &[i32], m, k, n, mult: i32, shift: u8, zero_point: i8, scratch_acc: &mut [i32], out: &mut [i8]) -> Result<(), i32>` — Quantized `int8` dense + `ReLU` hidden layer. Pin model weights as `static` arrays in `.rodata` for zero storage-read overhead!
+  - `ml::conv1d_valid_i8_relu(seq: &[i8], seq_len, in_ch, kernel_w, out_ch, weights: &[i8], bias: &[i32], mult: i32, shift: u8, zero_point: i8, im2col_buf: &mut [i8], scratch_acc: &mut [i32], out: &mut [i8]) -> Result<usize, i32>` — Valid-padding 1D-CNN layer via `im2col` + host `matmul_i8_acc32`.
   - Low-level kernels: `ml::matmul_i8_acc32`, `ml::requant_relu_i8`, `ml::matmul_q32` (`i64` fixed-point via `i128` intermediates), and `ml::gf256_matmul` (AES polynomial `0x11B` Reed-Solomon erasure coding).
-- **Hardware Attestation & Classical Signatures (`hps_sdk::crypto`)**:
-  - `crypto::verify_p256_sha256(msg: &[u8], sig64: &[u8; 64], pk: &[u8]) -> bool` — Native **NIST P-256 (`secp256r1`)** ECDSA verification (`33`-byte compressed or `65`-byte SEC1 pubkey, low-$S$ enforced) for `ATECC608B` secure elements and Apple/Android WebAuthn Passkeys.
+- **Hardware Attestation, Hashing & Classical Signatures (`hps_sdk::crypto`)**:
+  - `crypto::verify_p256_sha256(pk: &[u8], msg: &[u8], sig64: &[u8; 64]) -> bool` — Native **NIST P-256 (`secp256r1`)** ECDSA verification (`33`B compressed, `64`B raw `X||Y`, or `65`B SEC1 pubkey, low-$S$ enforced) for `ATECC608B` secure elements and Apple/Android WebAuthn Passkeys (`Identity::executeWithPasskey`).
   - `crypto::ecrecover_secp256k1(hash32: &[u8; 32], v: u8, sig64: &[u8; 64]) -> Option<[u8; 20]>` & `crypto::verify_secp256k1_eoa(...) -> bool` — EIP-2 low-$S$ `secp256k1` recovery.
-  - `crypto::verify_ed25519_strict(msg: &[u8], sig64: &[u8; 64], pk32: &[u8; 32]) -> bool` — Strict ZIP-215 / RFC 8032 Ed25519 verification.
-  - `crypto::sha256(data: &[u8]) -> [u8; 32]` & `crypto::keccak256_host(data: &[u8]) -> [u8; 32]`.
+  - `crypto::verify_ed25519_strict(pk32: &[u8; 32], msg: &[u8], sig64: &[u8; 64]) -> bool` — Strict ZIP-215 / RFC 8032 Ed25519 verification.
+  - Unified `host_hash` helpers: `crypto::keccak256_host(data: &[u8]) -> [u8; 32]`, `crypto::sha256(data: &[u8]) -> [u8; 32]`, `crypto::blake3(data: &[u8]) -> [u8; 32]`, and `crypto::blake3_domain(domain: &[u8], data: &[u8]) -> [u8; 32]`.
 
 ### 3.7 Native Unit Tests (`#[cfg(test)]` with `hps_sdk::mock`)
 `std` (`Vec`, `assert_eq!`) **is** available inside `#[cfg(test)] mod tests` for instant native `cargo test` runs:

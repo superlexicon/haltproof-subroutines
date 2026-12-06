@@ -155,6 +155,7 @@ hps_entry! {
     "getFutures(uint64)"                                       => handle_get_futures,
     "getActorState(address)"                                   => handle_get_actor_state,
     "quoteTripPreview(uint64,uint64,uint64,uint64)"            => handle_quote_trip_preview,
+    "quoteTripMlPreview(uint64,uint64,uint64,uint64,uint64,uint64)" => handle_quote_trip_ml_preview,
     "quoteLedger()"                                            => handle_quote_ledger,
     "escrowIdentity()"                                         => handle_escrow_identity,
     "identityRegistry()"                                       => handle_identity_registry,
@@ -2439,6 +2440,110 @@ fn handle_last_matched_block(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+// ============================================================================
+// Deterministic `int8` TinyML Surge & Courier ETA Predictor (`host_matmul_i8_acc32`)
+// ============================================================================
+//
+// 6-feature -> 8-hidden (`ReLU`) -> 2-output (`[eta_mult_delta, surge_delta]`) MLP:
+// Features: `[trip_km, rain_mm_hr, demand_imbalance, rush_hour, cross_border, cbd_dest]`
+static RX_MLP_W1_T: [i8; 6 * 8] = [
+    10,  4,  8,  2,  6,  3,  9,  5,  // trip_km
+    18, 22, 14, 16, 12, 20, 15, 19,  // rain_mm_hr
+    14, 24, 20, 18, 16, 22, 12, 20,  // active_bids > active_asks imbalance
+    12, 16, 14, 10, 18, 15, 11, 14,  // rush_hour_intensity
+    10,  8, 12,  6, 10,  9, 14,  8,  // cross_border_hop
+     8, 14, 10, 12,  9, 13,  8, 12,  // cbd_or_airport_dest
+];
+static RX_MLP_B1: [i32; 8] = [-40, -60, -50, -45, -55, -60, -35, -50];
+
+// Output 0: ETA slowdown bps above `10_000` (1.00x); Output 1: Surge pricing bps above `10_000` (1.00x)
+static RX_MLP_W2_T: [i8; 8 * 2] = [
+    18, 12,
+    22, 26,
+    16, 20,
+    14, 18,
+    15, 16,
+    20, 24,
+    16, 10,
+    18, 20,
+];
+static RX_MLP_B2: [i32; 2] = [10_000, 10_000];
+
+fn handle_quote_trip_ml_preview(args: &CalldataReader) -> Result<(), i32> {
+    let from_lat = decode_coord_u64(args.u64(0).ok_or(-3)?);
+    let from_lon = decode_coord_u64(args.u64(1).ok_or(-3)?);
+    let to_lat = decode_coord_u64(args.u64(2).ok_or(-3)?);
+    let to_lon = decode_coord_u64(args.u64(3).ok_or(-3)?);
+    let rain_mm_hr = args.u64(4).ok_or(-3)?;
+    let rush_intensity = args.u64(5).ok_or(-3)?; // 0..=100
+
+    let origin = GeoCoord::new(from_lat, from_lon);
+    let dest_pt = GeoCoord::new(to_lat, to_lon);
+    if !origin.is_valid() || !dest_pt.is_valid() {
+        return Err(ERR_INVALID_COORDS);
+    }
+
+    let cos_bps = {
+        let v = storage::get_u64(KEY_COS_LAT_BPS) as u32;
+        if v == 0 { SG_COS_LAT_BPS } else { v }
+    };
+    let road_bps = {
+        let v = storage::get_u64(KEY_ROAD_BPS) as u32;
+        if v == 0 { SG_ROAD_FACTOR_BPS } else { v }
+    };
+    let trip_m = road_distance_m(origin, dest_pt, cos_bps, road_bps);
+    let orig_reg = classify_sg_regime(origin);
+    let dest_reg = classify_sg_regime(dest_pt);
+    let toll = get_toll_cents(orig_reg, dest_reg);
+
+    let asks = storage::get_u64(KEY_ACTIVE_ASK_CNT);
+    let bids = storage::get_u64(KEY_ACTIVE_BID_CNT);
+    let imb_q = bids.saturating_sub(asks).saturating_mul(8).min(120) as i8;
+    let km_q = ((trip_m / 500).min(120)) as i8;
+    let rain_q = (rain_mm_hr.saturating_mul(2).min(120)) as i8;
+    let rush_q = rush_intensity.min(120) as i8;
+    let xborder_q: i8 = if orig_reg != dest_reg { 40 } else { 0 };
+    let cbd_q: i8 = if dest_reg == 0 || dest_reg == 2 { 45 } else { 0 };
+
+    let x = [km_q, rain_q, imb_q, rush_q, xborder_q, cbd_q];
+    let mut h1_acc = [0i32; 8];
+    let mut h1 = [0i8; 8];
+    hps_sdk::ml::dense_i8_relu(
+        &x,
+        &RX_MLP_W1_T,
+        &RX_MLP_B1,
+        1,
+        6,
+        8,
+        1,
+        6,
+        0,
+        &mut h1_acc,
+        &mut h1,
+    )?;
+    let mut logits = [0i32; 2];
+    hps_sdk::ml::matmul_i8_acc32(&h1, &RX_MLP_W2_T, Some(&RX_MLP_B2), 1, 8, 2, &mut logits)?;
+
+    let eta_mult_bps = (logits[0].max(10_000) as u64).min(30_000);
+    let surge_bps = (logits[1].max(10_000) as u64).min(28_000);
+
+    // Base urban speed ~40 km/h (90 sec/km), scaled by `eta_mult_bps`
+    let base_eta_secs = ((trip_m.saturating_mul(90)) / 1_000).max(120);
+    let ml_eta_secs = (base_eta_secs.saturating_mul(eta_mult_bps)) / 10_000;
+    let base_fare_cents = compute_trip_fare_ceil(trip_m, 120)
+        .unwrap_or(0)
+        .saturating_add(toll);
+    let suggested_fare_cents = (base_fare_cents.saturating_mul(surge_bps)) / 10_000;
+
+    let mut out = [0u8; 128];
+    out[24..32].copy_from_slice(&trip_m.to_be_bytes());
+    out[56..64].copy_from_slice(&ml_eta_secs.to_be_bytes());
+    out[88..96].copy_from_slice(&surge_bps.to_be_bytes());
+    out[120..128].copy_from_slice(&suggested_fare_cents.to_be_bytes());
+    ret::write(&out);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2731,5 +2836,63 @@ mod tests {
         assert_eq!(fut.maker_side, MAKER_RIDER);
         assert_eq!(fut.clearing_rate_cents, 240);
         assert_eq!(fut.toll_cents, 400); // Remote gate surcharge
+    }
+
+    #[test]
+    fn test_quote_trip_ml_preview_monsoon_rush_surge() {
+        mock::reset();
+        mock::set_self_address(EXCH_ADDR);
+        mock::register_hps(REG_ADDR, mock_registry);
+        mock::register_hps(LEDGER_ADDR, mock_ledger);
+        mock::register_hps(EXCH_ADDR, dispatch_calldata);
+
+        let init_cd = CallEncoder::<256>::new(selector(
+            "initialize(address,address,address,string,uint64,uint64)",
+        ))
+        .push_address(&REG_ADDR)
+        .push_address(&LEDGER_ADDR)
+        .push_address(&ESCROW_ID)
+        .push_u64(192)
+        .push_u64(SG_COS_LAT_BPS as u64)
+        .push_u64(SG_ROAD_FACTOR_BPS as u64)
+        .push_dynamic_bytes_tail(b"Singapore Metro");
+        mock::transact_as(ESCROW_ID, EXCH_ADDR, init_cd.as_slice()).unwrap();
+
+        let mb_lat = enc_i32(1_283_400);
+        let mb_lon = enc_i32(103_860_700);
+        let ch_lat = enc_i32(1_356_400);
+        let ch_lon = enc_i32(103_985_700);
+
+        let q_dry = CallEncoder::<224>::new(selector(
+            "quoteTripMlPreview(uint64,uint64,uint64,uint64,uint64,uint64)",
+        ))
+        .push_u64(mb_lat)
+        .push_u64(mb_lon)
+        .push_u64(ch_lat)
+        .push_u64(ch_lon)
+        .push_u64(0)  // 0 mm/hr rain
+        .push_u64(5); // off-peak
+        let dry_out = mock::transact_as(RIDER_1, EXCH_ADDR, q_dry.as_slice()).unwrap();
+        let dry_eta = u64::from_be_bytes(dry_out[56..64].try_into().unwrap());
+        let dry_surge = u64::from_be_bytes(dry_out[88..96].try_into().unwrap());
+        let dry_fare = u64::from_be_bytes(dry_out[120..128].try_into().unwrap());
+
+        let q_storm = CallEncoder::<224>::new(selector(
+            "quoteTripMlPreview(uint64,uint64,uint64,uint64,uint64,uint64)",
+        ))
+        .push_u64(mb_lat)
+        .push_u64(mb_lon)
+        .push_u64(ch_lat)
+        .push_u64(ch_lon)
+        .push_u64(45) // 45 mm/hr tropical downpour
+        .push_u64(95); // evening rush hour
+        let st_out = mock::transact_as(RIDER_1, EXCH_ADDR, q_storm.as_slice()).unwrap();
+        let st_eta = u64::from_be_bytes(st_out[56..64].try_into().unwrap());
+        let st_surge = u64::from_be_bytes(st_out[88..96].try_into().unwrap());
+        let st_fare = u64::from_be_bytes(st_out[120..128].try_into().unwrap());
+
+        assert!(st_eta > dry_eta, "st_eta={st_eta} dry_eta={dry_eta}");
+        assert!(st_surge > dry_surge + 1_500, "st_surge={st_surge} dry_surge={dry_surge}");
+        assert!(st_fare > dry_fare, "st_fare={st_fare} dry_fare={dry_fare}");
     }
 }

@@ -50,10 +50,53 @@ pub const SIG_ALG_P256_PREHASH: u8 = 3;
 /// `host_sig_verify` algorithm 4: RFC 8032 `Ed25519` strict verification (`verify_strict`, `32B pk`, `64B sig`).
 pub const SIG_ALG_ED25519_STRICT: u8 = 4;
 
+/// `host_hash` algorithm 1: `Keccak-256` (`32B`). If `domain` is non-empty, hashes `domain || data`.
+pub const HASH_ALG_KECCAK256: u8 = 1;
+/// `host_hash` algorithm 2: `SHA-256` (`32B`). If `domain` is non-empty, hashes `domain || data`.
+pub const HASH_ALG_SHA256: u8 = 2;
+/// `host_hash` algorithm 3: `BLAKE3` (`32B`). Uses `blake3::hash(data)` if `domain` is empty,
+/// or `blake3_domain_hash(domain, data)` when `domain` is non-empty.
+pub const HASH_ALG_BLAKE3: u8 = 3;
+
 /// Compute standard `SHA-256` (`32 B`).
 #[inline]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
+}
+
+/// Unified deterministic host hash dispatcher (`Keccak-256`, `SHA-256`, `BLAKE3` / domain `BLAKE3`).
+pub fn compute_host_hash(alg_id: u8, domain: &[u8], data: &[u8]) -> Option<[u8; 32]> {
+    match alg_id {
+        HASH_ALG_KECCAK256 => {
+            if domain.is_empty() {
+                Some(keccak256(data))
+            } else {
+                use sha3::Keccak256;
+                let mut h = Keccak256::new();
+                h.update(domain);
+                h.update(data);
+                Some(h.finalize().into())
+            }
+        }
+        HASH_ALG_SHA256 => {
+            if domain.is_empty() {
+                Some(sha256(data))
+            } else {
+                let mut h = Sha256::new();
+                h.update(domain);
+                h.update(data);
+                Some(h.finalize().into())
+            }
+        }
+        HASH_ALG_BLAKE3 => {
+            if domain.is_empty() {
+                Some(*blake3::hash(data).as_bytes())
+            } else {
+                Some(crate::pq::blake3_domain_hash(domain, data))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Parse a `NIST P-256` verifying key from SEC1 compressed (`33B`), SEC1 uncompressed (`65B`),

@@ -1958,30 +1958,50 @@ fn handle_book_depth(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn read_tree_header_fast(key: &[u8]) -> Option<(u16, u16)> {
+    let mut hdr = [0u8; TREE_HEADER_BYTES];
+    let len = storage::get_slice(key, 0, &mut hdr)?;
+    if len < TREE_HEADER_BYTES {
+        return None;
+    }
+    let best_head = u16::from_be_bytes([hdr[2], hdr[3]]);
+    let active_levels = u16::from_be_bytes([hdr[6], hdr[7]]);
+    Some((best_head, active_levels))
+}
+
+fn read_tree_best_price_fast(key: &[u8]) -> u64 {
+    let Some((best_head, _active)) = read_tree_header_fast(key) else {
+        return 0;
+    };
+    if best_head == NONE_LVL || (best_head as usize) > MAX_PRICE_LEVELS {
+        return 0;
+    }
+    let off = TREE_HEADER_BYTES + ((best_head as usize) - 1) * LEVEL_NODE_BYTES;
+    let mut px_bytes = [0u8; 8];
+    let Some(total_len) = storage::get_slice(key, off, &mut px_bytes) else {
+        return 0;
+    };
+    if total_len < off + 8 {
+        return 0;
+    }
+    u64::from_be_bytes(px_bytes)
+}
+
 fn handle_price_level_depth(_args: &CalldataReader) -> Result<(), i32> {
-    let bid_tree = load_tree(KEY_BID_TREE, true);
-    let ask_tree = load_tree(KEY_ASK_TREE, false);
+    let bid_levels = read_tree_header_fast(KEY_BID_TREE).map(|(_, a)| a).unwrap_or(0);
+    let ask_levels = read_tree_header_fast(KEY_ASK_TREE).map(|(_, a)| a).unwrap_or(0);
     let mut out = [0u8; 64];
-    out[24..32].copy_from_slice(&(bid_tree.active_levels as u64).to_be_bytes());
-    out[56..64].copy_from_slice(&(ask_tree.active_levels as u64).to_be_bytes());
+    out[24..32].copy_from_slice(&(bid_levels as u64).to_be_bytes());
+    out[56..64].copy_from_slice(&(ask_levels as u64).to_be_bytes());
     ret::write(&out);
     Ok(())
 }
 
-/// $O(1)$ top-of-book query directly from `best_head` of `bid_tree` and `ask_tree`.
+/// $O(1)$ sub-slice top-of-book query reading only the `12`-byte header + `8`-byte `best_head` price
+/// via `host_state_get` slice offsets (touching `2` slots instead of loading `6,156` bytes per tree).
 fn handle_best_bid_and_ask(_args: &CalldataReader) -> Result<(), i32> {
-    let bid_tree = load_tree(KEY_BID_TREE, true);
-    let ask_tree = load_tree(KEY_ASK_TREE, false);
-    let best_bid = if bid_tree.best_head != NONE_LVL {
-        bid_tree.node(bid_tree.best_head).price
-    } else {
-        0
-    };
-    let best_ask = if ask_tree.best_head != NONE_LVL {
-        ask_tree.node(ask_tree.best_head).price
-    } else {
-        0
-    };
+    let best_bid = read_tree_best_price_fast(KEY_BID_TREE);
+    let best_ask = read_tree_best_price_fast(KEY_ASK_TREE);
     let mut out = [0u8; 64];
     out[24..32].copy_from_slice(&best_bid.to_be_bytes());
     out[56..64].copy_from_slice(&best_ask.to_be_bytes());

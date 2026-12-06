@@ -121,6 +121,9 @@ const KEY_DEV_COUNT: &[u8] = b"id:dev:cnt";
 const KEY_GK_COUNT: &[u8] = b"id:gk:cnt";
 const KEY_REC_CFG: &[u8] = b"id:rec:cfg";
 const KEY_REC_SESS: &[u8] = b"id:rec:sess";
+const KEY_PASSKEY_PUB: &[u8] = b"id:pk:p256";
+const KEY_PASSKEY_NONCE: &[u8] = b"id:pk:nonce";
+const PASSKEY_UPDATED: [u8; 32] = event_topic("PasskeyUpdated(address,uint64)");
 
 static mut ID_VIEW_OUT: [u8; 8192] = [0u8; 8192];
 
@@ -234,6 +237,10 @@ hps_entry! {
     "cancelRecovery()"                                                                => handle_cancel_recovery,
     "finalizeRecovery(uint64,bool,bytes)"                                             => handle_finalize_recovery,
     "getRecoveryState()"                                                              => handle_get_recovery_state,
+    "setPasskey(bytes)"                                                               => handle_set_passkey,
+    "passkeyPubKey()"                                                                 => handle_passkey_pubkey,
+    "passkeyNonce()"                                                                  => handle_passkey_nonce,
+    "executeWithPasskey(address,bytes,bytes,bytes,bytes)"                             => handle_execute_with_passkey,
 }
 
 fn addr_topic(addr: &[u8; 20]) -> [u8; 32] {
@@ -694,10 +701,10 @@ fn store_contact_fields_internal(
     storage::set(KEY_BILLING_ADDR, billing_addr);
     storage::set(KEY_SHIPPING_ADDR, shipping_addr);
     let mut digest_in = [0u8; 96];
-    digest_in[0..32].copy_from_slice(&hps_sdk::keccak::keccak256(full_name));
-    digest_in[32..64].copy_from_slice(&hps_sdk::keccak::keccak256(billing_addr));
-    digest_in[64..96].copy_from_slice(&hps_sdk::keccak::keccak256(shipping_addr));
-    let commit = hps_sdk::keccak::keccak256(&digest_in);
+    digest_in[0..32].copy_from_slice(&hps_sdk::crypto::keccak256_host(full_name));
+    digest_in[32..64].copy_from_slice(&hps_sdk::crypto::keccak256_host(billing_addr));
+    digest_in[64..96].copy_from_slice(&hps_sdk::crypto::keccak256_host(shipping_addr));
+    let commit = hps_sdk::crypto::keccak256_host(&digest_in);
     events::emit(&[PROFILE_DETAILS_UPDATED, addr_topic(owner), commit], &[]);
     Ok(())
 }
@@ -2023,7 +2030,7 @@ fn handle_balance_in(args: &CalldataReader) -> Result<(), i32> {
     let ledger = args.address(0).ok_or(-3)?;
     let me = context::self_address();
     let sub_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(&me);
-    let bal = call::call_u64(&ledger, sub_cd.as_slice())?;
+    let bal = call::static_call_u64(&ledger, sub_cd.as_slice())?;
     ret::write_u64_word(bal);
     Ok(())
 }
@@ -3386,7 +3393,7 @@ fn verify_blinded_share_proof(
     pre[431..463].copy_from_slice(&t_m0);
     pre[463..495].copy_from_slice(&t_m1);
 
-    let expected_c = scalar_from_hash_nonzero(&keccak256(&pre));
+    let expected_c = scalar_from_hash_nonzero(&hps_sdk::crypto::keccak256_host(&pre));
     if c != expected_c {
         return None;
     }
@@ -3631,6 +3638,159 @@ fn handle_get_recovery_state(_args: &CalldataReader) -> Result<(), i32> {
 
         ret::write(&out[..pos]);
     }
+    Ok(())
+}
+
+// ============================================================================
+// Native WebAuthn / Hardware NIST P-256 Passkey Custody (`host_sig_verify` + `host_hash`)
+// ============================================================================
+
+fn base64url_encode_32(input: &[u8; 32], out: &mut [u8; 43]) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while i + 3 <= 30 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out[o] = ALPHABET[((n >> 18) & 0x3F) as usize];
+        out[o + 1] = ALPHABET[((n >> 12) & 0x3F) as usize];
+        out[o + 2] = ALPHABET[((n >> 6) & 0x3F) as usize];
+        out[o + 3] = ALPHABET[(n & 0x3F) as usize];
+        i += 3;
+        o += 4;
+    }
+    // Remaining 2 bytes (input[30], input[31]) -> 3 base64url chars (43 total, unpadded)
+    let n = ((input[30] as u32) << 16) | ((input[31] as u32) << 8);
+    out[40] = ALPHABET[((n >> 18) & 0x3F) as usize];
+    out[41] = ALPHABET[((n >> 12) & 0x3F) as usize];
+    out[42] = ALPHABET[((n >> 6) & 0x3F) as usize];
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= limit {
+        if &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn handle_set_passkey(args: &CalldataReader) -> Result<(), i32> {
+    let caller = context::msg_sender();
+    check_owner(&caller)?;
+    let pk = args.dynamic_bytes(0).ok_or(-3)?;
+    if !pk.is_empty() && pk.len() != 33 && pk.len() != 64 && pk.len() != 65 {
+        return Err(-23);
+    }
+    storage::set(KEY_PASSKEY_PUB, pk);
+    let mut ev = [0u8; 32];
+    ev[24..32].copy_from_slice(&(pk.len() as u64).to_be_bytes());
+    events::emit(&[PASSKEY_UPDATED, addr_topic(&caller)], &ev);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_passkey_pubkey(_args: &CalldataReader) -> Result<(), i32> {
+    let mut pk = [0u8; 65];
+    match storage::get_into(KEY_PASSKEY_PUB, &mut pk) {
+        Some(n) if n == 33 || n == 64 || n == 65 => ret::write_abi_bytes(&pk[..n]),
+        _ => ret::write_abi_bytes(&[]),
+    }
+    Ok(())
+}
+
+fn handle_passkey_nonce(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_u64_word(storage::get_u64(KEY_PASSKEY_NONCE));
+    Ok(())
+}
+
+/// Execute an outbound call authorized by a bound **NIST P-256** WebAuthn Passkey (FaceID / TouchID)
+/// or `ATECC608B` hardware secure element (`client_data_json == &[]` for direct hardware frames,
+/// or W3C WebAuthn `authenticatorData || sha256(clientDataJSON)` containing the base64url challenge).
+fn handle_execute_with_passkey(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    let target = args.address(0).ok_or(-3)?;
+    let sub_cd = args.dynamic_bytes(1).ok_or(-3)?;
+    let auth_data = args.dynamic_bytes(2).ok_or(-3)?;
+    let client_data_json = args.dynamic_bytes(3).ok_or(-3)?;
+    let sig_raw = args.dynamic_bytes(4).ok_or(-3)?;
+
+    if target == [0u8; 20] || sub_cd.len() < 4 || sig_raw.len() != 64 || auth_data.len() > 256 || client_data_json.len() > 1024 {
+        return Err(-3);
+    }
+
+    let mut pk_buf = [0u8; 65];
+    let Some(pk_len) = storage::get_into(KEY_PASSKEY_PUB, &mut pk_buf) else {
+        return Err(-41);
+    };
+    if pk_len != 33 && pk_len != 64 && pk_len != 65 {
+        return Err(-41);
+    }
+
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    let cd_hash = hps_sdk::crypto::keccak256_host(sub_cd);
+    let mut challenge_pre = [0u8; 18 + 16 + 20 + 8 + 20 + 32];
+    challenge_pre[0..18].copy_from_slice(b"SLX_PASSKEY_EXEC_1");
+    challenge_pre[18..34].copy_from_slice(&context::chain_id());
+    challenge_pre[34..54].copy_from_slice(&context::self_address());
+    challenge_pre[54..62].copy_from_slice(&pk_nonce.to_be_bytes());
+    challenge_pre[62..82].copy_from_slice(&target);
+    challenge_pre[82..114].copy_from_slice(&cd_hash);
+    let challenge32 = hps_sdk::crypto::sha256(&challenge_pre);
+
+    let mut sig64 = [0u8; 64];
+    sig64.copy_from_slice(sig_raw);
+
+    let verified = if client_data_json.is_empty() {
+        // Direct hardware secure-element mode (`ATECC608B` signs `challenge_pre` directly via P-256 SHA-256)
+        hps_sdk::crypto::verify_p256_sha256(&pk_buf[..pk_len], &challenge_pre, &sig64)
+    } else {
+        // Standard W3C WebAuthn assertion: `auth_data.len() >= 37`, UP bit (`flags & 0x01`) set,
+        // `clientDataJSON` contains `base64url(challenge32)`, signature over `auth_data || sha256(clientDataJSON)`.
+        if auth_data.len() < 37 || (auth_data[32] & 0x01) == 0 {
+            return Err(-42);
+        }
+        let mut b64_chal = [0u8; 43];
+        base64url_encode_32(&challenge32, &mut b64_chal);
+        if !contains_subslice(client_data_json, &b64_chal) {
+            return Err(-42);
+        }
+        let client_hash = hps_sdk::crypto::sha256(client_data_json);
+        let mut signed_msg = [0u8; 256 + 32];
+        signed_msg[..auth_data.len()].copy_from_slice(auth_data);
+        signed_msg[auth_data.len()..auth_data.len() + 32].copy_from_slice(&client_hash);
+        hps_sdk::crypto::verify_p256_sha256(
+            &pk_buf[..pk_len],
+            &signed_msg[..auth_data.len() + 32],
+            &sig64,
+        )
+    };
+
+    if !verified {
+        return Err(-42);
+    }
+
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+    guard_and_promote_outbound_hfs(&target)?;
+    let sel = [sub_cd[0], sub_cd[1], sub_cd[2], sub_cd[3]];
+    if sel == const { selector("approve()") }
+        || sel == const { selector("approveAndFinalize()") }
+        || sel == const { selector("placeBuyOrder(uint64,uint64)") }
+        || sel == const { selector("placeSellOrder(uint64,uint64)") }
+    {
+        stamp_auth_approval(&target);
+    }
+    let out = call::call_raw(&target, sub_cd)?;
+    ret::write(out);
+    promote_pending_hfs_if_any(&target);
+    events::emit(&[EXECUTED_CALL, addr_topic(&target)], &sel);
     Ok(())
 }
 
@@ -4743,5 +4903,128 @@ mod tests {
         assert_eq!(&own_after[12..32], &new_eoa);
         let pq_n = mock::transact_as(new_eoa, alice_id, &selector("pqNonce()")).unwrap();
         assert_eq!(u64::from_be_bytes(pq_n[24..32].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn passkey_p256_direct_and_webauthn_execute() {
+        mock::reset();
+        let chain_id = [0x51u8; 16];
+        mock::set_chain_id(chain_id);
+
+        let alice_eoa = [0x11u8; 20];
+        let relayer_eoa = [0x88u8; 20];
+        let alice_id = [0xAAu8; 20];
+        let target_hps = [0xBBu8; 20];
+        mock::register_hps(alice_id, dispatch_calldata);
+        mock::register_hps(target_hps, |raw| {
+            let Some((sel, _)) = CalldataReader::parse(raw) else {
+                return -1;
+            };
+            if sel == const { selector("ping()") } {
+                let caller = context::msg_sender();
+                ret::write_address(&caller);
+                return 0;
+            }
+            -2
+        });
+
+        mock::transact_as(alice_eoa, alice_id, &init_identity_cd(alice_eoa, b"alice.pk")).unwrap();
+
+        let push_dyn = |dst: &mut Vec<u8>, bytes: &[u8]| {
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+            dst.extend_from_slice(&lw);
+            dst.extend_from_slice(bytes);
+            dst.resize(dst.len() + (32 - bytes.len() % 32) % 32, 0);
+        };
+
+        // Derive deterministic P-256 Passkey public key (`64B` raw `X || Y`) via `slx_crypto`
+        let seed32 = [0x3Au8; 32];
+        let (pk64, _) =
+            hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(&seed32, b"init")
+                .unwrap();
+
+        let mut set_pk_cd = Vec::new();
+        set_pk_cd.extend_from_slice(&selector("setPasskey(bytes)"));
+        let mut off32 = [0u8; 32];
+        off32[31] = 32;
+        set_pk_cd.extend_from_slice(&off32);
+        push_dyn(&mut set_pk_cd, &pk64);
+        mock::transact_as(alice_eoa, alice_id, &set_pk_cd).unwrap();
+
+        let sub_cd = selector("ping()");
+        let cd_hash = hps_sdk::crypto::keccak256_host(&sub_cd);
+
+        // 1. Direct hardware secure-element (`ATECC608B`) mode (`nonce = 0`, `clientDataJSON = &[]`)
+        let mut pre0 = [0u8; 114];
+        pre0[0..18].copy_from_slice(b"SLX_PASSKEY_EXEC_1");
+        pre0[18..34].copy_from_slice(&chain_id);
+        pre0[34..54].copy_from_slice(&alice_id);
+        pre0[54..62].copy_from_slice(&0u64.to_be_bytes());
+        pre0[62..82].copy_from_slice(&target_hps);
+        pre0[82..114].copy_from_slice(&cd_hash);
+        let (_, sig0) =
+            hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(&seed32, &pre0)
+                .unwrap();
+
+        let build_exec_pk = |auth_d: &[u8], client_j: &[u8], sig: &[u8]| -> Vec<u8> {
+            let mut cd = Vec::new();
+            cd.extend_from_slice(&selector("executeWithPasskey(address,bytes,bytes,bytes,bytes)"));
+            let mut head = Vec::new();
+            let mut tail = Vec::new();
+            let mut wt = [0u8; 32];
+            wt[12..32].copy_from_slice(&target_hps);
+            head.extend_from_slice(&wt);
+            for d in [&sub_cd[..], auth_d, client_j, sig] {
+                let mut off = [0u8; 32];
+                off[24..32].copy_from_slice(&(5 * 32 + tail.len() as u64).to_be_bytes());
+                head.extend_from_slice(&off);
+                push_dyn(&mut tail, d);
+            }
+            cd.extend_from_slice(&head);
+            cd.extend_from_slice(&tail);
+            cd
+        };
+
+        let out0 = mock::transact_as(relayer_eoa, alice_id, &build_exec_pk(&[], &[], &sig0)).unwrap();
+        assert_eq!(&out0[12..32], &alice_id);
+
+        // Replay of `nonce = 0` MUST fail (`-42`)
+        assert_eq!(
+            mock::transact_as(relayer_eoa, alice_id, &build_exec_pk(&[], &[], &sig0)),
+            Err(-42)
+        );
+
+        // 2. Standard W3C WebAuthn assertion (`nonce = 1`, `authenticatorData || sha256(clientDataJSON)`)
+        let mut pre1 = pre0;
+        pre1[54..62].copy_from_slice(&1u64.to_be_bytes());
+        let chal1 = hps_sdk::crypto::sha256(&pre1);
+        let mut b64_chal = [0u8; 43];
+        base64url_encode_32(&chal1, &mut b64_chal);
+        let mut client_json = b"{\"type\":\"webauthn.get\",\"challenge\":\"".to_vec();
+        client_json.extend_from_slice(&b64_chal);
+        client_json.extend_from_slice(b"\",\"origin\":\"https://lexicon.local\"}");
+
+        let mut auth_data = [0u8; 37];
+        auth_data[32] = 0x05; // UP | UV flags
+        let client_hash = hps_sdk::crypto::sha256(&client_json);
+        let mut signed_webauthn = Vec::from(&auth_data[..]);
+        signed_webauthn.extend_from_slice(&client_hash);
+        let (_, sig1) = hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(
+            &seed32,
+            &signed_webauthn,
+        )
+        .unwrap();
+
+        let out1 = mock::transact_as(
+            relayer_eoa,
+            alice_id,
+            &build_exec_pk(&auth_data, &client_json, &sig1),
+        )
+        .unwrap();
+        assert_eq!(&out1[12..32], &alice_id);
+
+        let pk_n = mock::transact_as(alice_eoa, alice_id, &selector("passkeyNonce()")).unwrap();
+        assert_eq!(u64::from_be_bytes(pk_n[24..32].try_into().unwrap()), 2);
     }
 }

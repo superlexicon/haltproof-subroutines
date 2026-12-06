@@ -87,14 +87,14 @@ impl MemberStanding {
     }
 }
 
-/// Query `SocialCharter.memberStanding(user)` via `host_call_contract`.
+/// Query `SocialCharter.memberStanding(user)` via `host_static_call_contract`.
 pub fn query_member_standing(
     charter: &[u8; 20],
     user: &[u8; 20],
 ) -> Result<MemberStanding, i32> {
     let cd = CallEncoder::<68>::new(const { selector("memberStanding(address)") })
         .push_address(user);
-    let packed = call::call_u64(charter, cd.as_slice())?;
+    let packed = call::static_call_u64(charter, cd.as_slice())?;
     Ok(MemberStanding::unpack(packed))
 }
 
@@ -133,7 +133,7 @@ pub fn require_mutual_rf_proximity(
     })
     .push_address(a)
     .push_address(b);
-    let ok = call::call_bool(charter, cd.as_slice())?;
+    let ok = call::static_call_bool(charter, cd.as_slice())?;
     if ok {
         Ok(())
     } else {
@@ -154,7 +154,7 @@ pub fn require_venue_rf_proximity(
     .push_address(user)
     .push_u64(x_m)
     .push_u64(y_m);
-    let ok = call::call_bool(charter, cd.as_slice())?;
+    let ok = call::static_call_bool(charter, cd.as_slice())?;
     if ok {
         Ok(())
     } else {
@@ -193,7 +193,7 @@ pub fn query_active_connected(
     .push_address(a)
     .push_address(b)
     .push_u64(min_tier);
-    call::call_bool(relationships, cd.as_slice())
+    call::static_call_bool(relationships, cd.as_slice())
 }
 
 /// Canonical deterministic DM channel hash between two addresses scoped to `charter`.
@@ -204,7 +204,7 @@ pub fn canonical_dm_channel(charter: &[u8; 20], a: &[u8; 20], b: &[u8; 20]) -> [
     pre[12..32].copy_from_slice(charter);
     pre[32..52].copy_from_slice(lo);
     pre[52..72].copy_from_slice(hi);
-    keccak256(&pre)
+    crate::crypto::keccak256_host(&pre)
 }
 
 /// Derive a deterministic module-owned channel hash (`prefix || charter || id`).
@@ -213,7 +213,7 @@ pub fn derive_social_channel(prefix: &[u8; 12], charter: &[u8; 20], id: u64) -> 
     pre[0..12].copy_from_slice(prefix);
     pre[12..32].copy_from_slice(charter);
     pre[32..40].copy_from_slice(&id.to_be_bytes());
-    keccak256(&pre)
+    crate::crypto::keccak256_host(&pre)
 }
 
 /// Bind `channel` to `self_address()` on `Messaging` (if not yet bound) and append `payload`
@@ -229,7 +229,7 @@ pub fn messaging_post_attributed<const CAP: usize>(
     // Check current controller of `channel`
     let q_cd = CallEncoder::<68>::new(const { selector("channelController(bytes32)") })
         .push_bytes32(channel);
-    let ctl_raw = call::call_raw(messaging_hps, q_cd.as_slice())?;
+    let ctl_raw = call::static_call_raw(messaging_hps, q_cd.as_slice())?;
     if ctl_raw.len() >= 32 && ctl_raw[12..32] == [0u8; 20] {
         let bind_cd = CallEncoder::<100>::new(const {
             selector("bindChannelController(bytes32,address)")
@@ -260,5 +260,5 @@ pub fn messaging_get_recent_into(
     let cd = CallEncoder::<100>::new(const { selector("getRecentMessages(bytes32,uint64)") })
         .push_bytes32(channel)
         .push_u64(max_count);
-    call::call_into(messaging_hps, cd.as_slice(), out)
+    call::static_call_into(messaging_hps, cd.as_slice(), out)
 }

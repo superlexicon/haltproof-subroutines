@@ -34,7 +34,6 @@ use hps_sdk::governance::{
     HFS_TYPE_IFRS_LEDGER, MAX_AUCTION_ORDERS, POLICY_HOLDER_SELF, POLICY_SHARE_ISSUANCE_AUCTION,
     POLICY_SHARE_TRANSFER_AUCTION,
 };
-use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::vrf::{
     he_add_ciphertexts, he_sub_ciphertexts, verify_ed25519_schnorr, verify_he_range_u24,
@@ -2774,7 +2773,7 @@ fn handle_fund_verified_shielded_batch(args: &CalldataReader) -> Result<(), i32>
     } else if context::code_hash_of(&verifier_hfs).unwrap_or([0u8; 32]) == [0u8; 32] {
         return Err(ERR_UNAUTHORIZED_MODULE);
     }
-    let notes_hash = keccak256(packed_notes);
+    let notes_hash = hps_sdk::crypto::keccak256_host(packed_notes);
     let check_cd = CallEncoder::<160>::new(const {
         selector("isVerifiedShieldedBatch(bytes32,address,uint64,bytes32)")
     })
@@ -2782,7 +2781,7 @@ fn handle_fund_verified_shielded_batch(args: &CalldataReader) -> Result<(), i32>
     .push_address(&caller)
     .push_u64(total_amount)
     .push_bytes32(&notes_hash);
-    if !call::call_bool(&verifier_hfs, check_cd.as_slice())? {
+    if !call::static_call_bool(&verifier_hfs, check_cd.as_slice())? {
         return Err(ERR_SHIELDED_PROOF_INVALID);
     }
 
@@ -3115,7 +3114,7 @@ fn handle_sweep_shielded_notes(args: &CalldataReader) -> Result<(), i32> {
         i += 1;
     }
 
-    let notes_hash = keccak256(note_ids_raw);
+    let notes_hash = hps_sdk::crypto::keccak256_host(note_ids_raw);
     let mut sum_ctx = [0u8; 97];
     sum_ctx[0..17].copy_from_slice(b"SLX_SHD_SWSUM_V1:");
     sum_ctx[17..37].copy_from_slice(&me);

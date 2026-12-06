@@ -55,16 +55,30 @@ pub mod layout {
 mod sys {
     #[link(wasm_import_module = "env")]
     extern "C" {
-        pub fn host_state_get(key_ptr: i32, key_len: i32) -> i32;
+        pub fn host_state_get(
+            key_ptr: i32,
+            key_len: i32,
+            val_offset: i32,
+            out_ptr: i32,
+            out_len: i32,
+        ) -> i32;
         pub fn host_state_set(key_ptr: i32, key_len: i32, val_ptr: i32, val_len: i32);
         pub fn host_state_exists(key_ptr: i32, key_len: i32) -> i32;
-        pub fn get_calldata(buf_ptr: i32) -> i32;
+        pub fn host_state_patch_slice(
+            key_ptr: i32,
+            key_len: i32,
+            val_offset: i32,
+            in_ptr: i32,
+            in_len: i32,
+        ) -> i32;
+        pub fn get_calldata(buf_ptr: i32, cap: i32) -> i32;
         pub fn get_msg_sender(buf_ptr: i32);
         pub fn get_self_address(buf_ptr: i32);
         pub fn host_get_code_hash(addr_ptr: i32, out_ptr: i32) -> i32;
         pub fn get_block_number(buf_ptr: i32);
         pub fn get_chain_id(out16_ptr: i32) -> i32;
-        pub fn host_blake3(
+        pub fn host_hash(
+            alg_id: i32,
             dom_ptr: i32,
             dom_len: i32,
             in_ptr: i32,
@@ -94,20 +108,6 @@ mod sys {
             cd_len: i32,
             ret_ptr: i32,
             ret_cap: i32,
-        ) -> i32;
-        pub fn host_state_get_slice(
-            key_ptr: i32,
-            key_len: i32,
-            val_offset: i32,
-            out_ptr: i32,
-            out_len: i32,
-        ) -> i32;
-        pub fn host_state_patch_slice(
-            key_ptr: i32,
-            key_len: i32,
-            val_offset: i32,
-            in_ptr: i32,
-            in_len: i32,
         ) -> i32;
     }
 }
@@ -318,12 +318,11 @@ pub mod context {
         #[cfg(target_arch = "wasm32")]
         unsafe {
             core::ptr::write_unaligned(layout::RETURN_BUF as *mut u32, 0u32);
-            let len = sys::get_calldata(layout::CALLDATA_BUF as i32);
-            if len <= 0 {
+            let len = sys::get_calldata(layout::CALLDATA_BUF as i32, layout::CALLDATA_CAP as i32);
+            if len <= 0 || (len as usize) > layout::CALLDATA_CAP {
                 return &[];
             }
-            let capped = (len as usize).min(layout::CALLDATA_CAP);
-            core::slice::from_raw_parts(layout::CALLDATA_BUF as *const u8, capped)
+            core::slice::from_raw_parts(layout::CALLDATA_BUF as *const u8, len as usize)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -443,7 +442,7 @@ pub mod context {
 /// backed by `WasmtimeAdapter` host instructions (`host_pq_verify`, `host_blake3`).
 pub mod pq {
     #[cfg(target_arch = "wasm32")]
-    use crate::{layout, sys};
+    use crate::sys;
     #[cfg(not(target_arch = "wasm32"))]
     pub use slx_crypto;
 
@@ -460,26 +459,29 @@ pub mod pq {
     pub fn blake3_domain(domain: &[u8], data: &[u8]) -> [u8; 32] {
         #[cfg(target_arch = "wasm32")]
         unsafe {
-            let rc = sys::host_blake3(
+            let mut out = [0u8; 32];
+            let _ = sys::host_hash(
+                crate::crypto::HASH_ALG_BLAKE3 as i32,
                 domain.as_ptr() as i32,
                 domain.len() as i32,
                 data.as_ptr() as i32,
                 data.len() as i32,
-                layout::BLAKE3_OUT_BUF as i32,
+                out.as_mut_ptr() as i32,
             );
-            let mut out = [0u8; 32];
-            if rc == 1 {
-                core::ptr::copy_nonoverlapping(
-                    layout::BLAKE3_OUT_BUF as *const u8,
-                    out.as_mut_ptr(),
-                    32,
-                );
-            }
             out
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            slx_crypto::pq::blake3_domain_hash(domain, data)
+            if domain.is_empty() {
+                slx_crypto::host_kernels::compute_host_hash(
+                    slx_crypto::host_kernels::HASH_ALG_BLAKE3,
+                    &[],
+                    data,
+                )
+                .unwrap_or([0u8; 32])
+            } else {
+                slx_crypto::pq::blake3_domain_hash(domain, data)
+            }
         }
     }
 
@@ -533,43 +535,26 @@ pub mod storage {
         }
     }
 
-    /// Read `key` from HPS state into `VAL_BUF` and copy up to `out.len()` bytes into `out`.
+    /// Read `key` from HPS state directly into `out` (up to `out.len()` bytes).
     /// Returns `Some(total_stored_len)` if present (`> 0` bytes), or `None` if absent.
     pub fn get_into(key: &[u8], out: &mut [u8]) -> Option<usize> {
-        #[cfg(target_arch = "wasm32")]
-        unsafe {
-            let len = sys::host_state_get(key.as_ptr() as i32, key.len() as i32);
-            if len <= 0 {
-                return None;
-            }
-            let total = len as usize;
-            let n = total.min(out.len()).min(layout::VAL_CAP);
-            core::ptr::copy_nonoverlapping(layout::VAL_BUF as *const u8, out.as_mut_ptr(), n);
-            Some(total)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            crate::mock::HOST.with(|h| {
-                let b = h.borrow();
-                let v = b.states.get(&b.self_address)?.get(key)?;
-                if v.is_empty() {
-                    return None;
-                }
-                let n = v.len().min(out.len());
-                out[..n].copy_from_slice(&v[..n]);
-                Some(v.len())
-            })
-        }
+        get_slice(key, 0, out)
     }
 
     /// Read `key` into `VAL_BUF` (`0x40000`) and borrow the result directly.
     ///
     /// Note: the returned slice points to `VAL_BUF` and is overwritten by the next
-    /// `storage::get_ref` or `storage::get_*` call, so consume or copy it before the next read.
+    /// `storage::get_ref` call, so consume or copy it before the next `get_ref`.
     pub fn get_ref(key: &[u8]) -> Option<&'static [u8]> {
         #[cfg(target_arch = "wasm32")]
         unsafe {
-            let len = sys::host_state_get(key.as_ptr() as i32, key.len() as i32);
+            let len = sys::host_state_get(
+                key.as_ptr() as i32,
+                key.len() as i32,
+                0,
+                layout::VAL_BUF as i32,
+                layout::VAL_CAP as i32,
+            );
             if len <= 0 {
                 return None;
             }
@@ -624,7 +609,7 @@ pub mod storage {
     pub fn get_slice(key: &[u8], val_offset: usize, out: &mut [u8]) -> Option<usize> {
         #[cfg(target_arch = "wasm32")]
         unsafe {
-            let total = sys::host_state_get_slice(
+            let total = sys::host_state_get(
                 key.as_ptr() as i32,
                 key.len() as i32,
                 val_offset as i32,
@@ -981,6 +966,42 @@ pub mod call {
         let mut b = [0u8; 8];
         b.copy_from_slice(&ret[24..32]);
         Ok(u64::from_be_bytes(b))
+    }
+
+    /// Read-only `static_call` decoding an ABI 32-byte `bool` return word.
+    pub fn static_call_bool(target: &[u8; 20], calldata: &[u8]) -> Result<bool, i32> {
+        match static_call_u64(target, calldata)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(-104),
+        }
+    }
+
+    /// Read-only `static_call` returning ABI-encoded `bytes`, decoding the inner slice into `out`.
+    pub fn static_call_abi_bytes_into(
+        target: &[u8; 20],
+        calldata: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, i32> {
+        let raw = static_call_raw(target, calldata)?;
+        if raw.len() < 64 {
+            return Err(-104);
+        }
+        if raw[0..31] != [0u8; 31] || raw[31] != 0x20 || raw[32..56] != [0u8; 24] {
+            return Err(-104);
+        }
+        let mut lb = [0u8; 8];
+        lb.copy_from_slice(&raw[56..64]);
+        let len_u64 = u64::from_be_bytes(lb);
+        if len_u64 > (out.len() as u64) {
+            return Err(-105);
+        }
+        let len = len_u64 as usize;
+        if 64usize.saturating_add(len) > raw.len() {
+            return Err(-104);
+        }
+        out[..len].copy_from_slice(&raw[64..64 + len]);
+        Ok(len)
     }
 }
 
