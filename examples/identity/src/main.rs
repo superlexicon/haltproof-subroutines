@@ -83,7 +83,7 @@ pub const REC_STATUS_TIMELOCKED: u8 = 2;
 pub const REC_STATUS_FINALIZED: u8 = 3;
 pub const REC_STATUS_CANCELLED: u8 = 4;
 
-pub const IDENTITY_ABI_VERSION: u64 = 7;
+pub const IDENTITY_ABI_VERSION: u64 = 8;
 const MAX_PROFILE_FIELD_LEN: usize = 1024;
 const MAX_HFS_LABEL_LEN: usize = 64;
 const FIXED_HFS_REC_HDR: usize = 83; // [status:1][addr:20][type_id:32][blk:8][actor:20][lbl_len:2]
@@ -106,6 +106,17 @@ pub const ERR_PQ_CUSTODY_LOCKED: i32 = -42;
 pub const ERR_PQ_SIG_INVALID: i32 = -43;
 pub const ERR_PASSKEY_CUSTODY_LOCKED: i32 = -44;
 pub const ERR_SELF_CALL_FORBIDDEN: i32 = -45;
+pub const ERR_DUAL_AUTH_REQUIRED: i32 = -46;
+
+pub const SECOND_FACTOR_MASTER_KEY: u8 = 1;
+pub const SECOND_FACTOR_PASSKEY: u8 = 2;
+
+pub const MASTER_EMERG_NONE: u8 = 0;
+pub const MASTER_EMERG_TIMELOCKED: u8 = 1;
+pub const MASTER_EMERG_FINALIZED: u8 = 2;
+pub const MASTER_EMERG_CANCELLED: u8 = 3;
+const MIN_MASTER_EMERG_TIMELOCK_BLOCKS: u64 = 4;
+const MAX_MASTER_EMERG_TIMELOCK_BLOCKS: u64 = 100_000;
 
 const MAX_PASSKEY_SLOTS: usize = 4;
 const PRF_WRAPPED_E2EE_LEN: usize = 60; // [iv:12 || aes256gcm_cipher:32 || tag:16]
@@ -134,11 +145,19 @@ const KEY_REC_SESS: &[u8] = b"id:rec:sess";
 const KEY_PASSKEY_NONCE: &[u8] = b"id:pk:nonce";
 const KEY_PASSKEY_ADMIN_ACTIVE: &[u8] = b"id:pk:adm";
 const KEY_PASSKEY_REPLAY_RING: &[u8] = b"id:pk:rpl";
+const KEY_MASTER_ADDR: &[u8] = b"id:mk:addr";
+const KEY_MASTER_WRAPPED_E2EE: &[u8] = b"id:mk:wrap";
+const KEY_MASTER_EMERG: &[u8] = b"id:mk:emg";
+const KEY_DELEGATE_EPOCH: &[u8] = b"id:del:ep";
 const PASSKEY_ADDED: [u8; 32] = event_topic("PasskeyAdded(uint64,bytes32,address)");
 const PASSKEY_REMOVED: [u8; 32] = event_topic("PasskeyRemoved(uint64,bytes32)");
 const PASSKEY_PRF_SEALED: [u8; 32] = event_topic("PasskeyPrfSealed(uint64,address)");
 const PASSKEY_PAIR_ANNOUNCED: [u8; 32] = event_topic("PasskeyPairingAnnounced(address,bytes32)");
 const PASSKEY_METADATA_UPDATED: [u8; 32] = event_topic("PasskeyMetadataUpdated(uint64,uint64)");
+const MASTER_KEY_UPDATED: [u8; 32] = event_topic("MasterKeyUpdated(address,address)");
+const EV_MASTER_EMERG_INITIATED: [u8; 32] = event_topic("MasterEmergencyInitiated(uint64,uint64,address)");
+const EV_MASTER_EMERG_CANCELLED: [u8; 32] = event_topic("MasterEmergencyCancelled(uint64,uint64)");
+const EV_MASTER_EMERG_FINALIZED: [u8; 32] = event_topic("MasterEmergencyFinalized(uint64,address)");
 
 static mut ID_VIEW_OUT: [u8; 8192] = [0u8; 8192];
 
@@ -267,6 +286,16 @@ hps_entry! {
     "activePasskeyCount()"                                                            => handle_active_passkey_count,
     "passkeyPubKey()"                                                                 => handle_passkey_pubkey,
     "passkeyNonce()"                                                                  => handle_passkey_nonce,
+    "initializeWithPasskeyAndMaster(address,string,string,bytes,bytes32,string,string,string,bytes,address,bytes)" => handle_initialize_with_passkey_and_master,
+    "enrollFirstPasskeyWithMaster(bytes,address,bytes)"                               => handle_enroll_first_passkey_with_master,
+    "setInitialMasterKey(address,bytes,uint64,bytes,bytes,bytes)"                     => handle_set_initial_master_key,
+    "addPasskeyDual(uint64,bytes,address,bytes,bytes,bytes,bytes,bytes)"              => handle_add_passkey_dual,
+    "removePasskeyDual(uint64,uint64,address,bytes,bytes32,bytes,bytes,bytes,bytes,bytes)" => handle_remove_passkey_dual,
+    "rotateMasterKeyDual(uint64,address,bytes,bytes,bytes,bytes,bytes)"               => handle_rotate_master_key_dual,
+    "initiateMasterEmergencyRecovery(bytes,address,uint64,bytes)"                     => handle_initiate_master_emergency_recovery,
+    "cancelMasterEmergencyRecovery(uint64,bytes,bytes,bytes)"                         => handle_cancel_master_emergency_recovery,
+    "finalizeMasterEmergencyRecovery()"                                               => handle_finalize_master_emergency_recovery,
+    "getMasterRecoveryInfo()"                                                         => handle_get_master_recovery_info,
 }
 
 fn addr_topic(addr: &[u8; 20]) -> [u8; 32] {
@@ -275,8 +304,16 @@ fn addr_topic(addr: &[u8; 20]) -> [u8; 32] {
     t
 }
 
-fn delegate_key(actor: &[u8; 20]) -> KeyBuilder<32> {
-    KeyBuilder::<32>::new().push(b"del:").push(actor)
+fn delegate_key(actor: &[u8; 20]) -> KeyBuilder<40> {
+    let ep = storage::get_u64(KEY_DELEGATE_EPOCH);
+    if ep == 0 {
+        KeyBuilder::<40>::new().push(b"del:").push(actor)
+    } else {
+        KeyBuilder::<40>::new()
+            .push(b"del2:")
+            .push_u64_be(ep)
+            .push(actor)
+    }
 }
 
 fn auth_stamp_key(auth_obj: &[u8; 20]) -> KeyBuilder<32> {
@@ -4292,6 +4329,9 @@ fn handle_add_passkey_with_assertion(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 1 {
         return Err(-20);
     }
+    if get_master_key_addr() != [0u8; 20] {
+        return Err(ERR_DUAL_AUTH_REQUIRED);
+    }
     let auth_slot = args.u64(0).ok_or(-3)?;
     let new_desc = args.dynamic_bytes(1).ok_or(-3)?;
     let new_delegate = args.address(2).ok_or(-3)?;
@@ -4483,6 +4523,9 @@ fn handle_authorize_session_with_passkey(args: &CalldataReader) -> Result<(), i3
 fn handle_remove_passkey_with_assertion(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 1 {
         return Err(-20);
+    }
+    if get_master_key_addr() != [0u8; 20] {
+        return Err(ERR_DUAL_AUTH_REQUIRED);
     }
     let auth_slot = args.u64(0).ok_or(-3)?;
     let target_slot = args.u64(1).ok_or(-3)? as usize;
@@ -4799,6 +4842,740 @@ fn handle_get_passkeys(_args: &CalldataReader) -> Result<(), i32> {
         out[0..2].copy_from_slice(&written.to_be_bytes());
         ret::write(&out[..pos]);
     }
+    Ok(())
+}
+
+// ============================================================================
+// Option A Dual-Key Custody (`2-of-{Passkeys, MasterKey}`) & Timelocked `1-Key` Master Recovery (`v8`)
+// ============================================================================
+
+const FIXED_MASTER_EMERG_HDR: usize = 1 + 8 + 8 + 8 + 20 + 2; // 47B
+const MAX_MASTER_EMERG_LEN: usize = FIXED_MASTER_EMERG_HDR + 256;
+
+struct MasterEmergRec {
+    status: u8,
+    session_id: u64,
+    initiated_block: u64,
+    unlock_block: u64,
+    new_delegate: [u8; 20],
+    desc_len: u16,
+    new_desc: [u8; 256],
+}
+
+impl MasterEmergRec {
+    fn save(&self) {
+        let dl = (self.desc_len as usize).min(256);
+        let mut b = [0u8; MAX_MASTER_EMERG_LEN];
+        b[0] = self.status;
+        b[1..9].copy_from_slice(&self.session_id.to_be_bytes());
+        b[9..17].copy_from_slice(&self.initiated_block.to_be_bytes());
+        b[17..25].copy_from_slice(&self.unlock_block.to_be_bytes());
+        b[25..45].copy_from_slice(&self.new_delegate);
+        b[45..47].copy_from_slice(&(dl as u16).to_be_bytes());
+        b[47..47 + dl].copy_from_slice(&self.new_desc[..dl]);
+        storage::set(KEY_MASTER_EMERG, &b[..47 + dl]);
+    }
+
+    fn load() -> Option<Self> {
+        let mut b = [0u8; MAX_MASTER_EMERG_LEN];
+        let n = storage::get_into(KEY_MASTER_EMERG, &mut b)?;
+        if n < FIXED_MASTER_EMERG_HDR {
+            return None;
+        }
+        let dl = (u16::from_be_bytes([b[45], b[46]]) as usize)
+            .min(256)
+            .min(n.saturating_sub(FIXED_MASTER_EMERG_HDR));
+        let mut new_delegate = [0u8; 20];
+        new_delegate.copy_from_slice(&b[25..45]);
+        let mut new_desc = [0u8; 256];
+        new_desc[..dl].copy_from_slice(&b[47..47 + dl]);
+        Some(Self {
+            status: b[0],
+            session_id: u64::from_be_bytes([b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]]),
+            initiated_block: u64::from_be_bytes([
+                b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16],
+            ]),
+            unlock_block: u64::from_be_bytes([
+                b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24],
+            ]),
+            new_delegate,
+            desc_len: dl as u16,
+            new_desc,
+        })
+    }
+}
+
+fn get_master_key_addr() -> [u8; 20] {
+    storage::get_address(KEY_MASTER_ADDR).unwrap_or([0u8; 20])
+}
+
+fn store_master_key_and_wrap(master_addr: &[u8; 20], master_wrapped60: &[u8]) -> Result<(), i32> {
+    let self_addr = context::self_address();
+    if *master_addr == [0u8; 20] || *master_addr == self_addr {
+        return Err(-23);
+    }
+    if !master_wrapped60.is_empty() && master_wrapped60.len() != PRF_WRAPPED_E2EE_LEN {
+        return Err(-23);
+    }
+    let prev = get_master_key_addr();
+    storage::set_address(KEY_MASTER_ADDR, master_addr);
+    storage::set(KEY_MASTER_WRAPPED_E2EE, master_wrapped60);
+    events::emit(
+        &[MASTER_KEY_UPDATED, addr_topic(&prev), addr_topic(master_addr)],
+        master_wrapped60,
+    );
+    Ok(())
+}
+
+fn cancel_pending_master_emerg_if_any() {
+    if let Some(mut rec) = MasterEmergRec::load() {
+        if rec.status == MASTER_EMERG_TIMELOCKED {
+            rec.status = MASTER_EMERG_CANCELLED;
+            rec.save();
+        }
+    }
+}
+
+fn verify_dual_passkey_or_master(
+    slot1: u64,
+    chal32: &[u8; 32],
+    auth_data1: &[u8],
+    client_data_json1: &[u8],
+    sig1: &[u8],
+    second_factor: &[u8],
+) -> Result<usize, i32> {
+    if second_factor.is_empty() {
+        return Err(ERR_DUAL_AUTH_REQUIRED);
+    }
+    let slot1_resolved = verify_passkey_and_maybe_commit(
+        slot1,
+        chal32,
+        auth_data1,
+        client_data_json1,
+        sig1,
+        true,
+    )?;
+
+    match second_factor[0] {
+        SECOND_FACTOR_MASTER_KEY => {
+            if second_factor.len() != 66 {
+                return Err(-23);
+            }
+            let master_addr = get_master_key_addr();
+            if master_addr == [0u8; 20] {
+                return Err(ERR_DUAL_AUTH_REQUIRED);
+            }
+            let mut sig65 = [0u8; 65];
+            sig65.copy_from_slice(&second_factor[1..66]);
+            if !hps_sdk::crypto::verify_secp256k1_eoa(&master_addr, chal32, &sig65) {
+                return Err(-42);
+            }
+            Ok(slot1_resolved)
+        }
+        SECOND_FACTOR_PASSKEY => {
+            if second_factor.len() < 1 + 1 + 2 + 37 + 2 + 48 + 64 {
+                return Err(-23);
+            }
+            let slot2_raw = second_factor[1];
+            let slot2_u64 = if slot2_raw == 0xFF {
+                u64::MAX
+            } else {
+                slot2_raw as u64
+            };
+            let ad2_len = u16::from_be_bytes([second_factor[2], second_factor[3]]) as usize;
+            if 4 + ad2_len + 2 + 64 > second_factor.len() {
+                return Err(-23);
+            }
+            let ad2 = &second_factor[4..4 + ad2_len];
+            let cd_off = 4 + ad2_len;
+            let cd2_len =
+                u16::from_be_bytes([second_factor[cd_off], second_factor[cd_off + 1]]) as usize;
+            if cd_off + 2 + cd2_len + 64 != second_factor.len() {
+                return Err(-23);
+            }
+            let cd2 = &second_factor[cd_off + 2..cd_off + 2 + cd2_len];
+            let sig2 = &second_factor[cd_off + 2 + cd2_len..];
+
+            if slot2_u64 < MAX_PASSKEY_SLOTS as u64 && (slot2_u64 as usize) == slot1_resolved {
+                return Err(ERR_DUAL_AUTH_REQUIRED);
+            }
+            let slot2_resolved =
+                verify_passkey_and_maybe_commit(slot2_u64, chal32, ad2, cd2, sig2, true)?;
+            if slot2_resolved == slot1_resolved {
+                return Err(ERR_DUAL_AUTH_REQUIRED);
+            }
+            Ok(slot1_resolved)
+        }
+        _ => Err(-23),
+    }
+}
+
+fn handle_initialize_with_passkey_and_master(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 0 {
+        return Err(-22);
+    }
+    let session_delegate = args.address(0).ok_or(-3)?;
+    let handle_str = args.dynamic_bytes(1).ok_or(-3)?;
+    let nick_str = args.dynamic_bytes(2).ok_or(-3)?;
+    let secp_pub64 = args.dynamic_bytes(3).ok_or(-3)?;
+    let ed_pub32 = args.bytes32(4).ok_or(-3)?;
+    let full_name = args.dynamic_bytes(5).ok_or(-3)?;
+    let billing_addr = args.dynamic_bytes(6).ok_or(-3)?;
+    let shipping_addr = args.dynamic_bytes(7).ok_or(-3)?;
+    let passkey_desc = args.dynamic_bytes(8).ok_or(-3)?;
+    let master_addr = args.address(9).ok_or(-3)?;
+    let master_wrapped60 = args.dynamic_bytes(10).ok_or(-3)?;
+
+    if handle_str.is_empty()
+        || handle_str.len() > 64
+        || nick_str.is_empty()
+        || nick_str.len() > 32
+    {
+        return Err(-23);
+    }
+    let self_addr = context::self_address();
+    if session_delegate == self_addr || master_addr == [0u8; 20] || master_addr == self_addr {
+        return Err(-23);
+    }
+    if !master_wrapped60.is_empty() && master_wrapped60.len() != PRF_WRAPPED_E2EE_LEN {
+        return Err(-23);
+    }
+
+    let slot0 = PasskeySlotRec::parse_init_desc(passkey_desc, context::block_number())?;
+    store_validated_encryption_keys(&self_addr, secp_pub64, &ed_pub32)?;
+    if !full_name.is_empty() || !billing_addr.is_empty() || !shipping_addr.is_empty() {
+        store_contact_fields_internal(&self_addr, full_name, billing_addr, shipping_addr)?;
+    }
+
+    storage::set_address(KEY_OWNER, &self_addr);
+    storage::set(KEY_HANDLE, handle_str);
+    storage::set(KEY_NICKNAME, nick_str);
+    storage::set_u64(KEY_INIT, 1);
+    slot0.save(0);
+    store_master_key_and_wrap(&master_addr, master_wrapped60)?;
+
+    if session_delegate != [0u8; 20] {
+        let dk = delegate_key(&session_delegate);
+        storage::set_u64(dk.as_slice(), 1);
+        events::emit(&[DELEGATE_UPDATED, addr_topic(&session_delegate)], &[1u8]);
+    }
+
+    events::emit(&[IDENTITY_INITIALIZED, addr_topic(&self_addr)], handle_str);
+    events::emit(&[NICKNAME_UPDATED, addr_topic(&self_addr)], nick_str);
+    events::emit(
+        &[
+            PASSKEY_ADDED,
+            u64_topic_id(0),
+            slot0.cred_id_hash,
+            addr_topic(&session_delegate),
+        ],
+        &[],
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_enroll_first_passkey_with_master(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    if count_active_passkeys() > 0 {
+        return Err(ERR_PASSKEY_CUSTODY_LOCKED);
+    }
+    let caller = context::msg_sender();
+    if !is_legacy_owner_eoa(&caller) {
+        return Err(-21);
+    }
+    let passkey_desc = args.dynamic_bytes(0).ok_or(-3)?;
+    let master_addr = args.address(1).ok_or(-3)?;
+    let master_wrapped60 = args.dynamic_bytes(2).ok_or(-3)?;
+
+    store_master_key_and_wrap(&master_addr, master_wrapped60)?;
+    let slot0 = PasskeySlotRec::parse_init_desc(passkey_desc, context::block_number())?;
+    let idx = allocate_passkey_slot(&slot0)?;
+
+    let self_addr = context::self_address();
+    revoke_all_owner_devices_internal();
+    storage::set_address(KEY_OWNER, &self_addr);
+    if caller != [0u8; 20] && caller != self_addr {
+        let dk = delegate_key(&caller);
+        storage::set_u64(dk.as_slice(), 1);
+        events::emit(&[DELEGATE_UPDATED, addr_topic(&caller)], &[1u8]);
+    }
+    events::emit(
+        &[
+            PASSKEY_ADDED,
+            u64_topic_id(idx as u64),
+            slot0.cred_id_hash,
+            addr_topic(&caller),
+        ],
+        &[],
+    );
+    ret::write_u64_word(idx as u64);
+    Ok(())
+}
+
+fn handle_set_initial_master_key(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    if get_master_key_addr() != [0u8; 20] {
+        return Err(ERR_DUAL_AUTH_REQUIRED);
+    }
+    let master_addr = args.address(0).ok_or(-3)?;
+    let master_wrapped60 = args.dynamic_bytes(1).ok_or(-3)?;
+    let auth_slot = args.u64(2).ok_or(-3)?;
+    let auth_data = args.dynamic_bytes(3).ok_or(-3)?;
+    let client_data_json = args.dynamic_bytes(4).ok_or(-3)?;
+    let sig_raw = args.dynamic_bytes(5).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    if master_addr == [0u8; 20] || master_addr == self_addr {
+        return Err(-23);
+    }
+    if !master_wrapped60.is_empty() && master_wrapped60.len() != PRF_WRAPPED_E2EE_LEN {
+        return Err(-23);
+    }
+
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    let wrap_hash = hps_sdk::crypto::keccak256_host(master_wrapped60);
+    let mut pre = [0u8; 20 + 16 + 20 + 8 + 20 + 32];
+    pre[0..20].copy_from_slice(b"SLX_PASSKEY_INIT_MK1");
+    pre[20..36].copy_from_slice(&context::chain_id());
+    pre[36..56].copy_from_slice(&self_addr);
+    pre[56..64].copy_from_slice(&pk_nonce.to_be_bytes());
+    pre[64..84].copy_from_slice(&master_addr);
+    pre[84..116].copy_from_slice(&wrap_hash);
+    let chal32 = hps_sdk::crypto::sha256(&pre);
+
+    verify_passkey_and_maybe_commit(
+        auth_slot,
+        &chal32,
+        auth_data,
+        client_data_json,
+        sig_raw,
+        true,
+    )?;
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+    store_master_key_and_wrap(&master_addr, master_wrapped60)?;
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_add_passkey_dual(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    let slot1 = args.u64(0).ok_or(-3)?;
+    let new_desc = args.dynamic_bytes(1).ok_or(-3)?;
+    let new_delegate = args.address(2).ok_or(-3)?;
+    let sealed_e2ee = args.dynamic_bytes(3).ok_or(-3)?;
+    let auth_data1 = args.dynamic_bytes(4).ok_or(-3)?;
+    let client_data_json1 = args.dynamic_bytes(5).ok_or(-3)?;
+    let sig1 = args.dynamic_bytes(6).ok_or(-3)?;
+    let second_factor = args.dynamic_bytes(7).ok_or(-3)?;
+
+    if !sealed_e2ee.is_empty() && sealed_e2ee.len() != HYBRID_SEALED_KEY32_LEN {
+        return Err(-23);
+    }
+    let self_addr = context::self_address();
+    if new_delegate == self_addr {
+        return Err(-23);
+    }
+    let new_rec = PasskeySlotRec::parse_init_desc(new_desc, context::block_number())?;
+
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    let desc_hash = hps_sdk::crypto::keccak256_host(new_desc);
+    let seal_hash = hps_sdk::crypto::keccak256_host(sealed_e2ee);
+    let mut pre = [0u8; 17 + 16 + 20 + 8 + 32 + 20 + 32];
+    pre[0..17].copy_from_slice(b"SLX_PASSKEY_ADD_2");
+    pre[17..33].copy_from_slice(&context::chain_id());
+    pre[33..53].copy_from_slice(&self_addr);
+    pre[53..61].copy_from_slice(&pk_nonce.to_be_bytes());
+    pre[61..93].copy_from_slice(&desc_hash);
+    pre[93..113].copy_from_slice(&new_delegate);
+    pre[113..145].copy_from_slice(&seal_hash);
+    let chal32 = hps_sdk::crypto::sha256(&pre);
+
+    verify_dual_passkey_or_master(
+        slot1,
+        &chal32,
+        auth_data1,
+        client_data_json1,
+        sig1,
+        second_factor,
+    )?;
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+    cancel_pending_master_emerg_if_any();
+
+    let slot_idx = allocate_passkey_slot(&new_rec)?;
+    if new_delegate != [0u8; 20] {
+        let dk = delegate_key(&new_delegate);
+        storage::set_u64(dk.as_slice(), 1);
+        events::emit(&[DELEGATE_UPDATED, addr_topic(&new_delegate)], &[1u8]);
+    }
+    events::emit(
+        &[
+            PASSKEY_ADDED,
+            u64_topic_id(slot_idx as u64),
+            new_rec.cred_id_hash,
+            addr_topic(&new_delegate),
+        ],
+        sealed_e2ee,
+    );
+    ret::write_u64_word(slot_idx as u64);
+    Ok(())
+}
+
+fn handle_remove_passkey_dual(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    let slot1 = args.u64(0).ok_or(-3)?;
+    let target_slot = args.u64(1).ok_or(-3)? as usize;
+    let revoke_delegate = args.address(2).ok_or(-3)?;
+    let new_secp64 = args.dynamic_bytes(3).ok_or(-3)?;
+    let new_ed32 = args.bytes32(4).ok_or(-3)?;
+    let rewrapped_packed = args.dynamic_bytes(5).ok_or(-3)?;
+    let auth_data1 = args.dynamic_bytes(6).ok_or(-3)?;
+    let client_data_json1 = args.dynamic_bytes(7).ok_or(-3)?;
+    let sig1 = args.dynamic_bytes(8).ok_or(-3)?;
+    let second_factor = args.dynamic_bytes(9).ok_or(-3)?;
+
+    if target_slot >= MAX_PASSKEY_SLOTS {
+        return Err(-23);
+    }
+    if count_active_passkeys() <= 1 {
+        return Err(-33);
+    }
+    let mut target_rec = PasskeySlotRec::load(target_slot).ok_or(-23)?;
+    if target_rec.status != PASSKEY_STATUS_ACTIVE {
+        return Err(-23);
+    }
+
+    let self_addr = context::self_address();
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    let secp_hash = hps_sdk::crypto::keccak256_host(new_secp64);
+    let wrap_hash = hps_sdk::crypto::keccak256_host(rewrapped_packed);
+    let mut pre = [0u8; 17 + 16 + 20 + 8 + 8 + 20 + 32 + 32 + 32];
+    pre[0..17].copy_from_slice(b"SLX_PASSKEY_REM_2");
+    pre[17..33].copy_from_slice(&context::chain_id());
+    pre[33..53].copy_from_slice(&self_addr);
+    pre[53..61].copy_from_slice(&pk_nonce.to_be_bytes());
+    pre[61..69].copy_from_slice(&(target_slot as u64).to_be_bytes());
+    pre[69..89].copy_from_slice(&revoke_delegate);
+    pre[89..121].copy_from_slice(&secp_hash);
+    pre[121..153].copy_from_slice(&new_ed32);
+    pre[153..185].copy_from_slice(&wrap_hash);
+    let chal32 = hps_sdk::crypto::sha256(&pre);
+
+    verify_dual_passkey_or_master(
+        slot1,
+        &chal32,
+        auth_data1,
+        client_data_json1,
+        sig1,
+        second_factor,
+    )?;
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+    cancel_pending_master_emerg_if_any();
+
+    let removed_cred = target_rec.cred_id_hash;
+    target_rec.status = PASSKEY_STATUS_REVOKED;
+    target_rec.prf_wrap_len = 0;
+    target_rec.prf_wrapped_e2ee = [0u8; PRF_WRAPPED_E2EE_LEN];
+    target_rec.save(target_slot);
+
+    if revoke_delegate != [0u8; 20] {
+        let dk = delegate_key(&revoke_delegate);
+        storage::set_u64(dk.as_slice(), 0);
+        events::emit(&[DELEGATE_UPDATED, addr_topic(&revoke_delegate)], &[0u8]);
+    }
+
+    if !new_secp64.is_empty() {
+        store_validated_encryption_keys(&self_addr, new_secp64, &new_ed32)?;
+        if !rewrapped_packed.is_empty() {
+            let cnt = rewrapped_packed[0] as usize;
+            if rewrapped_packed.len() != 1 + cnt * (1 + PRF_WRAPPED_E2EE_LEN)
+                || cnt > MAX_PASSKEY_SLOTS
+            {
+                return Err(-23);
+            }
+            let mut j = 0usize;
+            while j < cnt {
+                let off = 1 + j * (1 + PRF_WRAPPED_E2EE_LEN);
+                let s_idx = rewrapped_packed[off] as usize;
+                if s_idx < MAX_PASSKEY_SLOTS && s_idx != target_slot {
+                    if let Some(mut surv) = PasskeySlotRec::load(s_idx) {
+                        if surv.status == PASSKEY_STATUS_ACTIVE {
+                            surv.prf_wrap_len = PRF_WRAPPED_E2EE_LEN as u8;
+                            surv.prf_wrapped_e2ee
+                                .copy_from_slice(&rewrapped_packed[off + 1..off + 61]);
+                            surv.save(s_idx);
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+    }
+
+    events::emit(
+        &[PASSKEY_REMOVED, u64_topic_id(target_slot as u64), removed_cred],
+        &[],
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_rotate_master_key_dual(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    let slot1 = args.u64(0).ok_or(-3)?;
+    let new_master_addr = args.address(1).ok_or(-3)?;
+    let new_master_wrapped60 = args.dynamic_bytes(2).ok_or(-3)?;
+    let auth_data1 = args.dynamic_bytes(3).ok_or(-3)?;
+    let client_data_json1 = args.dynamic_bytes(4).ok_or(-3)?;
+    let sig1 = args.dynamic_bytes(5).ok_or(-3)?;
+    let second_factor = args.dynamic_bytes(6).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    if new_master_addr == [0u8; 20] || new_master_addr == self_addr {
+        return Err(-23);
+    }
+    if !new_master_wrapped60.is_empty() && new_master_wrapped60.len() != PRF_WRAPPED_E2EE_LEN {
+        return Err(-23);
+    }
+
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    let wrap_hash = hps_sdk::crypto::keccak256_host(new_master_wrapped60);
+    let mut pre = [0u8; 19 + 16 + 20 + 8 + 20 + 32];
+    pre[0..19].copy_from_slice(b"SLX_MASTER_ROTATE_2");
+    pre[19..35].copy_from_slice(&context::chain_id());
+    pre[35..55].copy_from_slice(&self_addr);
+    pre[55..63].copy_from_slice(&pk_nonce.to_be_bytes());
+    pre[63..83].copy_from_slice(&new_master_addr);
+    pre[83..115].copy_from_slice(&wrap_hash);
+    let chal32 = hps_sdk::crypto::sha256(&pre);
+
+    verify_dual_passkey_or_master(
+        slot1,
+        &chal32,
+        auth_data1,
+        client_data_json1,
+        sig1,
+        second_factor,
+    )?;
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+    cancel_pending_master_emerg_if_any();
+    store_master_key_and_wrap(&new_master_addr, new_master_wrapped60)?;
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_initiate_master_emergency_recovery(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    let master_addr = get_master_key_addr();
+    if master_addr == [0u8; 20] {
+        return Err(-38);
+    }
+    let new_desc = args.dynamic_bytes(0).ok_or(-3)?;
+    let new_delegate = args.address(1).ok_or(-3)?;
+    let req_timelock = args.u64(2).ok_or(-3)?;
+    let sig_m = args.dynamic_bytes(3).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    if new_desc.is_empty()
+        || new_desc.len() > 256
+        || new_delegate == self_addr
+        || sig_m.len() != 65
+        || req_timelock > MAX_MASTER_EMERG_TIMELOCK_BLOCKS
+    {
+        return Err(-23);
+    }
+    let _ = PasskeySlotRec::parse_init_desc(new_desc, context::block_number())?;
+    let eff_timelock = req_timelock.max(MIN_MASTER_EMERG_TIMELOCK_BLOCKS);
+
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    let desc_hash = hps_sdk::crypto::keccak256_host(new_desc);
+    let mut pre = [0u8; 18 + 16 + 20 + 8 + 32 + 20 + 8];
+    pre[0..18].copy_from_slice(b"SLX_MASTER_EMERG_1");
+    pre[18..34].copy_from_slice(&context::chain_id());
+    pre[34..54].copy_from_slice(&self_addr);
+    pre[54..62].copy_from_slice(&pk_nonce.to_be_bytes());
+    pre[62..94].copy_from_slice(&desc_hash);
+    pre[94..114].copy_from_slice(&new_delegate);
+    pre[114..122].copy_from_slice(&req_timelock.to_be_bytes());
+    let chal32 = hps_sdk::crypto::sha256(&pre);
+
+    let mut sig65 = [0u8; 65];
+    sig65.copy_from_slice(sig_m);
+    if !hps_sdk::crypto::verify_secp256k1_eoa(&master_addr, &chal32, &sig65) {
+        return Err(-42);
+    }
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+
+    let prev_sid = MasterEmergRec::load().map(|r| r.session_id).unwrap_or(0);
+    let session_id = prev_sid.saturating_add(1);
+    let now = context::block_number();
+    let unlock_block = now.saturating_add(eff_timelock);
+    let mut desc_buf = [0u8; 256];
+    desc_buf[..new_desc.len()].copy_from_slice(new_desc);
+    let rec = MasterEmergRec {
+        status: MASTER_EMERG_TIMELOCKED,
+        session_id,
+        initiated_block: now,
+        unlock_block,
+        new_delegate,
+        desc_len: new_desc.len() as u16,
+        new_desc: desc_buf,
+    };
+    rec.save();
+
+    events::emit(
+        &[
+            EV_MASTER_EMERG_INITIATED,
+            u64_topic_id(session_id),
+            u64_topic_id(unlock_block),
+            addr_topic(&new_delegate),
+        ],
+        &[],
+    );
+    ret::write_u64_word(session_id);
+    Ok(())
+}
+
+fn handle_cancel_master_emergency_recovery(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    let mut rec = MasterEmergRec::load().ok_or(-38)?;
+    if rec.status != MASTER_EMERG_TIMELOCKED {
+        return Err(-38);
+    }
+    let auth_slot = args.u64(0).ok_or(-3)?;
+    let auth_data = args.dynamic_bytes(1).ok_or(-3)?;
+    let client_data_json = args.dynamic_bytes(2).ok_or(-3)?;
+    let sig_raw = args.dynamic_bytes(3).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    let mut pre = [0u8; 19 + 16 + 20 + 8 + 8];
+    pre[0..19].copy_from_slice(b"SLX_MASTER_CANCEL_1");
+    pre[19..35].copy_from_slice(&context::chain_id());
+    pre[35..55].copy_from_slice(&self_addr);
+    pre[55..63].copy_from_slice(&pk_nonce.to_be_bytes());
+    pre[63..71].copy_from_slice(&rec.session_id.to_be_bytes());
+    let chal32 = hps_sdk::crypto::sha256(&pre);
+
+    let matched = verify_passkey_and_maybe_commit(
+        auth_slot,
+        &chal32,
+        auth_data,
+        client_data_json,
+        sig_raw,
+        true,
+    )?;
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+
+    rec.status = MASTER_EMERG_CANCELLED;
+    rec.save();
+
+    events::emit(
+        &[
+            EV_MASTER_EMERG_CANCELLED,
+            u64_topic_id(rec.session_id),
+            u64_topic_id(matched as u64),
+        ],
+        &[],
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_finalize_master_emergency_recovery(_args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    let mut rec = MasterEmergRec::load().ok_or(-38)?;
+    if rec.status != MASTER_EMERG_TIMELOCKED {
+        return Err(-21);
+    }
+    let now = context::block_number();
+    if now < rec.unlock_block {
+        return Err(-39);
+    }
+
+    let dl = rec.desc_len as usize;
+    let new_slot = PasskeySlotRec::parse_init_desc(&rec.new_desc[..dl], now)?;
+
+    revoke_all_passkeys_internal();
+    revoke_all_owner_devices_internal();
+    let self_addr = context::self_address();
+    storage::set_address(KEY_OWNER, &self_addr);
+
+    let next_ep = storage::get_u64(KEY_DELEGATE_EPOCH).saturating_add(1);
+    storage::set_u64(KEY_DELEGATE_EPOCH, next_ep);
+
+    new_slot.save(0);
+    if rec.new_delegate != [0u8; 20] && rec.new_delegate != self_addr {
+        let dk = delegate_key(&rec.new_delegate);
+        storage::set_u64(dk.as_slice(), 1);
+        events::emit(&[DELEGATE_UPDATED, addr_topic(&rec.new_delegate)], &[1u8]);
+    }
+
+    rec.status = MASTER_EMERG_FINALIZED;
+    rec.save();
+
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+
+    events::emit(
+        &[
+            PASSKEY_ADDED,
+            u64_topic_id(0),
+            new_slot.cred_id_hash,
+            addr_topic(&rec.new_delegate),
+        ],
+        &[],
+    );
+    events::emit(
+        &[
+            EV_MASTER_EMERG_FINALIZED,
+            u64_topic_id(rec.session_id),
+            addr_topic(&rec.new_delegate),
+        ],
+        &[],
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_get_master_recovery_info(_args: &CalldataReader) -> Result<(), i32> {
+    let mut out = [0u8; 126];
+    let master_addr = get_master_key_addr();
+    out[0..20].copy_from_slice(&master_addr);
+
+    let mut wrap_buf = [0u8; PRF_WRAPPED_E2EE_LEN];
+    if let Some(wl) = storage::get_into(KEY_MASTER_WRAPPED_E2EE, &mut wrap_buf) {
+        if wl == PRF_WRAPPED_E2EE_LEN {
+            out[20] = PRF_WRAPPED_E2EE_LEN as u8;
+            out[21..81].copy_from_slice(&wrap_buf);
+        }
+    }
+
+    if let Some(rec) = MasterEmergRec::load() {
+        out[81] = rec.status;
+        out[82..90].copy_from_slice(&rec.session_id.to_be_bytes());
+        out[90..98].copy_from_slice(&rec.initiated_block.to_be_bytes());
+        out[98..106].copy_from_slice(&rec.unlock_block.to_be_bytes());
+        out[106..126].copy_from_slice(&rec.new_delegate);
+    }
+
+    ret::write(&out);
     Ok(())
 }
 
@@ -5727,7 +6504,7 @@ mod tests {
         mock::transact_as(alice_eoa, alice_id, &init_cd).unwrap();
 
         let ver = mock::transact_as(alice_eoa, alice_id, &selector("identityVersion()")).unwrap();
-        assert_eq!(u64::from_be_bytes(ver[24..32].try_into().unwrap()), 7);
+        assert_eq!(u64::from_be_bytes(ver[24..32].try_into().unwrap()), 8);
 
         let fn_out = mock::transact_as(alice_eoa, alice_id, &selector("fullName()")).unwrap();
         let fn_len = u64::from_be_bytes(fn_out[56..64].try_into().unwrap()) as usize;
@@ -6366,5 +7143,433 @@ mod tests {
 
         let cnt_out = mock::transact_as(sess_eoa, alice_id, &selector("activePasskeyCount()")).unwrap();
         assert_eq!(u64::from_be_bytes(cnt_out[24..32].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn option_a_dual_key_quorum_and_master_emergency_recovery_lifecycle() {
+        use hps_sdk::pq::slx_crypto::sovereign::{
+            secp_eoa20_from_priv32, secp_sign_recoverable65,
+        };
+
+        mock::reset();
+        let alice_id = [0xD8; 20];
+        let sess1 = [0x11; 20];
+        let sess2 = [0x22; 20];
+        let sess3 = [0x33; 20];
+        let rec_sess = [0x44; 20];
+        let target_hps = [0x77; 20];
+
+        mock::register_hps(alice_id, dispatch_calldata);
+        mock::register_hps(target_hps, |_raw| {
+            let sender = context::msg_sender();
+            ret::write_address(&sender);
+            0
+        });
+        let chain_id = [0x66u8; 16];
+        mock::set_chain_id(chain_id);
+        mock::set_block_number(100);
+
+        let push_dyn = |buf: &mut Vec<u8>, bytes: &[u8]| {
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+            buf.extend_from_slice(&lw);
+            buf.extend_from_slice(bytes);
+            let pad = (32 - (bytes.len() % 32)) % 32;
+            buf.extend(core::iter::repeat_n(0u8, pad));
+        };
+
+        let pack_desc = |pk64: &[u8; 64], cred_hash: [u8; 32], rp_hash: [u8; 32], lbl: &[u8], prf60: &[u8]| {
+            let mut d = Vec::new();
+            d.push(64u8);
+            d.extend_from_slice(pk64);
+            d.extend_from_slice(&cred_hash);
+            d.extend_from_slice(&rp_hash);
+            d.push(0x05);
+            d.push(2);
+            d.push(lbl.len() as u8);
+            d.extend_from_slice(lbl);
+            d.push(prf60.len() as u8);
+            d.extend_from_slice(prf60);
+            d
+        };
+
+        let sign_webauthn = |seed: &[u8; 32], rp_hash: [u8; 32], sign_count: u32, chal: &[u8; 32]| {
+            let mut auth_data = Vec::with_capacity(37);
+            auth_data.extend_from_slice(&rp_hash);
+            auth_data.push(0x05);
+            auth_data.extend_from_slice(&sign_count.to_be_bytes());
+            let mut b64 = [0u8; 43];
+            base64url_encode_32(chal, &mut b64);
+            let mut cj = Vec::from(&b"{\"type\":\"webauthn.get\",\"challenge\":\""[..]);
+            cj.extend_from_slice(&b64);
+            cj.extend_from_slice(b"\",\"origin\":\"https://superlexicon.com\"}");
+            let cj_hash = hps_sdk::crypto::sha256(&cj);
+            let mut msg = Vec::with_capacity(69);
+            msg.extend_from_slice(&auth_data);
+            msg.extend_from_slice(&cj_hash);
+            let (_pk, sig64) =
+                hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(seed, &msg).unwrap();
+            (auth_data, cj, sig64)
+        };
+
+        let pack_second_pk = |slot2: u8, ad2: &[u8], cj2: &[u8], sig2: &[u8; 64]| {
+            let mut v = Vec::new();
+            v.push(SECOND_FACTOR_PASSKEY);
+            v.push(slot2);
+            v.extend_from_slice(&(ad2.len() as u16).to_be_bytes());
+            v.extend_from_slice(ad2);
+            v.extend_from_slice(&(cj2.len() as u16).to_be_bytes());
+            v.extend_from_slice(cj2);
+            v.extend_from_slice(sig2);
+            v
+        };
+
+        let pack_second_mk = |priv32: &[u8; 32], chal: &[u8; 32]| {
+            let sig65 = secp_sign_recoverable65(priv32, chal).unwrap();
+            let mut v = Vec::with_capacity(66);
+            v.push(SECOND_FACTOR_MASTER_KEY);
+            v.extend_from_slice(&sig65);
+            v
+        };
+
+        let rp_hash = hps_sdk::crypto::sha256(b"superlexicon.com");
+        let s_d0 = [0x10u8; 32];
+        let s_d1 = [0x20u8; 32];
+        let s_d2 = [0x30u8; 32];
+        let s_dnew = [0x40u8; 32];
+        let (pk0, _) = hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(&s_d0, b"0").unwrap();
+        let (pk1, _) = hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(&s_d1, b"1").unwrap();
+        let (pk2, _) = hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(&s_d2, b"2").unwrap();
+        let (pk_new, _) = hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(&s_dnew, b"n").unwrap();
+
+        let mk1_priv = [0x71u8; 32];
+        let mk1_addr = secp_eoa20_from_priv32(&mk1_priv).unwrap();
+        let mk1_wrap60 = [0xAAu8; PRF_WRAPPED_E2EE_LEN];
+
+        let mk2_priv = [0x72u8; 32];
+        let mk2_addr = secp_eoa20_from_priv32(&mk2_priv).unwrap();
+        let mk2_wrap60 = [0xBBu8; PRF_WRAPPED_E2EE_LEN];
+
+        let desc0 = pack_desc(&pk0, [0xC0u8; 32], rp_hash, b"MacBook TouchID", &[0x55u8; 60]);
+        let desc1 = pack_desc(&pk1, [0xC1u8; 32], rp_hash, b"iPhone FaceID", &[0x56u8; 60]);
+        let desc2 = pack_desc(&pk2, [0xC2u8; 32], rp_hash, b"YubiKey Bio", &[]);
+        let desc_new = pack_desc(&pk_new, [0xC3u8; 32], rp_hash, b"Replacement Phone", &[0x57u8; 60]);
+
+        let secp64 = [0x42u8; 64];
+        let ed32 = ED25519_BASEPOINT_BYTES;
+
+        // 1. Initialize with D_0 + Master Key M1
+        let mut init_cd = Vec::from(&selector(
+            "initializeWithPasskeyAndMaster(address,string,string,bytes,bytes32,string,string,string,bytes,address,bytes)",
+        )[..]);
+        let mut h = Vec::new();
+        let mut t = Vec::new();
+        let head_sz = 11 * 32usize;
+        let mut w_s1 = [0u8; 32];
+        w_s1[12..32].copy_from_slice(&sess1);
+        h.extend_from_slice(&w_s1);
+        for d in [&b"mano.v8"[..], &b"Mano"[..], &secp64[..]] {
+            let mut off = [0u8; 32];
+            off[24..32].copy_from_slice(&((head_sz + t.len()) as u64).to_be_bytes());
+            h.extend_from_slice(&off);
+            push_dyn(&mut t, d);
+        }
+        h.extend_from_slice(&ed32);
+        for d in [&b""[..], &b""[..], &b""[..], &desc0[..]] {
+            let mut off = [0u8; 32];
+            off[24..32].copy_from_slice(&((head_sz + t.len()) as u64).to_be_bytes());
+            h.extend_from_slice(&off);
+            push_dyn(&mut t, d);
+        }
+        let mut w_mk1 = [0u8; 32];
+        w_mk1[12..32].copy_from_slice(&mk1_addr);
+        h.extend_from_slice(&w_mk1);
+        let mut off_mw = [0u8; 32];
+        off_mw[24..32].copy_from_slice(&((head_sz + t.len()) as u64).to_be_bytes());
+        h.extend_from_slice(&off_mw);
+        push_dyn(&mut t, &mk1_wrap60);
+        init_cd.extend_from_slice(&h);
+        init_cd.extend_from_slice(&t);
+        mock::transact_as(sess1, alice_id, &init_cd).unwrap();
+
+        let info0 = mock::transact_as(sess1, alice_id, &selector("getMasterRecoveryInfo()")).unwrap();
+        assert_eq!(&info0[0..20], &mk1_addr);
+        assert_eq!(info0[20], 60);
+        assert_eq!(&info0[21..81], &mk1_wrap60);
+
+        // 2. Single-key v7 `addPasskeyWithAssertion` MUST revert with `ERR_DUAL_AUTH_REQUIRED (-46)`!
+        let mut v7_add = Vec::from(&selector(
+            "addPasskeyWithAssertion(uint64,bytes,address,bytes,bytes,bytes,bytes)",
+        )[..]);
+        v7_add.extend_from_slice(&[0u8; 7 * 32]);
+        assert_eq!(
+            mock::transact_as(sess1, alice_id, &v7_add),
+            Err(ERR_DUAL_AUTH_REQUIRED)
+        );
+
+        // 3. Add Slot 1 (`D_1`) via `D_0 + M1` (`0` timelock!) + verify `D_0 + D_0` self-replay fails!
+        let empty_hash = hps_sdk::crypto::keccak256_host(&[]);
+        let d1_hash = hps_sdk::crypto::keccak256_host(&desc1);
+        let mut add1_pre = [0u8; 145];
+        add1_pre[0..17].copy_from_slice(b"SLX_PASSKEY_ADD_2");
+        add1_pre[17..33].copy_from_slice(&chain_id);
+        add1_pre[33..53].copy_from_slice(&alice_id);
+        add1_pre[53..61].copy_from_slice(&0u64.to_be_bytes());
+        add1_pre[61..93].copy_from_slice(&d1_hash);
+        add1_pre[93..113].copy_from_slice(&sess2);
+        add1_pre[113..145].copy_from_slice(&empty_hash);
+        let add1_chal = hps_sdk::crypto::sha256(&add1_pre);
+        let (ad0_a1, cj0_a1, sig0_a1) = sign_webauthn(&s_d0, rp_hash, 1, &add1_chal);
+
+        let build_add_dual = |slot1: u64, desc: &[u8], del: [u8; 20], ad1: &[u8], cj1: &[u8], sig1: &[u8], sf: &[u8]| {
+            let mut cd = Vec::from(&selector(
+                "addPasskeyDual(uint64,bytes,address,bytes,bytes,bytes,bytes,bytes)",
+            )[..]);
+            let mut hh = Vec::new();
+            let mut tt = Vec::new();
+            let hsz = 8 * 32usize;
+            let mut ws = [0u8; 32];
+            ws[24..32].copy_from_slice(&slot1.to_be_bytes());
+            hh.extend_from_slice(&ws);
+            let mut od = [0u8; 32];
+            od[24..32].copy_from_slice(&((hsz + tt.len()) as u64).to_be_bytes());
+            hh.extend_from_slice(&od);
+            push_dyn(&mut tt, desc);
+            let mut wd = [0u8; 32];
+            wd[12..32].copy_from_slice(&del);
+            hh.extend_from_slice(&wd);
+            for b in [&[][..], ad1, cj1, sig1, sf] {
+                let mut o = [0u8; 32];
+                o[24..32].copy_from_slice(&((hsz + tt.len()) as u64).to_be_bytes());
+                hh.extend_from_slice(&o);
+                push_dyn(&mut tt, b);
+            }
+            cd.extend_from_slice(&hh);
+            cd.extend_from_slice(&tt);
+            cd
+        };
+
+        // `D_0 + D_0` same-slot replay MUST fail (`ERR_DUAL_AUTH_REQUIRED`)
+        let bad_self_sf = pack_second_pk(0, &ad0_a1, &cj0_a1, &sig0_a1);
+        assert_eq!(
+            mock::transact_as(
+                sess1,
+                alice_id,
+                &build_add_dual(0, &desc1, sess2, &ad0_a1, &cj0_a1, &sig0_a1, &bad_self_sf),
+            ),
+            Err(ERR_DUAL_AUTH_REQUIRED)
+        );
+
+        // `D_0 + M1` succeeds instantly in 1 block!
+        let ok_mk_sf = pack_second_mk(&mk1_priv, &add1_chal);
+        let out_s1 = mock::transact_as(
+            sess1,
+            alice_id,
+            &build_add_dual(0, &desc1, sess2, &ad0_a1, &cj0_a1, &sig0_a1, &ok_mk_sf),
+        )
+        .unwrap();
+        assert_eq!(u64::from_be_bytes(out_s1[24..32].try_into().unwrap()), 1);
+
+        // 4. Rotate Master Key `M1 -> M2` via `D_0 + D_1` (`0` timelock, no M1 needed!)
+        let wrap2_hash = hps_sdk::crypto::keccak256_host(&mk2_wrap60);
+        let mut rot_pre = [0u8; 115];
+        rot_pre[0..19].copy_from_slice(b"SLX_MASTER_ROTATE_2");
+        rot_pre[19..35].copy_from_slice(&chain_id);
+        rot_pre[35..55].copy_from_slice(&alice_id);
+        rot_pre[55..63].copy_from_slice(&1u64.to_be_bytes());
+        rot_pre[63..83].copy_from_slice(&mk2_addr);
+        rot_pre[83..115].copy_from_slice(&wrap2_hash);
+        let rot_chal = hps_sdk::crypto::sha256(&rot_pre);
+        let (ad0_r, cj0_r, sig0_r) = sign_webauthn(&s_d0, rp_hash, 2, &rot_chal);
+        let (ad1_r, cj1_r, sig1_r) = sign_webauthn(&s_d1, rp_hash, 1, &rot_chal);
+        let pk1_sf = pack_second_pk(1, &ad1_r, &cj1_r, &sig1_r);
+
+        let mut rot_cd = Vec::from(&selector(
+            "rotateMasterKeyDual(uint64,address,bytes,bytes,bytes,bytes,bytes)",
+        )[..]);
+        let mut rh = Vec::new();
+        let mut rt = Vec::new();
+        let rsz = 7 * 32usize;
+        rh.extend_from_slice(&[0u8; 32]); // slot1 = 0
+        let mut w_mk2 = [0u8; 32];
+        w_mk2[12..32].copy_from_slice(&mk2_addr);
+        rh.extend_from_slice(&w_mk2);
+        for b in [&mk2_wrap60[..], &ad0_r[..], &cj0_r[..], &sig0_r[..], &pk1_sf[..]] {
+            let mut o = [0u8; 32];
+            o[24..32].copy_from_slice(&((rsz + rt.len()) as u64).to_be_bytes());
+            rh.extend_from_slice(&o);
+            push_dyn(&mut rt, b);
+        }
+        rot_cd.extend_from_slice(&rh);
+        rot_cd.extend_from_slice(&rt);
+        mock::transact_as(sess2, alice_id, &rot_cd).unwrap();
+
+        // 5. Add Slot 2 (`D_2`) via `D_0 + D_1`, then remove lost `D_0` (`Slot 0`) via `D_1 + M2`!
+        let d2_hash = hps_sdk::crypto::keccak256_host(&desc2);
+        let mut add2_pre = [0u8; 145];
+        add2_pre[0..17].copy_from_slice(b"SLX_PASSKEY_ADD_2");
+        add2_pre[17..33].copy_from_slice(&chain_id);
+        add2_pre[33..53].copy_from_slice(&alice_id);
+        add2_pre[53..61].copy_from_slice(&2u64.to_be_bytes());
+        add2_pre[61..93].copy_from_slice(&d2_hash);
+        add2_pre[93..113].copy_from_slice(&sess3);
+        add2_pre[113..145].copy_from_slice(&empty_hash);
+        let add2_chal = hps_sdk::crypto::sha256(&add2_pre);
+        let (ad0_a2, cj0_a2, sig0_a2) = sign_webauthn(&s_d0, rp_hash, 3, &add2_chal);
+        let (ad1_a2, cj1_a2, sig1_a2) = sign_webauthn(&s_d1, rp_hash, 2, &add2_chal);
+        let pk1_a2 = pack_second_pk(1, &ad1_a2, &cj1_a2, &sig1_a2);
+        mock::transact_as(
+            sess2,
+            alice_id,
+            &build_add_dual(0, &desc2, sess3, &ad0_a2, &cj0_a2, &sig0_a2, &pk1_a2),
+        )
+        .unwrap();
+
+        let mut rem_pre = [0u8; 185];
+        rem_pre[0..17].copy_from_slice(b"SLX_PASSKEY_REM_2");
+        rem_pre[17..33].copy_from_slice(&chain_id);
+        rem_pre[33..53].copy_from_slice(&alice_id);
+        rem_pre[53..61].copy_from_slice(&3u64.to_be_bytes());
+        rem_pre[61..69].copy_from_slice(&0u64.to_be_bytes()); // targetSlot = 0
+        rem_pre[69..89].copy_from_slice(&sess1);
+        rem_pre[89..121].copy_from_slice(&empty_hash);
+        rem_pre[121..153].copy_from_slice(&[0u8; 32]);
+        rem_pre[153..185].copy_from_slice(&empty_hash);
+        let rem_chal = hps_sdk::crypto::sha256(&rem_pre);
+        let (ad1_rm, cj1_rm, sig1_rm) = sign_webauthn(&s_d1, rp_hash, 3, &rem_chal);
+        // Old M1 MUST fail (`-42`), new M2 succeeds!
+        let stale_m1_sf = pack_second_mk(&mk1_priv, &rem_chal);
+        let build_rem = |sf: &[u8]| {
+            let mut cd = Vec::from(&selector(
+                "removePasskeyDual(uint64,uint64,address,bytes,bytes32,bytes,bytes,bytes,bytes,bytes)",
+            )[..]);
+            let mut hh = Vec::new();
+            let mut tt = Vec::new();
+            let hsz = 10 * 32usize;
+            let mut w1 = [0u8; 32];
+            w1[31] = 1;
+            hh.extend_from_slice(&w1); // slot1 = 1
+            hh.extend_from_slice(&[0u8; 32]); // targetSlot = 0
+            hh.extend_from_slice(&w_s1);
+            let mut o0 = [0u8; 32];
+            o0[24..32].copy_from_slice(&((hsz + tt.len()) as u64).to_be_bytes());
+            hh.extend_from_slice(&o0);
+            push_dyn(&mut tt, &[]);
+            hh.extend_from_slice(&[0u8; 32]);
+            for b in [&[][..], &ad1_rm[..], &cj1_rm[..], &sig1_rm[..], sf] {
+                let mut o = [0u8; 32];
+                o[24..32].copy_from_slice(&((hsz + tt.len()) as u64).to_be_bytes());
+                hh.extend_from_slice(&o);
+                push_dyn(&mut tt, b);
+            }
+            cd.extend_from_slice(&hh);
+            cd.extend_from_slice(&tt);
+            cd
+        };
+        assert_eq!(mock::transact_as(sess2, alice_id, &build_rem(&stale_m1_sf)), Err(-42));
+        let ok_m2_sf = pack_second_mk(&mk2_priv, &rem_chal);
+        mock::transact_as(sess2, alice_id, &build_rem(&ok_m2_sf)).unwrap();
+
+        // 6. Unauthorized `1-key` emergency attempt with M2 -> vetoed in 1 tap by surviving `D_1`!
+        let build_init_emerg = |nonce: u64, timelock: u64| {
+            let d_hash = hps_sdk::crypto::keccak256_host(&desc_new);
+            let mut pre = [0u8; 122];
+            pre[0..18].copy_from_slice(b"SLX_MASTER_EMERG_1");
+            pre[18..34].copy_from_slice(&chain_id);
+            pre[34..54].copy_from_slice(&alice_id);
+            pre[54..62].copy_from_slice(&nonce.to_be_bytes());
+            pre[62..94].copy_from_slice(&d_hash);
+            pre[94..114].copy_from_slice(&rec_sess);
+            pre[114..122].copy_from_slice(&timelock.to_be_bytes());
+            let ch = hps_sdk::crypto::sha256(&pre);
+            let sig_m = secp_sign_recoverable65(&mk2_priv, &ch).unwrap();
+            let mut cd = Vec::from(&selector(
+                "initiateMasterEmergencyRecovery(bytes,address,uint64,bytes)",
+            )[..]);
+            let mut hh = Vec::new();
+            let mut tt = Vec::new();
+            let hsz = 4 * 32usize;
+            let mut od = [0u8; 32];
+            od[24..32].copy_from_slice(&((hsz + tt.len()) as u64).to_be_bytes());
+            hh.extend_from_slice(&od);
+            push_dyn(&mut tt, &desc_new);
+            let mut wr = [0u8; 32];
+            wr[12..32].copy_from_slice(&rec_sess);
+            hh.extend_from_slice(&wr);
+            let mut wt = [0u8; 32];
+            wt[24..32].copy_from_slice(&timelock.to_be_bytes());
+            hh.extend_from_slice(&wt);
+            let mut os = [0u8; 32];
+            os[24..32].copy_from_slice(&((hsz + tt.len()) as u64).to_be_bytes());
+            hh.extend_from_slice(&os);
+            push_dyn(&mut tt, &sig_m);
+            cd.extend_from_slice(&hh);
+            cd.extend_from_slice(&tt);
+            cd
+        };
+
+        let sid1_out = mock::transact_as(rec_sess, alice_id, &build_init_emerg(4, 20)).unwrap();
+        assert_eq!(u64::from_be_bytes(sid1_out[24..32].try_into().unwrap()), 1);
+
+        let mut can_pre = [0u8; 71];
+        can_pre[0..19].copy_from_slice(b"SLX_MASTER_CANCEL_1");
+        can_pre[19..35].copy_from_slice(&chain_id);
+        can_pre[35..55].copy_from_slice(&alice_id);
+        can_pre[55..63].copy_from_slice(&5u64.to_be_bytes()); // nonce = 5
+        can_pre[63..71].copy_from_slice(&1u64.to_be_bytes()); // sessionId = 1
+        let can_chal = hps_sdk::crypto::sha256(&can_pre);
+        let (ad_c, cj_c, sig_c) = sign_webauthn(&s_d1, rp_hash, 4, &can_chal);
+        let mut can_cd = Vec::from(&selector(
+            "cancelMasterEmergencyRecovery(uint64,bytes,bytes,bytes)",
+        )[..]);
+        let mut chh = Vec::new();
+        let mut ctt = Vec::new();
+        let mut w1 = [0u8; 32];
+        w1[31] = 1;
+        chh.extend_from_slice(&w1);
+        for b in [&ad_c[..], &cj_c[..], &sig_c[..]] {
+            let mut o = [0u8; 32];
+            o[24..32].copy_from_slice(&((4 * 32 + ctt.len()) as u64).to_be_bytes());
+            chh.extend_from_slice(&o);
+            push_dyn(&mut ctt, b);
+        }
+        can_cd.extend_from_slice(&chh);
+        can_cd.extend_from_slice(&ctt);
+        mock::transact_as(sess2, alice_id, &can_cd).unwrap();
+
+        mock::set_block_number(200);
+        assert_eq!(
+            mock::transact_as(rec_sess, alice_id, &selector("finalizeMasterEmergencyRecovery()")),
+            Err(-21)
+        );
+
+        // 7. Genuine all-devices-lost emergency recovery via M2: timelock enforced, then finalizes & wipes old delegates!
+        let sid2_out = mock::transact_as(rec_sess, alice_id, &build_init_emerg(6, 15)).unwrap();
+        assert_eq!(u64::from_be_bytes(sid2_out[24..32].try_into().unwrap()), 2);
+
+        mock::set_block_number(214); // 1 block early!
+        assert_eq!(
+            mock::transact_as(rec_sess, alice_id, &selector("finalizeMasterEmergencyRecovery()")),
+            Err(-39)
+        );
+
+        mock::set_block_number(215); // unlock_block reached!
+        mock::transact_as(rec_sess, alice_id, &selector("finalizeMasterEmergencyRecovery()")).unwrap();
+
+        // Old delegate `sess2` MUST now be unauthorized, while `rec_sess` is authorized!
+        let mut exec_cd = Vec::from(&selector("execute(address,bytes)")[..]);
+        let mut wt = [0u8; 32];
+        wt[12..32].copy_from_slice(&target_hps);
+        exec_cd.extend_from_slice(&wt);
+        let mut o_sub = [0u8; 32];
+        o_sub[31] = 64;
+        exec_cd.extend_from_slice(&o_sub);
+        push_dyn(&mut exec_cd, &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        assert!(mock::transact_as(sess2, alice_id, &exec_cd).is_err());
+        let ok_exec = mock::transact_as(rec_sess, alice_id, &exec_cd).unwrap();
+        assert_eq!(&ok_exec[12..32], &alice_id);
+        let cnt_final = mock::transact_as(rec_sess, alice_id, &selector("activePasskeyCount()")).unwrap();
+        assert_eq!(u64::from_be_bytes(cnt_final[24..32].try_into().unwrap()), 1);
     }
 }
