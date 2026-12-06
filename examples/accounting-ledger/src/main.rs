@@ -47,6 +47,7 @@ use hps_sdk::ifrs::{
     OPEX_SALES_MARKETING,
 };
 use hps_sdk::keccak::keccak256;
+use hps_sdk::ml::{dense_i8_relu, matmul_i8_acc32, matmul_q32};
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
 
@@ -58,6 +59,21 @@ const EV_SUBLEDGER_UPDATED: [u8; 32] =
     event_topic("IfrsSubledgerUpdated(uint64,bytes32,bytes)");
 const EV_PERIOD_CLOSED: [u8; 32] =
     event_topic("IfrsFiscalPeriodClosed(uint64,int64,uint64,address)");
+const EV_TREASURY_GUARD_CONFIGURED: [u8; 32] =
+    event_topic("TreasuryGuardConfigured(uint64,uint64,address)");
+const EV_TREASURY_CIRCUIT_LOCKED: [u8; 32] =
+    event_topic("TreasuryCircuitLocked(address,uint64,uint64)");
+const EV_TREASURY_CIRCUIT_UNLOCKED: [u8; 32] =
+    event_topic("TreasuryCircuitUnlocked(address,uint64)");
+
+pub const ERR_TREASURY_CIRCUIT_LOCKED: i32 = -78;
+pub const ERR_INVALID_PASSKEY_STEPUP: i32 = -79;
+
+const KEY_TREASURY_GUARD: &[u8] = b"ifrs:tguard";
+const TREASURY_BURST_WINDOW_BLOCKS: u64 = 120;
+const TREASURY_DAILY_WINDOW_BLOCKS: u64 = 20_000;
+const TREASURY_ANOMALY_LOCK_BPS: u64 = 6_500;
+const SEL_CFG_TGUARD: [u8; 4] = selector("configureTreasuryGuard(uint64,uint64,address)");
 
 const SUBLEDGER_KIND_INV_SKU: u64 = 1;
 const SUBLEDGER_KIND_FIXED_ASSET: u64 = 2;
@@ -251,6 +267,12 @@ hps_entry! {
     "crowdfundingCampaignCount()"                                                       => handle_crowdfunding_campaign_count,
     "getCrowdfundingCampaign(uint64)"                                                   => handle_get_crowdfunding_campaign,
     "isRatifiedCrowdfundingCampaign(address)"                                           => handle_is_ratified_crowdfunding_campaign,
+    // Anti-Salami-Slicing TinyML Treasury Guard + CFO Passkey 2FA + Q32.32 IFRS 9 Markov ECL
+    "configureTreasuryGuard(uint64,uint64,address)"                                     => handle_configure_treasury_guard,
+    "configureTreasuryGuardWithPasskey(address,uint64,uint64,uint64,bytes,bytes,bytes)" => handle_configure_treasury_guard_passkey,
+    "unlockTreasuryWithPasskey(address,uint64,bytes,bytes,bytes)"                       => handle_unlock_treasury_with_passkey,
+    "getTreasuryGuardState()"                                                           => handle_get_treasury_guard_state,
+    "computeIfrs9MarkovEcl(uint64)"                                                     => handle_compute_ifrs9_markov_ecl,
 }
 
 // ============================================================================
@@ -641,6 +663,9 @@ fn disburse_treasury_cash(
     if booked_cash_u64(totals) < amount {
         return Err(ERR_IFRS_BANK_CASH_SHORTFALL);
     }
+    let charter = storage::get_address(KEY_CHARTER).unwrap_or([0u8; 20]);
+    record_or_reject_treasury_outflow(&charter, payee_identity, amount)?;
+
     let scaled_amt = amount
         .checked_mul(bank_unit_scale(&bank))
         .ok_or(ERR_IFRS_ZERO_OR_OVERFLOW)?;
@@ -1289,8 +1314,8 @@ fn require_verified_sibling_module(expected_hfs_type: &[u8; 32], extra_cap: &[u8
         })
         .push_address(&caller)
         .push_bytes32(extra_cap);
-        matches!(call::call_bool(&charter, c1.as_slice()), Ok(true))
-            || matches!(call::call_bool(&charter, c2.as_slice()), Ok(true))
+        matches!(call::static_call_bool(&charter, c1.as_slice()), Ok(true))
+            || matches!(call::static_call_bool(&charter, c2.as_slice()), Ok(true))
     };
     if !has_cap {
         return Err(ERR_UNAUTHORIZED_MODULE);
@@ -1325,7 +1350,7 @@ fn require_accounting_ops_auth(
             pol
         } else {
             let pid_cd = CallEncoder::<16>::new(const { selector("policyId()") });
-            if let Ok(raw_pid) = call::call_raw(auth_obj, pid_cd.as_slice()) {
+            if let Ok(raw_pid) = call::static_call_raw(auth_obj, pid_cd.as_slice()) {
                 if raw_pid.len() >= 32 {
                     let mut p = [0u8; 32];
                     p.copy_from_slice(&raw_pid[..32]);
@@ -1354,7 +1379,7 @@ fn require_accounting_ops_auth(
         let cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
             .push_bytes32(role_id)
             .push_address(&caller);
-        matches!(call::call_bool(&charter, cd.as_slice()), Ok(true))
+        matches!(call::static_call_bool(&charter, cd.as_slice()), Ok(true))
     };
 
     if check_role(&ROLE_CHIEF_ACCOUNTANT) || check_role(&ROLE_TREASURY_MANAGER) {
@@ -1362,10 +1387,10 @@ fn require_accounting_ops_auth(
     }
 
     let dcnt_cd = CallEncoder::<16>::new(const { selector("directorCount()") });
-    let dcnt = call::call_u64(&charter, dcnt_cd.as_slice()).unwrap_or(0);
+    let dcnt = call::static_call_u64(&charter, dcnt_cd.as_slice()).unwrap_or(0);
     let is_dir_cd =
         CallEncoder::<64>::new(const { selector("isDirector(address)") }).push_address(&caller);
-    if dcnt == 1 && matches!(call::call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
+    if dcnt == 1 && matches!(call::static_call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
         return Ok((registry, charter, caller));
     }
 
@@ -1394,10 +1419,10 @@ fn require_board_level_auth(
         return Err(ERR_AUTH_CONSUME_FAILED);
     }
     let dcnt_cd = CallEncoder::<16>::new(const { selector("directorCount()") });
-    let dcnt = call::call_u64(&charter, dcnt_cd.as_slice()).unwrap_or(0);
+    let dcnt = call::static_call_u64(&charter, dcnt_cd.as_slice()).unwrap_or(0);
     let is_dir_cd =
         CallEncoder::<64>::new(const { selector("isDirector(address)") }).push_address(&caller);
-    if dcnt == 1 && matches!(call::call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
+    if dcnt == 1 && matches!(call::static_call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
         return Ok((registry, charter, caller));
     }
     Err(ERR_AUTH_CONSUME_FAILED)
@@ -1792,7 +1817,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     if caller != charter {
         let is_dir_cd =
             CallEncoder::<64>::new(const { selector("isDirector(address)") }).push_address(&caller);
-        if !matches!(call::call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
+        if !matches!(call::static_call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
             return Err(ERR_MISSING_ROLE);
         }
     }
@@ -1805,7 +1830,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
         selector("isAllowedIdentityCodeHash(bytes32)")
     })
     .push_bytes32(&treas_ch);
-    if !matches!(call::call_bool(&registry, allow_cd.as_slice()), Ok(true)) {
+    if !matches!(call::static_call_bool(&registry, allow_cd.as_slice()), Ok(true)) {
         return Err(ERR_IFRS_CUSTODY_OWNER_MISMATCH);
     }
 
@@ -1831,7 +1856,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
 
     // Double-verify `treasuryIdentity.owner() == self_address()`
     let own_cd = CallEncoder::<16>::new(const { selector("owner()") });
-    let own_raw = call::call_raw(&treasury_id, own_cd.as_slice())
+    let own_raw = call::static_call_raw(&treasury_id, own_cd.as_slice())
         .map_err(|_| ERR_IFRS_CUSTODY_OWNER_MISMATCH)?;
     if own_raw.len() < 32 || own_raw[12..32] != me {
         return Err(ERR_IFRS_CUSTODY_OWNER_MISMATCH);
@@ -1841,7 +1866,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     let init_bank_bal = {
         let b_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })
             .push_address(&treasury_id);
-        call::call_u64(&bank_ledger, b_cd.as_slice())? / bank_unit_scale(&bank_ledger)
+        call::static_call_u64(&bank_ledger, b_cd.as_slice())? / bank_unit_scale(&bank_ledger)
     };
 
     let now = context::block_number();
@@ -2075,6 +2100,9 @@ fn handle_pay_operating_expense(args: &CalldataReader) -> Result<(), i32> {
     let batch = ifrs::derive_operating_expense(category, amount, is_cash)?;
     let mut totals = load_coa_totals();
     if is_cash {
+        if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &vendor, amount)? {
+            return Ok(());
+        }
         disburse_treasury_cash(&registry, &totals, &vendor, amount)?;
     } else {
         require_valid_identity(&registry, &vendor)?;
@@ -2108,6 +2136,15 @@ fn handle_book_payroll_run(args: &CalldataReader) -> Result<(), i32> {
     let batch = ifrs::derive_payroll_run(gross_wages, is_paid_now)?;
     let mut totals = load_coa_totals();
     if is_paid_now {
+        if check_or_trip_top_level_treasury_guard(
+            &registry,
+            &charter,
+            &totals,
+            &employee_or_payroll_id,
+            gross_wages,
+        )? {
+            return Ok(());
+        }
         disburse_treasury_cash(&registry, &totals, &employee_or_payroll_id, gross_wages)?;
     } else {
         require_valid_identity(&registry, &employee_or_payroll_id)?;
@@ -2126,13 +2163,16 @@ fn handle_settle_accrued_payroll(args: &CalldataReader) -> Result<(), i32> {
     let auth_obj = args.address(2).ok_or(-3)?;
 
     let ah = disburse_action_hash(3, &payee, amount, 0);
-    let (registry, _charter, _caller) =
+    let (registry, charter, _caller) =
         require_accounting_ops_auth(&SEL_SETTLE_PAYROLL, &ah, &auth_obj)?;
 
     let mut totals = load_coa_totals();
     let (dr, cr) = totals[ACC_ACCRUED_PAYROLL as usize];
     if cr.saturating_sub(dr) < amount {
         return Err(ERR_IFRS_ZERO_OR_OVERFLOW);
+    }
+    if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &payee, amount)? {
+        return Ok(());
     }
     disburse_treasury_cash(&registry, &totals, &payee, amount)?;
     let batch = ifrs::derive_accrued_payroll_settlement(amount)?;
@@ -2147,13 +2187,16 @@ fn handle_settle_trade_payable(args: &CalldataReader) -> Result<(), i32> {
     let auth_obj = args.address(2).ok_or(-3)?;
 
     let ah = disburse_action_hash(4, &vendor, amount, 0);
-    let (registry, _charter, _caller) =
+    let (registry, charter, _caller) =
         require_accounting_ops_auth(&SEL_SETTLE_AP, &ah, &auth_obj)?;
 
     let mut totals = load_coa_totals();
     let (dr, cr) = totals[ACC_TRADE_PAYABLES as usize];
     if cr.saturating_sub(dr) < amount {
         return Err(ERR_IFRS_ZERO_OR_OVERFLOW);
+    }
+    if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &vendor, amount)? {
+        return Ok(());
     }
     disburse_treasury_cash(&registry, &totals, &vendor, amount)?;
     let batch = ifrs::derive_payable_settlement(amount)?;
@@ -2177,6 +2220,9 @@ fn handle_procure_inventory(args: &CalldataReader) -> Result<(), i32> {
     let batch = ifrs::derive_inventory_purchase(units, total_cost, is_cash)?;
     let mut totals = load_coa_totals();
     if is_cash {
+        if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &supplier, total_cost)? {
+            return Ok(());
+        }
         disburse_treasury_cash(&registry, &totals, &supplier, total_cost)?;
     } else {
         require_valid_identity(&registry, &supplier)?;
@@ -2246,6 +2292,9 @@ fn handle_acquire_capital_asset(args: &CalldataReader) -> Result<(), i32> {
         ifrs::derive_capex_acquisition(asset_class, cost, residual, useful_life_blocks, is_cash)?;
     let mut totals = load_coa_totals();
     if is_cash {
+        if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &vendor, cost)? {
+            return Ok(());
+        }
         disburse_treasury_cash(&registry, &totals, &vendor, cost)?;
     } else {
         require_valid_identity(&registry, &vendor)?;
@@ -2400,6 +2449,9 @@ fn handle_pay_lease_installment(args: &CalldataReader) -> Result<(), i32> {
     let cash_paid = principal.saturating_add(interest);
 
     let mut totals = load_coa_totals();
+    if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &row.lessor, cash_paid)? {
+        return Ok(());
+    }
     disburse_treasury_cash(&registry, &totals, &row.lessor, cash_paid)?;
     if detect_related_party(&charter, &row.lessor) {
         record_related_party_disclosure(false, cash_paid);
@@ -2779,6 +2831,9 @@ fn handle_pay_debt_service(args: &CalldataReader) -> Result<(), i32> {
 
     let batch = ifrs::derive_debt_service(row.rem_principal, principal_paid, interest_paid)?;
     let mut totals = load_coa_totals();
+    if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &row.lender, total_cash)? {
+        return Ok(());
+    }
     disburse_treasury_cash(&registry, &totals, &row.lender, total_cash)?;
     if detect_related_party(&charter, &row.lender) {
         record_related_party_disclosure(false, total_cash);
@@ -2816,13 +2871,16 @@ fn handle_pay_income_tax(args: &CalldataReader) -> Result<(), i32> {
     let auth_obj = args.address(2).ok_or(-3)?;
 
     let ah = disburse_action_hash(15, &tax_authority, amount, 0);
-    let (registry, _charter, _caller) =
+    let (registry, charter, _caller) =
         require_accounting_ops_auth(&SEL_PAY_TAX, &ah, &auth_obj)?;
 
     let mut totals = load_coa_totals();
     let (dr, cr) = totals[ACC_TAX_PAYABLE as usize];
     if cr.saturating_sub(dr) < amount {
         return Err(ERR_IFRS_ZERO_OR_OVERFLOW);
+    }
+    if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &tax_authority, amount)? {
+        return Ok(());
     }
     disburse_treasury_cash(&registry, &totals, &tax_authority, amount)?;
     let batch = ifrs::derive_income_tax_payment(amount)?;
@@ -2853,7 +2911,7 @@ fn handle_refund_suspense(args: &CalldataReader) -> Result<(), i32> {
     let auth_obj = args.address(2).ok_or(-3)?;
 
     let ah = disburse_action_hash(16, &recipient, amount, 0);
-    let (registry, _charter, _caller) =
+    let (registry, charter, _caller) =
         require_accounting_ops_auth(&SEL_REFUND_SUSPENSE, &ah, &auth_obj)?;
 
     let mut totals = load_coa_totals();
@@ -2867,6 +2925,9 @@ fn handle_refund_suspense(args: &CalldataReader) -> Result<(), i32> {
     let (sdr, scr) = totals[ACC_CASH_SUSPENSE as usize];
     if scr.saturating_sub(sdr) < amount {
         return Err(ERR_IFRS_ZERO_OR_OVERFLOW);
+    }
+    if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &recipient, amount)? {
+        return Ok(());
     }
     disburse_treasury_cash(&registry, &totals, &recipient, amount)?;
     let batch = ifrs::derive_suspense_refund(amount)?;
@@ -2934,7 +2995,7 @@ fn handle_pay_dividend(args: &CalldataReader) -> Result<(), i32> {
     let auth_obj = args.address(2).ok_or(-3)?;
 
     let ah = compute_pay_dividend_hash(&recipient, amount);
-    let (registry, _charter, _caller) =
+    let (registry, charter, _caller) =
         require_board_level_auth(&SEL_PAY_DIVIDEND, &ah, &auth_obj)?;
 
     let mut totals = load_coa_totals();
@@ -2942,6 +3003,9 @@ fn handle_pay_dividend(args: &CalldataReader) -> Result<(), i32> {
     let st = ifrs::compile_statements(&totals, &AccrualProjection::default());
 
     let batch = ifrs::derive_dividend_payment(amount, st.distributable_profit)?;
+    if check_or_trip_top_level_treasury_guard(&registry, &charter, &totals, &recipient, amount)? {
+        return Ok(());
+    }
     disburse_treasury_cash(&registry, &totals, &recipient, amount)?;
     let j_id = commit_batch(&mut totals, &batch, &recipient, b"DIVD")?;
     ret::write_u64_word(j_id);
@@ -3606,6 +3670,8 @@ fn handle_fund_shielded_batch_from_module(args: &CalldataReader) -> Result<(), i
     }
     let treas = storage::get_address(KEY_TREASURY_ID).ok_or(-10)?;
     let bank = storage::get_address(KEY_BANK_LEDGER).ok_or(-10)?;
+    let charter = storage::get_address(KEY_CHARTER).unwrap_or([0u8; 20]);
+    record_or_reject_treasury_outflow(&charter, &bank, total_amount)?;
     let me = context::self_address();
 
     let notes_hash = hps_sdk::crypto::keccak256_host(packed_notes);
@@ -3723,13 +3789,13 @@ fn handle_activate_crowdfunding_campaign(args: &CalldataReader) -> Result<(), i3
     }
 
     let acc_cd = CallEncoder::<16>::new(const { selector("accountingLedger()") });
-    let raw_acc = call::call_raw(&cf_hps, acc_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
+    let raw_acc = call::static_call_raw(&cf_hps, acc_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
     if raw_acc.len() < 32 || raw_acc[12..32] != context::self_address() {
         return Err(ERR_CHARTER_MISMATCH);
     }
 
     let spec_cd = CallEncoder::<16>::new(const { selector("specHash()") });
-    let raw_spec = call::call_raw(&cf_hps, spec_cd.as_slice()).map_err(|_| ERR_INVALID_PRODUCT_PARAMS)?;
+    let raw_spec = call::static_call_raw(&cf_hps, spec_cd.as_slice()).map_err(|_| ERR_INVALID_PRODUCT_PARAMS)?;
     if raw_spec.len() < 32 {
         return Err(ERR_INVALID_PRODUCT_PARAMS);
     }
@@ -3920,6 +3986,687 @@ fn handle_get_crowdfunding_campaign(args: &CalldataReader) -> Result<(), i32> {
 fn handle_is_ratified_crowdfunding_campaign(args: &CalldataReader) -> Result<(), i32> {
     let cf_hps = args.address(0).ok_or(-3)?;
     ret::write_bool(storage::get_u64(cf_ratified_key(&cf_hps).as_slice()) == 1);
+    Ok(())
+}
+
+// ============================================================================
+// Anti-Salami-Slicing TinyML Treasury Guard + CFO Passkey 2FA + Q32.32 IFRS 9
+// ============================================================================
+
+#[rustfmt::skip]
+static TGUARD_W1_6X8: [i8; 48] = [
+     40,  34,  28,  20,  -30, -24, -18, -12, // f0 single tx spike vs burst budget
+     56,  50,  44,  36,  -42, -36, -28, -20, // f1 rolling 120-blk cumulative ratio (salami-slice trap!)
+     38,  42,  32,  28,  -26, -24, -18, -14, // f2 rapid burst cadence in 120-blk window
+     48,  44,  40,  32,  -34, -30, -24, -18, // f3 unseen recipient accumulation
+     42,  38,  34,  26,  -28, -24, -18, -14, // f4 24h (20k-blk) cumulative ratio vs daily cap
+    -46, -42, -38, -32,   52,  46,  38,  30, // f5 repeat known vendor / governed counterparty
+];
+static TGUARD_B1_8: [i32; 8] = [80, 60, 40, 20, 120, 100, 80, 60];
+
+#[rustfmt::skip]
+static TGUARD_W2_8X2: [i8; 16] = [
+    -44,  48,
+    -40,  44,
+    -36,  40,
+    -30,  34,
+     46, -44,
+     42, -40,
+     36, -34,
+     30, -28,
+];
+static TGUARD_B2_2: [i32; 2] = [250, -250];
+
+// Packed single-slot `KEY_TREASURY_GUARD` (`160` bytes):
+// [0]: enabled (`0` or `1`)
+// [1]: locked (`0` or `1`)
+// [2]: ring_cursor (`0..3`)
+// [8..16]: unlock_nonce (`u64` BE)
+// [16..24]: burst_budget (`u64` BE)
+// [24..32]: daily_cap (`u64` BE)
+// [32..40]: burst_start_blk (`u64` BE)
+// [40..48]: burst_outflow (`u64` BE)
+// [48..56]: daily_start_blk (`u64` BE)
+// [56..64]: daily_outflow (`u64` BE)
+// [64..68]: burst_tx_cnt (`u32` BE)
+// [68..72]: unseen_cnt (`u32` BE)
+// [72..80]: last_risk_bps (`u64` BE)
+// [80..160]: 4-entry recent payee ring (`4 x 20B`)
+const TGUARD_SLOT_BYTES: usize = 160;
+
+struct TreasuryGuardRec {
+    enabled: bool,
+    locked: bool,
+    ring_cur: u8,
+    unlock_nonce: u64,
+    burst_budget: u64,
+    daily_cap: u64,
+    burst_start_blk: u64,
+    burst_outflow: u64,
+    daily_start_blk: u64,
+    daily_outflow: u64,
+    burst_tx_cnt: u32,
+    unseen_cnt: u32,
+    last_risk_bps: u64,
+    payees: [[u8; 20]; 4],
+}
+
+impl TreasuryGuardRec {
+    fn load() -> Self {
+        let mut b = [0u8; TGUARD_SLOT_BYTES];
+        if storage::get_into(KEY_TREASURY_GUARD, &mut b) != Some(TGUARD_SLOT_BYTES) {
+            let now = context::block_number();
+            return Self {
+                enabled: false,
+                locked: false,
+                ring_cur: 0,
+                unlock_nonce: 0,
+                burst_budget: 0,
+                daily_cap: 0,
+                burst_start_blk: now,
+                burst_outflow: 0,
+                daily_start_blk: now,
+                daily_outflow: 0,
+                burst_tx_cnt: 0,
+                unseen_cnt: 0,
+                last_risk_bps: 0,
+                payees: [[0u8; 20]; 4],
+            };
+        }
+        let mut payees = [[0u8; 20]; 4];
+        let mut i = 0usize;
+        while i < 4 {
+            payees[i].copy_from_slice(&b[80 + i * 20..80 + (i + 1) * 20]);
+            i += 1;
+        }
+        Self {
+            enabled: b[0] == 1,
+            locked: b[1] == 1,
+            ring_cur: b[2] & 3,
+            unlock_nonce: read_u64_be(&b, 8),
+            burst_budget: read_u64_be(&b, 16),
+            daily_cap: read_u64_be(&b, 24),
+            burst_start_blk: read_u64_be(&b, 32),
+            burst_outflow: read_u64_be(&b, 40),
+            daily_start_blk: read_u64_be(&b, 48),
+            daily_outflow: read_u64_be(&b, 56),
+            burst_tx_cnt: read_u32_be(&b, 64),
+            unseen_cnt: read_u32_be(&b, 68),
+            last_risk_bps: read_u64_be(&b, 72),
+            payees,
+        }
+    }
+
+    fn save(&self) {
+        let mut b = [0u8; TGUARD_SLOT_BYTES];
+        b[0] = u8::from(self.enabled);
+        b[1] = u8::from(self.locked);
+        b[2] = self.ring_cur & 3;
+        put_u64(&mut b, 8, self.unlock_nonce);
+        put_u64(&mut b, 16, self.burst_budget);
+        put_u64(&mut b, 24, self.daily_cap);
+        put_u64(&mut b, 32, self.burst_start_blk);
+        put_u64(&mut b, 40, self.burst_outflow);
+        put_u64(&mut b, 48, self.daily_start_blk);
+        put_u64(&mut b, 56, self.daily_outflow);
+        put_u32(&mut b, 64, self.burst_tx_cnt);
+        put_u32(&mut b, 68, self.unseen_cnt);
+        put_u64(&mut b, 72, self.last_risk_bps);
+        let mut i = 0usize;
+        while i < 4 {
+            b[80 + i * 20..80 + (i + 1) * 20].copy_from_slice(&self.payees[i]);
+            i += 1;
+        }
+        storage::set(KEY_TREASURY_GUARD, &b);
+    }
+
+    fn roll_windows(&mut self, now: u64) {
+        if now.saturating_sub(self.burst_start_blk) >= TREASURY_BURST_WINDOW_BLOCKS {
+            self.burst_start_blk = now;
+            self.burst_outflow = 0;
+            self.burst_tx_cnt = 0;
+            self.unseen_cnt = 0;
+        }
+        if now.saturating_sub(self.daily_start_blk) >= TREASURY_DAILY_WINDOW_BLOCKS {
+            self.daily_start_blk = now;
+            self.daily_outflow = 0;
+        }
+    }
+
+    fn has_seen_payee(&self, payee: &[u8; 20]) -> bool {
+        let mut i = 0usize;
+        while i < 4 {
+            if self.payees[i] == *payee {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn remember_payee(&mut self, payee: &[u8; 20]) {
+        if self.has_seen_payee(payee) {
+            return;
+        }
+        let idx = (self.ring_cur & 3) as usize;
+        self.payees[idx] = *payee;
+        self.ring_cur = (self.ring_cur + 1) & 3;
+    }
+}
+
+fn clamp_i8_feat(v: i64) -> i8 {
+    v.clamp(-127, 127) as i8
+}
+
+/// Evaluate `6 -> 8 -> 2` `int8` Anomaly MLP (`host_matmul_i8_acc32` + `host_requant_relu_i8`)
+/// over candidate `(next_burst_outflow, next_daily_outflow, next_tx_cnt, next_unseen_cnt, is_known_payee)`.
+fn compute_treasury_anomaly_bps(
+    rec: &TreasuryGuardRec,
+    amount: u64,
+    next_burst_outflow: u64,
+    next_daily_outflow: u64,
+    next_tx_cnt: u32,
+    next_unseen_cnt: u32,
+    is_known_payee: bool,
+) -> Result<u64, i32> {
+    let eff_burst = rec.burst_budget.max(1);
+    let eff_daily = if rec.daily_cap > 0 {
+        rec.daily_cap
+    } else {
+        eff_burst.saturating_mul(4).max(1)
+    };
+    let f0 = clamp_i8_feat(((amount as i128 * 60) / eff_burst as i128) as i64 - 20);
+    let f1 = clamp_i8_feat(((next_burst_outflow as i128 * 64) / eff_burst as i128) as i64 - 24);
+    let f2 = clamp_i8_feat((next_tx_cnt as i64) * 18 - 30);
+    let f3 = clamp_i8_feat((next_unseen_cnt as i64) * 32 - 20);
+    let f4 = clamp_i8_feat(((next_daily_outflow as i128 * 64) / eff_daily as i128) as i64 - 30);
+    let f5: i8 = if is_known_payee { 80 } else { -35 };
+
+    let x = [f0, f1, f2, f3, f4, f5];
+    let mut h1 = [0i8; 8];
+    let mut scratch = [0i32; 8];
+    dense_i8_relu(
+        &x,
+        &TGUARD_W1_6X8,
+        &TGUARD_B1_8,
+        1,
+        6,
+        8,
+        1,
+        8,
+        0,
+        &mut scratch,
+        &mut h1,
+    )?;
+    let mut logits = [0i32; 2];
+    matmul_i8_acc32(&h1, &TGUARD_W2_8X2, Some(&TGUARD_B2_2), 1, 8, 2, &mut logits)?;
+    let diff = (logits[1] as i64) - (logits[0] as i64);
+    let bps = (5_000i64 + (diff * 5) / 4).clamp(0, 10_000) as u64;
+    Ok(bps)
+}
+
+/// Top-level precheck invoked AFTER officer/governance auth and BEFORE any subledger or IFRS journal
+/// write. When `enabled` and anomalous, permanently commits `locked = 1` to `KEY_TREASURY_GUARD`,
+/// emits `EV_TREASURY_CIRCUIT_LOCKED`, writes `0`, and returns `Ok(true)` so `WasmtimeAdapter` commits
+/// the circuit-breaker lock without booking any ghost journal entry!
+fn check_or_trip_top_level_treasury_guard(
+    registry: &[u8; 20],
+    charter: &[u8; 20],
+    totals: &[(u64, u64); COA_COUNT],
+    payee: &[u8; 20],
+    amount: u64,
+) -> Result<bool, i32> {
+    if amount == 0 {
+        return Err(ERR_IFRS_ZERO_OR_OVERFLOW);
+    }
+    let treas = storage::get_address(KEY_TREASURY_ID).ok_or(-10)?;
+    if *payee == [0u8; 20] || *payee == treas {
+        return Err(ERR_INVALID_PRODUCT_PARAMS);
+    }
+    require_valid_identity(registry, payee)?;
+    if booked_cash_u64(totals) < amount {
+        return Err(ERR_IFRS_BANK_CASH_SHORTFALL);
+    }
+
+    let mut rec = TreasuryGuardRec::load();
+    if !rec.enabled {
+        return Ok(false);
+    }
+    if rec.locked {
+        ret::write_u64_word(0);
+        return Ok(true);
+    }
+
+    let now = context::block_number();
+    rec.roll_windows(now);
+    let is_known = rec.has_seen_payee(payee) || detect_related_party(charter, payee);
+    let next_burst = rec.burst_outflow.saturating_add(amount);
+    let next_daily = rec.daily_outflow.saturating_add(amount);
+    let next_tx = rec.burst_tx_cnt.saturating_add(1);
+    let next_unseen = if is_known {
+        rec.unseen_cnt
+    } else {
+        rec.unseen_cnt.saturating_add(1)
+    };
+    let risk_bps = compute_treasury_anomaly_bps(
+        &rec,
+        amount,
+        next_burst,
+        next_daily,
+        next_tx,
+        next_unseen,
+        is_known,
+    )?;
+
+    let hard_cap_hit = (rec.daily_cap > 0 && next_daily > rec.daily_cap)
+        || (rec.burst_budget > 0 && next_burst > rec.burst_budget);
+    if hard_cap_hit || risk_bps >= TREASURY_ANOMALY_LOCK_BPS {
+        rec.locked = true;
+        rec.last_risk_bps = risk_bps.max(TREASURY_ANOMALY_LOCK_BPS);
+        rec.save();
+        let mut ev = [0u8; 16];
+        put_u64(&mut ev, 0, amount);
+        put_u64(&mut ev, 8, rec.last_risk_bps);
+        events::emit(&[EV_TREASURY_CIRCUIT_LOCKED, addr_topic(payee)], &ev);
+        ret::write_u64_word(0);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Inner gate inside `disburse_treasury_cash` (covering both allowed top-level calls and cross-contract
+/// sibling module calls from `ProductLedger`, `Crowdfunding`, and `ConfidentialLedger`).
+fn record_or_reject_treasury_outflow(
+    charter: &[u8; 20],
+    payee: &[u8; 20],
+    amount: u64,
+) -> Result<(), i32> {
+    let mut rec = TreasuryGuardRec::load();
+    if rec.enabled && rec.locked {
+        return Err(ERR_TREASURY_CIRCUIT_LOCKED);
+    }
+    let now = context::block_number();
+    rec.roll_windows(now);
+    let is_known = rec.has_seen_payee(payee) || detect_related_party(charter, payee);
+    let next_burst = rec.burst_outflow.saturating_add(amount);
+    let next_daily = rec.daily_outflow.saturating_add(amount);
+    let next_tx = rec.burst_tx_cnt.saturating_add(1);
+    let next_unseen = if is_known {
+        rec.unseen_cnt
+    } else {
+        rec.unseen_cnt.saturating_add(1)
+    };
+    let risk_bps = compute_treasury_anomaly_bps(
+        &rec,
+        amount,
+        next_burst,
+        next_daily,
+        next_tx,
+        next_unseen,
+        is_known,
+    )?;
+
+    if rec.enabled {
+        let hard_cap_hit = (rec.daily_cap > 0 && next_daily > rec.daily_cap)
+            || (rec.burst_budget > 0 && next_burst > rec.burst_budget);
+        if hard_cap_hit || risk_bps >= TREASURY_ANOMALY_LOCK_BPS {
+            return Err(ERR_TREASURY_CIRCUIT_LOCKED);
+        }
+    }
+
+    rec.burst_outflow = next_burst;
+    rec.daily_outflow = next_daily;
+    rec.burst_tx_cnt = next_tx;
+    rec.unseen_cnt = next_unseen;
+    rec.last_risk_bps = risk_bps;
+    rec.remember_payee(payee);
+    rec.save();
+    Ok(())
+}
+
+fn is_authorized_treasury_officer(charter: &[u8; 20], officer_id: &[u8; 20]) -> bool {
+    if *charter == [0u8; 20] || *officer_id == [0u8; 20] {
+        return false;
+    }
+    let dir_cd = CallEncoder::<64>::new(const { selector("isDirector(address)") })
+        .push_address(officer_id);
+    if matches!(call::static_call_bool(charter, dir_cd.as_slice()), Ok(true)) {
+        return true;
+    }
+    let roles = [ROLE_TREASURY_MANAGER, ROLE_CHIEF_ACCOUNTANT, ROLE_CEO];
+    let mut i = 0usize;
+    while i < roles.len() {
+        let r_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
+            .push_bytes32(&roles[i])
+            .push_address(officer_id);
+        if matches!(call::static_call_bool(charter, r_cd.as_slice()), Ok(true)) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `STATICCALL` into `officer_id.verifyPasskeyAssertion(slotIdx, challenge32, authData, clientDataJson, sig64)`
+/// using `SNAP_BUF[0..2048]` so zero heap allocation is needed in `no_std`.
+fn verify_officer_passkey_stepup(
+    registry: &[u8; 20],
+    charter: &[u8; 20],
+    officer_id: &[u8; 20],
+    slot_idx: u64,
+    challenge32: &[u8; 32],
+    auth_data: &[u8],
+    client_data_json: &[u8],
+    sig_raw: &[u8],
+) -> Result<(), i32> {
+    require_valid_identity(registry, officer_id)?;
+    if !is_authorized_treasury_officer(charter, officer_id) {
+        return Err(ERR_MISSING_ROLE);
+    }
+    if sig_raw.len() != 64 || auth_data.len() < 37 || auth_data.len() > 256 || client_data_json.len() > 1024 {
+        return Err(ERR_INVALID_PASSKEY_STEPUP);
+    }
+
+    let ok = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(SNAP_BUF);
+        let head_len = 5 * 32usize;
+        let mut tail_len = 0usize;
+        buf[0..4 + head_len].fill(0);
+        buf[0..4].copy_from_slice(&selector(
+            "verifyPasskeyAssertion(uint64,bytes32,bytes,bytes,bytes)",
+        ));
+        put_u64(buf, 4 + 24, slot_idx);
+        buf[4 + 32..4 + 64].copy_from_slice(challenge32);
+
+        let parts = [auth_data, client_data_json, sig_raw];
+        let mut p = 0usize;
+        while p < 3 {
+            let d = parts[p];
+            put_u64(buf, 4 + (2 + p) * 32 + 24, (head_len + tail_len) as u64);
+            let dst_off = 4 + head_len + tail_len;
+            let padded = ((d.len() + 31) / 32) * 32;
+            buf[dst_off..dst_off + 32 + padded].fill(0);
+            put_u64(buf, dst_off + 24, d.len() as u64);
+            buf[dst_off + 32..dst_off + 32 + d.len()].copy_from_slice(d);
+            tail_len += 32 + padded;
+            p += 1;
+        }
+        call::static_call_bool(officer_id, &buf[..4 + head_len + tail_len])
+            .unwrap_or(false)
+    };
+    if !ok {
+        return Err(ERR_INVALID_PASSKEY_STEPUP);
+    }
+    Ok(())
+}
+
+fn apply_treasury_guard_config(burst_budget: u64, daily_cap: u64, actor: &[u8; 20]) -> Result<(), i32> {
+    if burst_budget > 0 && daily_cap > 0 && daily_cap < burst_budget {
+        return Err(ERR_INVALID_PRODUCT_PARAMS);
+    }
+    let mut rec = TreasuryGuardRec::load();
+    let now = context::block_number();
+    rec.enabled = burst_budget > 0;
+    rec.burst_budget = burst_budget;
+    rec.daily_cap = daily_cap;
+    rec.burst_start_blk = now;
+    rec.burst_outflow = 0;
+    rec.daily_start_blk = now;
+    rec.daily_outflow = 0;
+    rec.burst_tx_cnt = 0;
+    rec.unseen_cnt = 0;
+    rec.last_risk_bps = 0;
+    if !rec.enabled {
+        rec.locked = false;
+    }
+    rec.save();
+
+    let mut ev = [0u8; 16];
+    put_u64(&mut ev, 0, burst_budget);
+    put_u64(&mut ev, 8, daily_cap);
+    events::emit(&[EV_TREASURY_GUARD_CONFIGURED, addr_topic(actor)], &ev);
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_configure_treasury_guard(args: &CalldataReader) -> Result<(), i32> {
+    let burst_budget = args.u64(0).ok_or(-3)?;
+    let daily_cap = args.u64(1).ok_or(-3)?;
+    let auth_obj = args.address(2).ok_or(-3)?;
+    let ah = disburse_action_hash(90, &[0u8; 20], burst_budget, daily_cap);
+    let (_registry, _charter, caller) =
+        require_board_level_auth(&SEL_CFG_TGUARD, &ah, &auth_obj)?;
+    apply_treasury_guard_config(burst_budget, daily_cap, &caller)
+}
+
+fn handle_configure_treasury_guard_passkey(args: &CalldataReader) -> Result<(), i32> {
+    let (registry, charter) = ensure_active()?;
+    let officer_id = args.address(0).ok_or(-3)?;
+    let slot_idx = args.u64(1).ok_or(-3)?;
+    let burst_budget = args.u64(2).ok_or(-3)?;
+    let daily_cap = args.u64(3).ok_or(-3)?;
+    let auth_data = args.dynamic_bytes(4).ok_or(-3)?;
+    let client_data_json = args.dynamic_bytes(5).ok_or(-3)?;
+    let sig_raw = args.dynamic_bytes(6).ok_or(-3)?;
+
+    let mut rec = TreasuryGuardRec::load();
+    let mut pre = [0u8; 19 + 16 + 20 + 8 + 20 + 8 + 8];
+    pre[0..19].copy_from_slice(b"SLX_TREASURY_CFG_V1");
+    pre[19..35].copy_from_slice(&context::chain_id());
+    pre[35..55].copy_from_slice(&context::self_address());
+    pre[55..63].copy_from_slice(&rec.unlock_nonce.to_be_bytes());
+    pre[63..83].copy_from_slice(&officer_id);
+    pre[83..91].copy_from_slice(&burst_budget.to_be_bytes());
+    pre[91..99].copy_from_slice(&daily_cap.to_be_bytes());
+    let chal32 = hps_sdk::crypto::sha256(&pre);
+
+    verify_officer_passkey_stepup(
+        &registry,
+        &charter,
+        &officer_id,
+        slot_idx,
+        &chal32,
+        auth_data,
+        client_data_json,
+        sig_raw,
+    )?;
+    rec.unlock_nonce = rec.unlock_nonce.saturating_add(1);
+    rec.save();
+    apply_treasury_guard_config(burst_budget, daily_cap, &officer_id)
+}
+
+/// Single-signer (`1-of-1`) hardware Passkey circuit-breaker unlock by an authorized corporate
+/// officer (`ROLE_TREASURY_MANAGER`, `ROLE_CHIEF_ACCOUNTANT`, `ROLE_CEO`, or `isDirector`).
+fn handle_unlock_treasury_with_passkey(args: &CalldataReader) -> Result<(), i32> {
+    let (registry, charter) = ensure_active()?;
+    let officer_id = args.address(0).ok_or(-3)?;
+    let slot_idx = args.u64(1).ok_or(-3)?;
+    let auth_data = args.dynamic_bytes(2).ok_or(-3)?;
+    let client_data_json = args.dynamic_bytes(3).ok_or(-3)?;
+    let sig_raw = args.dynamic_bytes(4).ok_or(-3)?;
+
+    let mut rec = TreasuryGuardRec::load();
+    let mut pre = [0u8; 21 + 16 + 20 + 8 + 20];
+    pre[0..21].copy_from_slice(b"SLX_TREASURY_UNLOCK_1");
+    pre[21..37].copy_from_slice(&context::chain_id());
+    pre[37..57].copy_from_slice(&context::self_address());
+    pre[57..65].copy_from_slice(&rec.unlock_nonce.to_be_bytes());
+    pre[65..85].copy_from_slice(&officer_id);
+    let chal32 = hps_sdk::crypto::sha256(&pre);
+
+    verify_officer_passkey_stepup(
+        &registry,
+        &charter,
+        &officer_id,
+        slot_idx,
+        &chal32,
+        auth_data,
+        client_data_json,
+        sig_raw,
+    )?;
+
+    let now = context::block_number();
+    rec.locked = false;
+    rec.unlock_nonce = rec.unlock_nonce.saturating_add(1);
+    rec.burst_start_blk = now;
+    rec.burst_outflow = 0;
+    rec.burst_tx_cnt = 0;
+    rec.unseen_cnt = 0;
+    rec.last_risk_bps = 0;
+    rec.save();
+
+    events::emit(
+        &[EV_TREASURY_CIRCUIT_UNLOCKED, addr_topic(&officer_id)],
+        &rec.unlock_nonce.to_be_bytes(),
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_get_treasury_guard_state(_args: &CalldataReader) -> Result<(), i32> {
+    let mut rec = TreasuryGuardRec::load();
+    rec.roll_windows(context::block_number());
+    let words = [
+        u64::from(rec.enabled),
+        u64::from(rec.locked),
+        rec.unlock_nonce,
+        rec.burst_budget,
+        rec.daily_cap,
+        rec.burst_outflow,
+        rec.daily_outflow,
+        rec.burst_tx_cnt as u64,
+        rec.unseen_cnt as u64,
+        rec.last_risk_bps,
+    ];
+    let mut out = [0u8; 10 * 32];
+    let mut i = 0usize;
+    while i < 10 {
+        put_u64(&mut out, i * 32 + 24, words[i]);
+        i += 1;
+    }
+    ret::write(&out);
+    Ok(())
+}
+
+// ─── Q32.32 Multi-Stage IFRS 9 Credit Transition Matrix (`host_matmul_q32`) ───
+const Q32_ONE: i64 = 1i64 << 32;
+
+const fn q32_bps(bps: i64) -> i64 {
+    ((bps as i128 * (Q32_ONE as i128)) / 10_000i128) as i64
+}
+
+// Canonical 4x4 row-stochastic IFRS 9 transition probability matrix per period:
+//   Stage 1 (Performing)  -> [94.00%,  4.50%,  1.00%,  0.50%]
+//   Stage 2A (Early Watch)-> [15.00%, 70.00%, 12.00%,  3.00%]
+//   Stage 2B (SICR)       -> [ 3.00%, 12.00%, 65.00%, 20.00%]
+//   Stage 3 (Impaired)    -> [ 0.00%,  0.00%,  2.00%, 98.00%]
+#[rustfmt::skip]
+static IFRS9_TRANSITION_4X4_Q32: [i64; 16] = [
+    q32_bps(9_400), q32_bps(  450), q32_bps(  100), q32_bps(   50),
+    q32_bps(1_500), q32_bps(7_000), q32_bps(1_200), q32_bps(  300),
+    q32_bps(  300), q32_bps(1_200), q32_bps(6_500), q32_bps(2_000),
+    q32_bps(    0), q32_bps(    0), q32_bps(  200), q32_bps(9_800),
+];
+
+// Stage-conditional LGD * PD loss weights (`[1.50%, 8.00%, 35.00%, 85.00%]`)
+static IFRS9_LOSS_WEIGHTS_4X1_Q32: [i64; 4] = [
+    q32_bps(150),
+    q32_bps(800),
+    q32_bps(3_500),
+    q32_bps(8_500),
+];
+
+/// Compute multi-period `IFRS 9` Expected Credit Loss (`ECL`) via `host_matmul_q32` (`Q32.32` exact
+/// `i128` intermediate fixed-point matrix power `E_H = E_0 * P^H`, `ECL = E_H * LGD`).
+fn handle_compute_ifrs9_markov_ecl(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-10);
+    }
+    let horizon = args.u64(0).ok_or(-3)?.clamp(1, 12) as usize;
+    let now = context::block_number();
+
+    let inv_cnt = storage::get_u64(KEY_INVOICE_COUNT);
+    let mut buckets = [0u64; 4];
+    let mut det_ecl = 0u64;
+    let mut ar = storage::get_u64(KEY_FIRST_OPEN_INVOICE);
+    while ar < inv_cnt {
+        if let Some(inv) = load_invoice(ar) {
+            if inv.status == 2 && inv.open_amount > 0 {
+                det_ecl = det_ecl.saturating_add(ifrs::compute_invoice_ecl_amount(
+                    inv.open_amount,
+                    inv.due_block,
+                    now,
+                ));
+                let overdue = now.saturating_sub(inv.due_block);
+                let b_idx = if now <= inv.due_block {
+                    0
+                } else if overdue <= 500 {
+                    1
+                } else if overdue <= 2_000 {
+                    2
+                } else {
+                    3
+                };
+                buckets[b_idx] = buckets[b_idx].saturating_add(inv.open_amount);
+            }
+        }
+        ar += 1;
+    }
+
+    // Represent exposure vector in `Q32.32` (`amount << 16` scaled so up to `2^46` fits without overflow,
+    // and transition matrix is `Q32.32` `frac_bits = 32` -> exact `amount` scale preserved!)
+    let mut cur_vec = [
+        (buckets[0].min(1u64 << 45) as i64) << 16,
+        (buckets[1].min(1u64 << 45) as i64) << 16,
+        (buckets[2].min(1u64 << 45) as i64) << 16,
+        (buckets[3].min(1u64 << 45) as i64) << 16,
+    ];
+    let mut next_vec = [0i64; 4];
+    let mut step = 0usize;
+    while step < horizon {
+        matmul_q32(
+            &cur_vec,
+            &IFRS9_TRANSITION_4X4_Q32,
+            1,
+            4,
+            4,
+            32,
+            &mut next_vec,
+        )?;
+        cur_vec = next_vec;
+        step += 1;
+    }
+
+    let mut ecl_q16 = [0i64; 1];
+    matmul_q32(
+        &cur_vec,
+        &IFRS9_LOSS_WEIGHTS_4X1_Q32,
+        1,
+        4,
+        1,
+        32,
+        &mut ecl_q16,
+    )?;
+
+    let migrated_stage3 = ((cur_vec[3].max(0) + (1i64 << 15)) >> 16) as u64;
+    let markov_ecl = ((ecl_q16[0].max(0) + (1i64 << 15)) >> 16) as u64;
+
+    let words = [
+        buckets[0],
+        buckets[1],
+        buckets[2],
+        buckets[3],
+        migrated_stage3,
+        markov_ecl,
+        det_ecl,
+    ];
+    let mut out = [0u8; 7 * 32];
+    let mut i = 0usize;
+    while i < 7 {
+        put_u64(&mut out, i * 32 + 24, words[i]);
+        i += 1;
+    }
+    ret::write(&out);
     Ok(())
 }
 
@@ -4701,6 +5448,20 @@ mod tests {
             180_000
         );
 
+        // Verify `Q32.32` Multi-Stage IFRS 9 Markov ECL (`host_matmul_q32`) over the live 180,000 AR!
+        let ecl1_cd =
+            CallEncoder::<64>::new(const { selector("computeIfrs9MarkovEcl(uint64)") }).push_u64(1);
+        let (rc_e1, raw_e1) = call_at(ACC, CUSTOMER, 218, ecl1_cd.as_slice());
+        assert_eq!(rc_e1, 0);
+        let ecl6_cd =
+            CallEncoder::<64>::new(const { selector("computeIfrs9MarkovEcl(uint64)") }).push_u64(6);
+        let (rc_e6, raw_e6) = call_at(ACC, CUSTOMER, 218, ecl6_cd.as_slice());
+        assert_eq!(rc_e6, 0);
+        assert_eq!(read_stmt_u64(&raw_e1, 24), 180_000); // Stage 1 current exposure
+        let markov_h1 = read_stmt_u64(&raw_e1, 5 * 32 + 24);
+        let markov_h6 = read_stmt_u64(&raw_e6, 5 * 32 + 24);
+        assert!(markov_h1 > 2_500 && markov_h6 > markov_h1);
+
         // Stage 3: Bank oracle settles 180,000 SGD into Virgin Treasury -> Current AR becomes Current Cash + CFO!
         BANK_BALS.with(|b| *b.borrow_mut().get_mut(&TREAS).unwrap() += 180_000);
         let settle_cd = CallEncoder::<96>::new(const {
@@ -4716,5 +5477,175 @@ mod tests {
                 - client.totals[ifrs::ACC_TRADE_RECEIVABLES as usize].1,
             0
         );
+
+        // 8. Anti-Salami-Slicing TinyML Treasury Guard + CFO Hardware Passkey 2FA Unlock!
+        const CFO_PK_SEED: [u8; 32] = [0x77; 32];
+        mock::register_hps_with_code_hash(FOUNDER_DIR, [0xD1; 32], |raw| {
+            let Some((sel, args)) = CalldataReader::parse(raw) else {
+                return -1;
+            };
+            if sel == const { selector("verifyPasskeyAssertion(uint64,bytes32,bytes,bytes,bytes)") }
+            {
+                let chal = args.bytes32(1).unwrap();
+                let auth_d = args.dynamic_bytes(2).unwrap();
+                let c_json = args.dynamic_bytes(3).unwrap();
+                let sig = args.dynamic_bytes(4).unwrap();
+                if auth_d.len() < 37 || (auth_d[32] & 0x05) != 0x05 || sig.len() != 64 {
+                    ret::write_bool(false);
+                    return 0;
+                }
+                let (pk64, _) =
+                    hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(
+                        &CFO_PK_SEED,
+                        b"init",
+                    )
+                    .unwrap();
+                // Verify `auth_d || sha256(c_json)` AND challenge bytes embedded in `c_json`
+                let ch = hps_sdk::crypto::sha256(c_json);
+                let mut msg = Vec::from(auth_d);
+                msg.extend_from_slice(&ch);
+                let mut s64 = [0u8; 64];
+                s64.copy_from_slice(sig);
+                let ok = c_json.windows(32).any(|w| w == chal)
+                    && hps_sdk::crypto::verify_p256_sha256(&pk64, &msg, &s64);
+                ret::write_bool(ok);
+                return 0;
+            }
+            -2
+        });
+
+        // Arm Treasury Guard (`burst_budget = 6_000`, `daily_cap = 20_000`)
+        let cfg_tg_cd = CallEncoder::<128>::new(const {
+            selector("configureTreasuryGuard(uint64,uint64,address)")
+        })
+        .push_u64(6_000)
+        .push_u64(20_000)
+        .push_address(&[0u8; 20]);
+        let (rc_cfg_tg, _) = call_at(ACC, FOUNDER_DIR, 500, cfg_tg_cd.as_slice());
+        assert_eq!(rc_cfg_tg, 0);
+
+        // Stranger griefing attempt MUST revert (`ERR_MISSING_ROLE`) without locking treasury!
+        let grief_cd = CallEncoder::<224>::new(const {
+            selector("payOperatingExpense(address,uint64,uint64,bool,bytes32,address)")
+        })
+        .push_address(&SUPPLIER)
+        .push_u64(OPEX_GENERAL_ADMIN as u64)
+        .push_u64(50_000)
+        .push_u64(1)
+        .push_bytes32(&[0x11; 32])
+        .push_address(&[0u8; 20]);
+        let (rc_grief, _) = call_at(ACC, CUSTOMER, 501, grief_cd.as_slice());
+        assert_eq!(rc_grief, ERR_MISSING_ROLE);
+
+        // Salami-slice #1 (`2,500`) & #2 (`2,500`) succeed; #3 (`2,500` -> `7,500 > 6,000`) trips circuit breaker!
+        let slice_cd = CallEncoder::<224>::new(const {
+            selector("payOperatingExpense(address,uint64,uint64,bool,bytes32,address)")
+        })
+        .push_address(&SUPPLIER)
+        .push_u64(OPEX_GENERAL_ADMIN as u64)
+        .push_u64(2_500)
+        .push_u64(1)
+        .push_bytes32(&[0x22; 32])
+        .push_address(&[0u8; 20]);
+        let (rc_s1, ret_s1) = call_at(ACC, FOUNDER_DIR, 502, slice_cd.as_slice());
+        assert_eq!(rc_s1, 0);
+        assert!(read_stmt_u64(&ret_s1, 24) > 0);
+        let (rc_s2, ret_s2) = call_at(ACC, FOUNDER_DIR, 503, slice_cd.as_slice());
+        assert_eq!(rc_s2, 0);
+        assert!(read_stmt_u64(&ret_s2, 24) > 0);
+        ingest_events_and_assert_parity(&mut client, &mut ev_cursor, 503);
+
+        let j_before_trip = client.journal_cnt;
+        let bank_before_trip = BANK_BALS.with(|b| *b.borrow().get(&TREAS).unwrap());
+        let (rc_s3, ret_s3) = call_at(ACC, FOUNDER_DIR, 504, slice_cd.as_slice());
+        assert_eq!(rc_s3, 0);
+        assert_eq!(read_stmt_u64(&ret_s3, 24), 0); // j_id == 0 sentinel: blocked cleanly!
+        assert_eq!(BANK_BALS.with(|b| *b.borrow().get(&TREAS).unwrap()), bank_before_trip);
+        ingest_events_and_assert_parity(&mut client, &mut ev_cursor, 504);
+        assert_eq!(client.journal_cnt, j_before_trip); // Zero ghost IFRS journal booked!
+
+        // Even 300 blocks later (`blk = 810`), `TREASURY_LOCKED == 1` stays permanently committed!
+        let (_, tg_raw) = call_at(
+            ACC,
+            CUSTOMER,
+            810,
+            CallEncoder::<16>::new(const { selector("getTreasuryGuardState()") }).as_slice(),
+        );
+        assert_eq!(read_stmt_u64(&tg_raw, 32 + 24), 1); // locked == 1!
+
+        // Cross-contract `ProductLedger.bookSalesReturnFromModule` also reverts with `ERR_TREASURY_CIRCUIT_LOCKED`!
+        let ret_mod_cd = CallEncoder::<160>::new(const {
+            selector("bookSalesReturnFromModule(bytes32,address,uint64,uint64)")
+        })
+        .push_bytes32(&sku_1)
+        .push_address(&CUSTOMER)
+        .push_u64(1)
+        .push_u64(500);
+        let (rc_ret_locked, _) = call_at(ACC, PROD_MOD, 810, ret_mod_cd.as_slice());
+        assert_eq!(rc_ret_locked, ERR_TREASURY_CIRCUIT_LOCKED);
+
+        // Unlock via CFO/Director hardware `NIST P-256` Passkey (`UV = 1`)
+        let chain_id = context::chain_id();
+        let mut unl_pre = [0u8; 85];
+        unl_pre[0..21].copy_from_slice(b"SLX_TREASURY_UNLOCK_1");
+        unl_pre[21..37].copy_from_slice(&chain_id);
+        unl_pre[37..57].copy_from_slice(&ACC);
+        unl_pre[57..65].copy_from_slice(&0u64.to_be_bytes()); // unlock_nonce = 0
+        unl_pre[65..85].copy_from_slice(&FOUNDER_DIR);
+        let unl_chal = hps_sdk::crypto::sha256(&unl_pre);
+
+        let mut ad = [0u8; 37];
+        ad[32] = 0x05; // UP | UV
+        let mut cjson = b"{\"chal\":\"".to_vec();
+        cjson.extend_from_slice(&unl_chal);
+        cjson.extend_from_slice(b"\"}");
+        let ch_hash = hps_sdk::crypto::sha256(&cjson);
+        let mut signed = Vec::from(&ad[..]);
+        signed.extend_from_slice(&ch_hash);
+        let (_, valid_sig) = hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(
+            &CFO_PK_SEED,
+            &signed,
+        )
+        .unwrap();
+
+        let push_dyn = |dst: &mut Vec<u8>, bytes: &[u8]| {
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+            dst.extend_from_slice(&lw);
+            dst.extend_from_slice(bytes);
+            dst.resize(dst.len() + (32 - bytes.len() % 32) % 32, 0);
+        };
+        let build_unlock = |sig: &[u8]| -> Vec<u8> {
+            let mut cd = Vec::from(&selector(
+                "unlockTreasuryWithPasskey(address,uint64,bytes,bytes,bytes)",
+            )[..]);
+            let mut h = Vec::new();
+            let mut t = Vec::new();
+            let mut wf = [0u8; 32];
+            wf[12..32].copy_from_slice(&FOUNDER_DIR);
+            h.extend_from_slice(&wf);
+            h.extend_from_slice(&[0u8; 32]); // slot 0
+            for d in [&ad[..], &cjson[..], sig] {
+                let mut off = [0u8; 32];
+                off[24..32].copy_from_slice(&(5 * 32 + t.len() as u64).to_be_bytes());
+                h.extend_from_slice(&off);
+                push_dyn(&mut t, d);
+            }
+            cd.extend_from_slice(&h);
+            cd.extend_from_slice(&t);
+            cd
+        };
+
+        // Forged signature MUST fail (`ERR_INVALID_PASSKEY_STEPUP`)
+        let (rc_bad_unl, _) = call_at(ACC, CUSTOMER, 811, &build_unlock(&[0x11u8; 64]));
+        assert_eq!(rc_bad_unl, ERR_INVALID_PASSKEY_STEPUP);
+
+        // Genuine hardware Passkey signature unlocks circuit breaker & allows legitimate payment!
+        let (rc_ok_unl, _) = call_at(ACC, CUSTOMER, 812, &build_unlock(&valid_sig));
+        assert_eq!(rc_ok_unl, 0);
+        let (rc_after, ret_after) = call_at(ACC, FOUNDER_DIR, 813, slice_cd.as_slice());
+        assert_eq!(rc_after, 0);
+        assert!(read_stmt_u64(&ret_after, 24) > 0);
+        ingest_events_and_assert_parity(&mut client, &mut ev_cursor, 813);
     }
 }

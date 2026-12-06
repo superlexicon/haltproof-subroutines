@@ -1082,7 +1082,7 @@ fn call_dex_transfer(
 
 fn call_balance_of(ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(ledger, cd.as_slice())
+    call::static_call_u64(ledger, cd.as_slice())
 }
 
 fn read_u64_be(b: &[u8], off: usize) -> u64 {
@@ -1097,7 +1097,7 @@ fn query_oracle_verification(
 ) -> Result<PerilVerification, i32> {
     let cd = CallEncoder::<64>::new(const { selector("getPerilVerification(bytes32)") })
         .push_bytes32(peril_id);
-    let raw = call::call_raw(oracle_addr, cd.as_slice())
+    let raw = call::static_call_raw(oracle_addr, cd.as_slice())
         .map_err(|_| ERR_INSECURE_WEATHER_ORACLE)?;
     if raw.len() < 64 + ORACLE_VER_BYTES {
         return Err(ERR_INSECURE_WEATHER_ORACLE);

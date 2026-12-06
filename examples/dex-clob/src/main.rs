@@ -766,7 +766,7 @@ fn query_ledger_unit_scale(ledger: &[u8; 20]) -> u64 {
         return 1;
     }
     let cd = CallEncoder::<16>::new(const { selector("decimals()") });
-    let d = call::call_u64(ledger, cd.as_slice()).unwrap_or(0);
+    let d = call::static_call_u64(ledger, cd.as_slice()).unwrap_or(0);
     if d == 0 || d > 9 {
         1
     } else {
@@ -845,7 +845,7 @@ fn ensure_dex_governance() -> Result<[u8; 20], i32> {
     let asset_ledger = storage::get_address(KEY_ASSET_LEDGER).unwrap_or([0u8; 20]);
     if asset_ledger != [0u8; 20] {
         let cd = CallEncoder::<16>::new(const { selector("charter()") });
-        if let Ok(raw) = call::call_raw(&asset_ledger, cd.as_slice()) {
+        if let Ok(raw) = call::static_call_raw(&asset_ledger, cd.as_slice()) {
             if raw.len() >= 32 {
                 let mut ch = [0u8; 20];
                 ch.copy_from_slice(&raw[12..32]);

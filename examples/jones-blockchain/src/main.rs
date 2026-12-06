@@ -27,7 +27,7 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
-use hps_sdk::keccak::KeccakHasher;
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
 
@@ -452,11 +452,11 @@ impl GameState {
     }
 
     pub fn next_rand_u64(&mut self) -> u64 {
-        let mut h = KeccakHasher::new();
-        h.update(&self.entropy_seed);
-        h.update(&self.rng_nonce.to_be_bytes());
-        h.update(&context::block_number().to_be_bytes());
-        let d = h.finalize();
+        let mut pre = [0u8; 48];
+        pre[0..32].copy_from_slice(&self.entropy_seed);
+        pre[32..40].copy_from_slice(&self.rng_nonce.to_be_bytes());
+        pre[40..48].copy_from_slice(&context::block_number().to_be_bytes());
+        let d = keccak256_host(&pre);
         self.rng_nonce = self.rng_nonce.wrapping_add(1);
         self.entropy_seed = d;
         let mut b = [0u8; 8];
@@ -781,12 +781,12 @@ fn register_game_in_directory(gid: &[u8; 32]) {
 }
 
 fn derive_seed(gid: &[u8; 32], caller: &[u8; 20]) -> [u8; 32] {
-    let mut h = KeccakHasher::new();
-    h.update(b"JONES_IN_THE_BLOCKCHAIN_V1");
-    h.update(gid);
-    h.update(caller);
-    h.update(&context::block_number().to_be_bytes());
-    h.finalize()
+    let mut pre = [0u8; 86];
+    pre[0..26].copy_from_slice(b"JONES_IN_THE_BLOCKCHAIN_V1");
+    pre[26..58].copy_from_slice(gid);
+    pre[58..78].copy_from_slice(caller);
+    pre[78..86].copy_from_slice(&context::block_number().to_be_bytes());
+    keccak256_host(&pre)
 }
 
 fn emit_game_updated(gid: &[u8; 32], st: &GameState) {
@@ -1643,13 +1643,13 @@ fn is_authorized_for_identity(caller: &[u8; 20], identity_addr: &[u8; 20]) -> bo
         return true;
     }
     let owner_cd = CallEncoder::<16>::new(SEL_ID_OWNER);
-    if let Ok(raw) = call::call_raw(identity_addr, owner_cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(identity_addr, owner_cd.as_slice()) {
         if raw.len() >= 32 && raw[0..12] == [0u8; 12] && &raw[12..32] == caller {
             return true;
         }
     }
     let dev_cd = CallEncoder::<64>::new(SEL_ID_IS_DEVICE).push_address(caller);
-    if let Ok(true) = call::call_bool(identity_addr, dev_cd.as_slice()) {
+    if let Ok(true) = call::static_call_bool(identity_addr, dev_cd.as_slice()) {
         return true;
     }
     false

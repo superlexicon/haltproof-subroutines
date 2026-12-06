@@ -16,7 +16,7 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::governance::is_confusable_superlexicon_name;
-use hps_sdk::keccak::keccak256;
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, storage};
 
@@ -121,12 +121,12 @@ fn dedup_key(dedup_hash: &[u8; 32]) -> KeyBuilder<48> {
 }
 
 fn compute_dedup_hash(type_id: &[u8; 32], primary_addr: &[u8; 20], meta: &[u8]) -> [u8; 32] {
-    let meta_hash = keccak256(meta);
+    let meta_hash = keccak256_host(meta);
     let mut pre = [0u8; 84];
     pre[0..32].copy_from_slice(type_id);
     pre[32..52].copy_from_slice(primary_addr);
     pre[52..84].copy_from_slice(&meta_hash);
-    keccak256(&pre)
+    keccak256_host(&pre)
 }
 
 fn pack_record(

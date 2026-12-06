@@ -23,7 +23,7 @@
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::governance::require_valid_identity;
-use hps_sdk::keccak::keccak256;
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::vrf;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
@@ -251,7 +251,7 @@ fn save_poll(meta: &PollMeta) {
 
 fn query_share_balance(share_ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(share_ledger, cd.as_slice())
+    call::static_call_u64(share_ledger, cd.as_slice())
 }
 
 /// Builds the 68-byte domain-separated CDS `0/1` OR-proof context:
@@ -536,7 +536,7 @@ fn handle_cast_encrypted_ballot(args: &CalldataReader) -> Result<(), i32> {
     cpre[53..73].copy_from_slice(&voter);
     cpre[73..81].copy_from_slice(&weight.to_be_bytes());
     cpre[81..273].copy_from_slice(ciphertexts);
-    poll.ballots_commit = keccak256(&cpre);
+    poll.ballots_commit = keccak256_host(&cpre);
     save_poll(&poll);
 
     let mut receipt = [0u8; 20];
@@ -758,7 +758,7 @@ fn handle_settle_poll_from_beacon(args: &CalldataReader) -> Result<(), i32> {
     let cd = CallEncoder::<64>::new(const { selector("getDecryptedTallies(bytes32)") })
         .push_bytes32(&poll.dec_req_id);
     let mut raw = [0u8; 42];
-    let rn = call::call_into(&vrf_beacon, cd.as_slice(), &mut raw)?;
+    let rn = call::static_call_into(&vrf_beacon, cd.as_slice(), &mut raw)?;
     if rn < 42 || raw[0] != 2 || raw[1] != 3 {
         return Err(-34); // Beacon decryption not yet fulfilled!
     }

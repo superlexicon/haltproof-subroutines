@@ -21,7 +21,7 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
-use hps_sdk::keccak::keccak256;
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
 
@@ -583,7 +583,7 @@ impl TopicRec {
 fn fetch_member_secp_slot(member: &[u8; 20]) -> [u8; 64] {
     if has_deployed_wasm(member) {
         let q = CallEncoder::<16>::new(const { selector("secp256k1PubKey()") });
-        if let Ok(raw) = call::call_raw(member, q.as_slice()) {
+        if let Ok(raw) = call::static_call_raw(member, q.as_slice()) {
             if raw.len() >= 64 && raw[0..64].iter().any(|&x| x != 0) {
                 let mut pk = [0u8; 64];
                 pk.copy_from_slice(&raw[0..64]);
@@ -672,7 +672,7 @@ fn compute_roster_hashes(
         pk_pre[off..off + 64].copy_from_slice(&pks[i]);
         i += 1;
     }
-    let pk_hash = keccak256(&pk_pre[..22 + m * 64]);
+    let pk_hash = keccak256_host(&pk_pre[..22 + m * 64]);
 
     let mut id_pre = [0u8; 22 + MAX_CHAN_MEMBERS * 20];
     id_pre[0..22].copy_from_slice(b"SLX_ECIES_ID_ROSTER_V1");
@@ -682,7 +682,7 @@ fn compute_roster_hashes(
         id_pre[off..off + 20].copy_from_slice(&sorted_ids[i]);
         i += 1;
     }
-    let id_hash = keccak256(&id_pre[..22 + m * 20]);
+    let id_hash = keccak256_host(&id_pre[..22 + m * 20]);
 
     Ok((sorted_ids, pk_hash, id_hash))
 }
@@ -940,7 +940,7 @@ fn handle_open_channel_or_topic(args: &CalldataReader) -> Result<(), i32> {
     cid_pre[17..37].copy_from_slice(&me);
     cid_pre[37..45].copy_from_slice(&seq.to_be_bytes());
     cid_pre[45..77].copy_from_slice(&pk_hash);
-    let cid = keccak256(&cid_pre);
+    let cid = keccak256_host(&cid_pre);
 
     store_epoch_wraps_checked(&cid, 1, &sorted_ids[..m], wraps_packed)?;
 

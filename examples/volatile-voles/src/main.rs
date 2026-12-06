@@ -30,7 +30,7 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
-use hps_sdk::keccak::{keccak256, KeccakHasher};
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
 
@@ -425,11 +425,11 @@ impl TableState {
     }
 
     fn next_rand_u64(&mut self) -> u64 {
-        let mut h = KeccakHasher::new();
-        h.update(&self.entropy_seed);
-        h.update(&context::block_number().to_be_bytes());
-        h.update(&self.rng_nonce.to_be_bytes());
-        let digest = h.finalize();
+        let mut pre = [0u8; 48];
+        pre[0..32].copy_from_slice(&self.entropy_seed);
+        pre[32..40].copy_from_slice(&context::block_number().to_be_bytes());
+        pre[40..48].copy_from_slice(&self.rng_nonce.to_be_bytes());
+        let digest = keccak256_host(&pre);
         self.entropy_seed = digest;
         self.rng_nonce = self.rng_nonce.wrapping_add(1);
         u64::from_be_bytes([
@@ -438,12 +438,13 @@ impl TableState {
     }
 
     fn mix_player_entropy(&mut self, addr: &[u8; 20], extra: &[u8]) {
-        let mut h = KeccakHasher::new();
-        h.update(&self.entropy_seed);
-        h.update(addr);
-        h.update(&context::block_number().to_be_bytes());
-        h.update(extra);
-        self.entropy_seed = h.finalize();
+        let mut pre = [0u8; 124];
+        pre[0..32].copy_from_slice(&self.entropy_seed);
+        pre[32..52].copy_from_slice(addr);
+        pre[52..60].copy_from_slice(&context::block_number().to_be_bytes());
+        let n = extra.len().min(64);
+        pre[60..60 + n].copy_from_slice(&extra[..n]);
+        self.entropy_seed = keccak256_host(&pre[..60 + n]);
     }
 
     fn push_log(
@@ -1753,11 +1754,11 @@ hps_entry! {
 }
 
 fn synthetic_bot_eoa(tid: &[u8; 32], seat_idx: u8) -> [u8; 20] {
-    let mut h = KeccakHasher::new();
-    h.update(b"vv:bot:");
-    h.update(tid);
-    h.update(&[seat_idx]);
-    let d = h.finalize();
+    let mut pre = [0u8; 40];
+    pre[0..7].copy_from_slice(b"vv:bot:");
+    pre[7..39].copy_from_slice(tid);
+    pre[39] = seat_idx;
+    let d = keccak256_host(&pre);
     let mut out = [0u8; 20];
     out.copy_from_slice(&d[12..32]);
     out
@@ -1775,13 +1776,13 @@ fn is_authorized_for_identity(caller: &[u8; 20], identity_addr: &[u8; 20]) -> bo
         return true;
     }
     let owner_cd = CallEncoder::<16>::new(SEL_ID_OWNER);
-    if let Ok(raw) = call::call_raw(identity_addr, owner_cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(identity_addr, owner_cd.as_slice()) {
         if raw.len() >= 32 && raw[0..12] == [0u8; 12] && &raw[12..32] == caller {
             return true;
         }
     }
     let dev_cd = CallEncoder::<64>::new(SEL_ID_IS_DEVICE).push_address(caller);
-    if let Ok(true) = call::call_bool(identity_addr, dev_cd.as_slice()) {
+    if let Ok(true) = call::static_call_bool(identity_addr, dev_cd.as_slice()) {
         return true;
     }
     false
@@ -1808,7 +1809,7 @@ fn handle_quick_start_solo(args: &CalldataReader) -> Result<i32, i32> {
         .and_then(|old| old.find_seat_by_eoa(&caller).map(|idx| old.seats[idx].wins))
         .unwrap_or(0);
 
-    let seed = keccak256(&tid);
+    let seed = keccak256_host(&tid);
     let mut st = TableState::new_lobby(target_voles, seed);
     st.mix_player_entropy(&caller, &identity);
 
@@ -1856,7 +1857,7 @@ fn handle_create_table(args: &CalldataReader) -> Result<i32, i32> {
     if !is_authorized_for_identity(&caller, &identity) {
         return Err(-40);
     }
-    let mut st = TableState::new_lobby(target_voles, keccak256(&tid));
+    let mut st = TableState::new_lobby(target_voles, keccak256_host(&tid));
     st.mix_player_entropy(&caller, &identity);
     st.seats[0].eoa = caller;
     st.seats[0].identity = identity;

@@ -18,6 +18,7 @@ pub mod venues_and_roles;
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::governance::HFS_TYPE_LEXI_WORLD_CUP;
+#[cfg(test)]
 use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
@@ -47,7 +48,7 @@ use tournament::{
 
 #[inline(never)]
 pub(crate) fn lwc_keccak256(data: &[u8]) -> [u8; 32] {
-    keccak256(data)
+    hps_sdk::crypto::keccak256_host(data)
 }
 
 #[inline(never)]

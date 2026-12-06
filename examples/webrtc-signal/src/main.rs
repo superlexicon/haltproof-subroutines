@@ -266,13 +266,13 @@ fn is_authorized_for_identity(caller: &[u8; 20], identity_addr: &[u8; 20]) -> bo
         return true;
     }
     let owner_cd = CallEncoder::<16>::new(SEL_ID_OWNER);
-    if let Ok(raw) = call::call_raw(identity_addr, owner_cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(identity_addr, owner_cd.as_slice()) {
         if raw.len() >= 32 && raw[0..12] == [0u8; 12] && &raw[12..32] == caller {
             return true;
         }
     }
     let dev_cd = CallEncoder::<64>::new(SEL_ID_IS_DEVICE).push_address(caller);
-    if let Ok(true) = call::call_bool(identity_addr, dev_cd.as_slice()) {
+    if let Ok(true) = call::static_call_bool(identity_addr, dev_cd.as_slice()) {
         return true;
     }
     false

@@ -275,7 +275,7 @@ fn require_product_catalog_auth(
             pol
         } else {
             let pid_cd = CallEncoder::<16>::new(const { selector("policyId()") });
-            if let Ok(raw_pid) = call::call_raw(auth_obj, pid_cd.as_slice()) {
+            if let Ok(raw_pid) = call::static_call_raw(auth_obj, pid_cd.as_slice()) {
                 if raw_pid.len() >= 32 && raw_pid[..32] == ROLE_PRODUCT_MANAGER {
                     ROLE_PRODUCT_MANAGER
                 } else {
@@ -293,7 +293,7 @@ fn require_product_catalog_auth(
         Some(pol) => {
             let def_cd = CallEncoder::<64>::new(const { selector("isRoleDefined(bytes32)") })
                 .push_bytes32(&pol);
-            if !matches!(call::call_bool(charter, def_cd.as_slice()), Ok(true)) {
+            if !matches!(call::static_call_bool(charter, def_cd.as_slice()), Ok(true)) {
                 return Err(ERR_AUTH_CONSUME_FAILED);
             }
             pol
@@ -303,7 +303,7 @@ fn require_product_catalog_auth(
     let role_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
         .push_bytes32(&role_to_check)
         .push_address(caller);
-    if matches!(call::call_bool(charter, role_cd.as_slice()), Ok(true)) {
+    if matches!(call::static_call_bool(charter, role_cd.as_slice()), Ok(true)) {
         Ok(())
     } else {
         Err(ERR_MISSING_ROLE)
@@ -546,7 +546,7 @@ fn handle_set_operating_account(args: &CalldataReader) -> Result<(), i32> {
     {
         let is_dir_cd = CallEncoder::<64>::new(const { selector("isDirector(address)") })
             .push_address(&caller);
-        let is_dir = matches!(call::call_bool(&charter, is_dir_cd.as_slice()), Ok(true));
+        let is_dir = matches!(call::static_call_bool(&charter, is_dir_cd.as_slice()), Ok(true));
         let init_by = storage::get_address(KEY_INITIALIZER).unwrap_or([0u8; 20]);
         if !is_dir && caller != init_by {
             return Err(-61);
@@ -912,7 +912,7 @@ fn handle_buy_product(args: &CalldataReader) -> Result<(), i32> {
 
     let bank_scale = {
         let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
-        let d = call::call_u64(&bank_ledger, dec_cd.as_slice()).unwrap_or(0);
+        let d = call::static_call_u64(&bank_ledger, dec_cd.as_slice()).unwrap_or(0);
         if d == 0 || d > 9 {
             1u64
         } else {

@@ -280,7 +280,7 @@ fn ensure_init_and_valid_caller() -> Result<([u8; 20], [u8; 20]), i32> {
 
 fn call_pusd_balance(ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(ledger, cd.as_slice())
+    call::static_call_u64(ledger, cd.as_slice())
 }
 
 fn call_pusd_issue(ledger: &[u8; 20], to_identity: &[u8; 20], amount: u64) -> Result<(), i32> {
@@ -333,7 +333,7 @@ fn pay_from_escrow(
 fn query_lwc_match(lwc_addr: &[u8; 20], match_id: u64) -> Option<LwcMatchProbe> {
     let cd =
         CallEncoder::<64>::new(const { selector("getMatchState(uint64)") }).push_u64(match_id);
-    let raw = call::call_raw(lwc_addr, cd.as_slice()).ok()?;
+    let raw = call::static_call_raw(lwc_addr, cd.as_slice()).ok()?;
     if raw.len() < 64 + 68 {
         return None;
     }
@@ -360,7 +360,7 @@ fn query_lwc_match(lwc_addr: &[u8; 20], match_id: u64) -> Option<LwcMatchProbe> 
 fn query_lwc_forecast(lwc_addr: &[u8; 20], match_id: u64) -> Option<LwcForecastProbe> {
     let cd = CallEncoder::<64>::new(const { selector("getLiveMatchForecast(uint64)") })
         .push_u64(match_id);
-    let raw = call::call_raw(lwc_addr, cd.as_slice()).ok()?;
+    let raw = call::static_call_raw(lwc_addr, cd.as_slice()).ok()?;
     if raw.len() < 64 + 46 {
         return None;
     }

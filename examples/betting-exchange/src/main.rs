@@ -1127,7 +1127,7 @@ fn call_dex_transfer(
 
 fn call_balance_of(ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(ledger, cd.as_slice())
+    call::static_call_u64(ledger, cd.as_slice())
 }
 
 fn query_oracle_verification(
@@ -1136,7 +1136,7 @@ fn query_oracle_verification(
 ) -> Result<OracleVerification, i32> {
     let cd = CallEncoder::<64>::new(const { selector("getEventVerification(bytes32)") })
         .push_bytes32(event_id);
-    let raw = call::call_raw(oracle_addr, cd.as_slice())
+    let raw = call::static_call_raw(oracle_addr, cd.as_slice())
         .map_err(|_| ERR_INSECURE_EVENT_ORACLE)?;
     if raw.len() < 64 + ORACLE_VER_BYTES {
         return Err(ERR_INSECURE_EVENT_ORACLE);
@@ -1163,7 +1163,7 @@ fn query_oracle_verification(
 fn query_oracle_shock_block(oracle_addr: &[u8; 20], event_id: &[u8; 32]) -> u64 {
     let cd = CallEncoder::<64>::new(const { selector("getEventShockBlock(bytes32)") })
         .push_bytes32(event_id);
-    call::call_u64(oracle_addr, cd.as_slice()).unwrap_or(0)
+    call::static_call_u64(oracle_addr, cd.as_slice()).unwrap_or(0)
 }
 
 /// Queries `(last_shock_block, shock_kind, is_danger_state)` from an attached `HFS_TYPE_LEXI_WORLD_CUP` match engine.
@@ -1173,7 +1173,7 @@ fn query_lwc_shock_state(shock_source_addr: &[u8; 20], match_id: u64) -> (u64, u
     }
     let cd = CallEncoder::<64>::new(const { selector("getMatchShockState(uint64)") })
         .push_u64(match_id);
-    let Ok(raw) = call::call_raw(shock_source_addr, cd.as_slice()) else {
+    let Ok(raw) = call::static_call_raw(shock_source_addr, cd.as_slice()) else {
         return (0, 0, false);
     };
     if raw.len() < 32 {

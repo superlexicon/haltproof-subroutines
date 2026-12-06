@@ -13,7 +13,7 @@
 #![cfg_attr(target_arch = "wasm32", no_main)]
 
 use hps_sdk::abi::CalldataReader;
-use hps_sdk::keccak::keccak256;
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, storage};
 
@@ -350,7 +350,7 @@ fn handle_upsert_subnet(args: &CalldataReader) -> Result<(), i32> {
         (idx, init_status, caller, operator_identity)
     };
 
-    let sid_hash = keccak256(sid);
+    let sid_hash = keccak256_host(sid);
     let mut ev_data = [0u8; 16];
     ev_data[0..8].copy_from_slice(&idx.to_be_bytes());
     ev_data[8..16].copy_from_slice(&(eff_status as u64).to_be_bytes());
@@ -412,7 +412,7 @@ fn handle_set_subnet_status(args: &CalldataReader) -> Result<(), i32> {
     let mut ev = [0u8; 16];
     ev[0..8].copy_from_slice(&idx.to_be_bytes());
     ev[8..16].copy_from_slice(&next_status.to_be_bytes());
-    events::emit(&[EV_STATUS_CHANGED, keccak256(sid)], &ev);
+    events::emit(&[EV_STATUS_CHANGED, keccak256_host(sid)], &ev);
     Ok(())
 }
 
@@ -457,7 +457,7 @@ fn handle_transfer_ownership(args: &CalldataReader) -> Result<(), i32> {
     events::emit(
         &[
             EV_OWNERSHIP_TRANSFERRED,
-            keccak256(sid),
+            keccak256_host(sid),
             addr_topic(&prev_owner),
             addr_topic(&new_owner),
         ],

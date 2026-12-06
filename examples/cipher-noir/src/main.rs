@@ -34,7 +34,10 @@ use hps_sdk::bulletproofs::{
     self, BpCsBuilder, BP_H_BLIND_BYTES, WIRE_A_L, WIRE_A_O, WIRE_A_R, WIRE_VAR,
 };
 use hps_sdk::call::{self, CallEncoder};
-use hps_sdk::keccak::{keccak256, KeccakHasher};
+use hps_sdk::crypto::keccak256_host;
+#[cfg(test)]
+use hps_sdk::keccak::keccak256;
+use hps_sdk::keccak::KeccakHasher;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage, vrf};
 
@@ -1955,7 +1958,7 @@ fn fetch_beacon_decrypted_points(
 ) -> Result<(), i32> {
     let cd = CallEncoder::<64>::new(const { selector("getDecryptedPoints(bytes32)") })
         .push_bytes32(dec_req_id);
-    let raw = call::call_raw(beacon, cd.as_slice()).map_err(|_| -28)?;
+    let raw = call::static_call_raw(beacon, cd.as_slice()).map_err(|_| -28)?;
     let need = 18 + expected_slots * 64;
     if raw.len() < need || raw[0] != 2 || (raw[1] as usize) != expected_slots {
         return Err(-28);
@@ -2026,7 +2029,7 @@ fn handle_on_he_fulfilled(args: &CalldataReader) -> Result<i32, i32> {
                 hdr.deadline_block = context::block_number().saturating_add(TURN_TIMEOUT_BLOCKS);
                 save_hdr(&cid, &hdr);
 
-                let vault_hash = keccak256(&hdr.vault_ciphertexts);
+                let vault_hash = keccak256_host(&hdr.vault_ciphertexts);
                 let mut ev = [0u8; 32];
                 push_u64_word(&mut ev, 0, hdr.turn_seat as u64);
                 events::emit(&[EV_VAULT_SEALED, cid, vault_hash], &ev);

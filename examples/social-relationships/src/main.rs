@@ -13,7 +13,7 @@
 #![cfg_attr(target_arch = "wasm32", no_main)]
 
 use hps_sdk::abi::CalldataReader;
-use hps_sdk::keccak::keccak256;
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::social::{
     adjust_standing_from_module, query_member_standing, require_active_member,
     require_mutual_rf_proximity, ERR_SOCIAL_ALREADY_INIT, ERR_SOCIAL_DUPLICATE_ACTION,
@@ -162,7 +162,7 @@ pub fn compute_encounter_commit(
     pre[33..53].copy_from_slice(initiator);
     pre[53..73].copy_from_slice(target);
     pre[73..105].copy_from_slice(secret_nonce);
-    keccak256(&pre)
+    keccak256_host(&pre)
 }
 
 fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {

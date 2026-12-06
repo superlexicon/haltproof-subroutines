@@ -17,6 +17,7 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::governance::require_valid_identity;
 use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
@@ -152,7 +153,7 @@ fn fiat_unit_scale(fiat_ledger: &[u8; 20]) -> u64 {
         return 1;
     }
     let cd = CallEncoder::<16>::new(const { selector("decimals()") });
-    let d = call::call_u64(fiat_ledger, cd.as_slice()).unwrap_or(0);
+    let d = call::static_call_u64(fiat_ledger, cd.as_slice()).unwrap_or(0);
     if d == 0 || d > 9 {
         1
     } else {
@@ -162,7 +163,7 @@ fn fiat_unit_scale(fiat_ledger: &[u8; 20]) -> u64 {
 
 fn query_ledger_balance(fiat_ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    let raw = call::call_u64(fiat_ledger, cd.as_slice())?;
+    let raw = call::static_call_u64(fiat_ledger, cd.as_slice())?;
     Ok(raw / fiat_unit_scale(fiat_ledger))
 }
 
@@ -180,7 +181,7 @@ fn transfer_via_identity(
         .ok_or(-15)?;
     let auth_cd = CallEncoder::<64>::new(const { selector("isAuthorizedClearer(address)") })
         .push_address(&context::self_address());
-    if call::call_bool(fiat_ledger, auth_cd.as_slice()).unwrap_or(false) {
+    if call::static_call_bool(fiat_ledger, auth_cd.as_slice()).unwrap_or(false) {
         let dex_cd = CallEncoder::<128>::new(const { selector("dexTransfer(address,address,uint64)") })
             .push_address(from_identity)
             .push_address(to_identity)
@@ -236,7 +237,7 @@ fn derive_unbiased_4d(random_bytes: &[u8; 32], req_id: &[u8; 32]) -> u16 {
         pre[18..50].copy_from_slice(random_bytes);
         pre[50..82].copy_from_slice(req_id);
         pre[82] = ctr;
-        let digest = keccak256(&pre);
+        let digest = keccak256_host(&pre);
         let mut i = 0usize;
         while i + 1 < 32 {
             let v = u16::from_be_bytes([digest[i], digest[i + 1]]);
@@ -297,7 +298,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     storage::set_u64(KEY_OPEN_BLOCK, now_block);
     storage::set_u64(KEY_CLOSE_BLOCK, 0);
     storage::set_u64(KEY_TICKET_CNT, 0);
-    storage::set(KEY_COMMIT_ROOT, &keccak256(b"QUANTUM_4D_GENESIS_ROUND_1"));
+    storage::set(KEY_COMMIT_ROOT, &const { keccak256(b"QUANTUM_4D_GENESIS_ROUND_1") });
     storage::set_u64(KEY_INIT, 1);
 
     let mut ev = [0u8; 76];
@@ -429,7 +430,7 @@ fn handle_buy_tickets(args: &CalldataReader) -> Result<(), i32> {
         cpre[32..36].copy_from_slice(&(idx as u32).to_be_bytes());
         cpre[36..56].copy_from_slice(&buyer);
         cpre[56..58].copy_from_slice(&nums[p].to_be_bytes());
-        commit = keccak256(&cpre);
+        commit = keccak256_host(&cpre);
         p += 1;
     }
     let new_cnt = (cur_cnt + k) as u64;
@@ -455,7 +456,7 @@ fn handle_buy_tickets(args: &CalldataReader) -> Result<(), i32> {
     events::emit(
         &[
             EV_TICKETS_BOUGHT,
-            keccak256(&round_id.to_be_bytes()),
+            keccak256_host(&round_id.to_be_bytes()),
             addr_topic(&buyer),
         ],
         &ev,
@@ -496,7 +497,7 @@ fn handle_close_and_request_draw(_args: &CalldataReader) -> Result<(), i32> {
     seed_pre[39..47].copy_from_slice(&round_id.to_be_bytes());
     seed_pre[47..55].copy_from_slice(&ticket_cnt.to_be_bytes());
     seed_pre[55..87].copy_from_slice(&commit_root);
-    let user_seed = keccak256(&seed_pre);
+    let user_seed = keccak256_host(&seed_pre);
 
     let req_cd = CallEncoder::<96>::new(const { selector("requestRandomness(bytes32,uint64)") })
         .push_bytes32(&user_seed)
@@ -736,7 +737,7 @@ fn settle_round_with_vrf(
     storage::set_u64(KEY_OPEN_BLOCK, now_block);
     storage::set_u64(KEY_CLOSE_BLOCK, 0);
     storage::set_u64(KEY_TICKET_CNT, 0);
-    storage::set(KEY_COMMIT_ROOT, &keccak256(&next_commit_pre));
+    storage::set(KEY_COMMIT_ROOT, &keccak256_host(&next_commit_pre));
     storage::set(KEY_PENDING_REQ, &[]);
 
     let mut sev = [0u8; 96];
@@ -784,7 +785,7 @@ fn handle_settle_from_beacon(_args: &CalldataReader) -> Result<(), i32> {
     let cd = CallEncoder::<64>::new(const { selector("getFulfilledOutput(bytes32)") })
         .push_bytes32(&req_id);
     let mut out = [0u8; 81];
-    let n = call::call_into(&vrf_beacon, cd.as_slice(), &mut out)?;
+    let n = call::static_call_into(&vrf_beacon, cd.as_slice(), &mut out)?;
     if n < 81 || out[0] != 2 {
         return Err(-25); // Beacon request not yet fulfilled!
     }

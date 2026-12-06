@@ -138,13 +138,13 @@ fn is_authorized_for_identity(caller: &[u8; 20], identity_addr: &[u8; 20]) -> bo
         return true;
     }
     let owner_cd = CallEncoder::<16>::new(SEL_ID_OWNER);
-    if let Ok(raw) = call::call_raw(identity_addr, owner_cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(identity_addr, owner_cd.as_slice()) {
         if raw.len() >= 32 && raw[0..12] == [0u8; 12] && &raw[12..32] == caller {
             return true;
         }
     }
     let dev_cd = CallEncoder::<64>::new(SEL_ID_IS_DEVICE).push_address(caller);
-    if let Ok(true) = call::call_bool(identity_addr, dev_cd.as_slice()) {
+    if let Ok(true) = call::static_call_bool(identity_addr, dev_cd.as_slice()) {
         return true;
     }
     false
@@ -182,13 +182,13 @@ fn can_actor_publish(actor: &[u8; 20]) -> bool {
         return true;
     }
     let act_cd = CallEncoder::<16>::new(SEL_CHR_IS_ACTIVE);
-    if !matches!(call::call_bool(&dev_chr, act_cd.as_slice()), Ok(true)) {
+    if !matches!(call::static_call_bool(&dev_chr, act_cd.as_slice()), Ok(true)) {
         return false;
     }
     let mem_cd = CallEncoder::<96>::new(SEL_CHR_IS_DEV_ACTOR)
         .push_bytes32(&dev_sgrp)
         .push_address(actor);
-    matches!(call::call_bool(&dev_chr, mem_cd.as_slice()), Ok(true))
+    matches!(call::static_call_bool(&dev_chr, mem_cd.as_slice()), Ok(true))
 }
 
 fn seen_ui_key(ui_hash: &[u8; 32]) -> KeyBuilder<64> {
@@ -225,7 +225,7 @@ fn query_ui_bundle_size(ui_hash: &[u8; 32]) -> u64 {
     if *ui_hash == [0u8; 32] {
         return 0;
     }
-    if let Ok(raw) = call::call_raw(&UI_BUNDLE_STORE_ADDR, ui_hash) {
+    if let Ok(raw) = call::static_call_raw(&UI_BUNDLE_STORE_ADDR, ui_hash) {
         if raw.len() >= 32 {
             let mut b8 = [0u8; 8];
             b8.copy_from_slice(&raw[24..32]);

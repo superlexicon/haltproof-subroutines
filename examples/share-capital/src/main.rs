@@ -215,7 +215,7 @@ fn apply_futures_pct(converted_common_shares: u64, pct: u64) -> u64 {
 fn query_converted_common_totals(charter: &[u8; 20], shareholder: &[u8; 20]) -> Result<(u64, u64), i32> {
     let cd = CallEncoder::<64>::new(const { selector("convertedCommonTotals(address)") })
         .push_address(shareholder);
-    let raw = call::call_raw(charter, cd.as_slice())?;
+    let raw = call::static_call_raw(charter, cd.as_slice())?;
     if raw.len() < 64 {
         return Err(-65);
     }
@@ -310,7 +310,7 @@ fn handle_set_share_escrow_account(args: &CalldataReader) -> Result<(), i32> {
     {
         let is_dir_cd = CallEncoder::<64>::new(const { selector("isDirector(address)") })
             .push_address(&caller);
-        let is_dir = matches!(call::call_bool(&charter, is_dir_cd.as_slice()), Ok(true));
+        let is_dir = matches!(call::static_call_bool(&charter, is_dir_cd.as_slice()), Ok(true));
         let init_by = storage::get_address(KEY_INITIALIZER).unwrap_or([0u8; 20]);
         if !is_dir && caller != init_by {
             return Err(-61);
@@ -424,12 +424,12 @@ fn verify_charter_auth_and_get_target(
 ) -> Result<[u8; 20], i32> {
     require_valid_authorization_hps(registry, auth_obj)?;
     let chr_cd = CallEncoder::<16>::new(const { selector("charter()") });
-    let raw_chr = call::call_raw(auth_obj, chr_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
+    let raw_chr = call::static_call_raw(auth_obj, chr_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
     if raw_chr.len() < 32 || &raw_chr[12..32] != charter {
         return Err(ERR_CHARTER_MISMATCH);
     }
     let tgt_cd = CallEncoder::<16>::new(const { selector("targetHps()") });
-    let raw_tgt = call::call_raw(auth_obj, tgt_cd.as_slice())?;
+    let raw_tgt = call::static_call_raw(auth_obj, tgt_cd.as_slice())?;
     if raw_tgt.len() < 32 {
         return Err(-62);
     }
@@ -497,7 +497,7 @@ fn handle_authorize_futures_underwriting(args: &CalldataReader) -> Result<(), i3
     }
 
     let assoc_cd = CallEncoder::<16>::new(const { selector("associatedCharter()") });
-    let Ok(raw_assoc) = call::call_raw(&futures_ledger, assoc_cd.as_slice()) else {
+    let Ok(raw_assoc) = call::static_call_raw(&futures_ledger, assoc_cd.as_slice()) else {
         return Err(ERR_INVALID_FUTURES_CONFIG);
     };
     if raw_assoc.len() < 32 || raw_assoc[12..32] != charter {
@@ -509,7 +509,7 @@ fn handle_authorize_futures_underwriting(args: &CalldataReader) -> Result<(), i3
         .unwrap_or(POLICY_SUPER_GOVERNANCE);
     let expected_pol = if cfg_pol == POLICY_SUPER_GOVERNANCE {
         let pid_cd = CallEncoder::<16>::new(const { selector("policyId()") });
-        if let Ok(raw_pid) = call::call_raw(&super_auth, pid_cd.as_slice()) {
+        if let Ok(raw_pid) = call::static_call_raw(&super_auth, pid_cd.as_slice()) {
             if raw_pid.len() >= 32 && raw_pid[..32] == POLICY_SHAREHOLDER_SUPERMAJORITY {
                 POLICY_SHAREHOLDER_SUPERMAJORITY
             } else {
@@ -583,7 +583,7 @@ fn handle_underwrite_futures(args: &CalldataReader) -> Result<(), i32> {
     }
 
     let sup_cd = CallEncoder::<16>::new(const { selector("totalOutstanding()") });
-    let cur_futures_supply = call::call_u64(&futures_ledger, sup_cd.as_slice()).unwrap_or(0);
+    let cur_futures_supply = call::static_call_u64(&futures_ledger, sup_cd.as_slice()).unwrap_or(0);
     if cur_futures_supply.saturating_add(amount) > company_max_cap {
         return Err(ERR_FUTURES_CAP_EXCEEDED);
     }
@@ -1345,7 +1345,7 @@ fn execute_determine_issuance_allocation(
     let mut conv_rate = 1u64;
     let mut pre_money_snap = 0u64;
     let eq_cd = CallEncoder::<16>::new(const { selector("equityFinancingTerms()") });
-    if let Ok(eq_raw) = call::call_raw(auth_obj, eq_cd.as_slice()) {
+    if let Ok(eq_raw) = call::static_call_raw(auth_obj, eq_cd.as_slice()) {
         if eq_raw.len() >= 9 * 32 {
             let mut w_cv = [0u8; 8];
             let mut w_pre = [0u8; 8];
@@ -1377,7 +1377,7 @@ fn execute_determine_issuance_allocation(
 
     let mut class_label = [0u8; 32];
     let lbl_cd = CallEncoder::<16>::new(const { selector("issuanceClassLabel()") });
-    if let Ok(lbl_raw) = call::call_raw(auth_obj, lbl_cd.as_slice()) {
+    if let Ok(lbl_raw) = call::static_call_raw(auth_obj, lbl_cd.as_slice()) {
         if lbl_raw.len() >= 32 {
             class_label.copy_from_slice(&lbl_raw[0..32]);
         }
@@ -1474,7 +1474,7 @@ fn execute_determine_issuance_allocation(
                 let (holder_conv, _) = query_converted_common_totals(charter, &inv).unwrap_or((0, 0));
                 let bal_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })
                     .push_address(&inv);
-                let led_bal = call::call_u64(share_ledger, bal_cd.as_slice()).unwrap_or(0);
+                let led_bal = call::static_call_u64(share_ledger, bal_cd.as_slice()).unwrap_or(0);
 
                 uniq_investors[uniq_cnt] = inv;
                 uniq_shares[uniq_cnt] = fill;
@@ -1834,7 +1834,7 @@ fn execute_settle_share_issuance_inner(
     // Delegate multi-step Equity Financing rounds (`isEquityFinancing == 1`) to the 5-step ROFR + SHA allocation engine!
     let mut is_eqf = false;
     let eq_cd = CallEncoder::<16>::new(const { selector("equityFinancingTerms()") });
-    if let Ok(eq_raw) = call::call_raw(auth_obj, eq_cd.as_slice()) {
+    if let Ok(eq_raw) = call::static_call_raw(auth_obj, eq_cd.as_slice()) {
         if eq_raw.len() >= 9 * 32 {
             let mut w_eq = [0u8; 8];
             w_eq.copy_from_slice(&eq_raw[24..32]);
@@ -1941,7 +1941,7 @@ fn handle_refund_failed_auction(args: &CalldataReader) -> Result<(), i32> {
     }
 
     let st_cd = CallEncoder::<16>::new(const { selector("status()") });
-    let st = call::call_u64(&auth_obj, st_cd.as_slice())?;
+    let st = call::static_call_u64(&auth_obj, st_cd.as_slice())?;
     // Only refund an expired/failed (`3`) unconsumed auction!
     if st != 3 {
         return Err(-62);
@@ -1952,7 +1952,7 @@ fn handle_refund_failed_auction(args: &CalldataReader) -> Result<(), i32> {
 
     let ord_cd = CallEncoder::<16>::new(const { selector("getOrdersRaw()") });
     let mut raw_book = [0u8; MAX_ENCODED_AUCTION_BOOK_BYTES];
-    let n = call::call_abi_bytes_into(&auth_obj, ord_cd.as_slice(), &mut raw_book)?;
+    let n = call::static_call_abi_bytes_into(&auth_obj, ord_cd.as_slice(), &mut raw_book)?;
     let book = AuctionBook::decode(&raw_book[..n]).ok_or(ERR_POLICY_INVALID)?;
 
     let mut total_refunded = 0u64;
@@ -2075,7 +2075,7 @@ fn consume_shareholder_super_auth(
         || cfg_pol == POLICY_SUPER_GOVERNANCE
     {
         let pid_cd = CallEncoder::<16>::new(const { selector("policyId()") });
-        if let Ok(raw_pid) = call::call_raw(auth_obj, pid_cd.as_slice()) {
+        if let Ok(raw_pid) = call::static_call_raw(auth_obj, pid_cd.as_slice()) {
             if raw_pid.len() >= 32 && raw_pid[..32] == POLICY_SHAREHOLDER_SUPERMAJORITY {
                 POLICY_SHAREHOLDER_SUPERMAJORITY
             } else if raw_pid.len() >= 32 && raw_pid[..32] == POLICY_SUPER_GOVERNANCE {
@@ -2115,7 +2115,7 @@ fn consume_board_auth(
 
 fn verify_ledger_pinned_to_charter(ledger: &[u8; 20], charter: &[u8; 20]) -> Result<(), i32> {
     let assoc_cd = CallEncoder::<16>::new(const { selector("associatedCharter()") });
-    let Ok(raw_assoc) = call::call_raw(ledger, assoc_cd.as_slice()) else {
+    let Ok(raw_assoc) = call::static_call_raw(ledger, assoc_cd.as_slice()) else {
         return Err(ERR_CHARTER_MISMATCH);
     };
     if raw_assoc.len() < 32 || &raw_assoc[12..32] != charter {
@@ -2128,7 +2128,7 @@ fn verify_ledger_pinned_to_charter(ledger: &[u8; 20], charter: &[u8; 20]) -> Res
 /// ledgers (such as canonical `PaperUSD (PUSD)`). Verify the contract responds to `balanceOf`.
 fn verify_bank_ledger_compatible(ledger: &[u8; 20], _charter: &[u8; 20]) -> Result<(), i32> {
     let bal_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(ledger);
-    let _ = call::call_u64(ledger, bal_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
+    let _ = call::static_call_u64(ledger, bal_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
     Ok(())
 }
 
@@ -2137,7 +2137,7 @@ fn bank_unit_scale(bank_ledger: &[u8; 20]) -> u64 {
         return 1;
     }
     let cd = CallEncoder::<16>::new(const { selector("decimals()") });
-    let d = call::call_u64(bank_ledger, cd.as_slice()).unwrap_or(0);
+    let d = call::static_call_u64(bank_ledger, cd.as_slice()).unwrap_or(0);
     if d == 0 || d > 9 {
         1
     } else {
@@ -2253,7 +2253,7 @@ fn handle_execute_share_buyback(args: &CalldataReader) -> Result<(), i32> {
         let sig_cd = CallEncoder::<96>::new(const { selector("hasSigned(uint64,address)") })
             .push_u64(0)
             .push_address(&seller);
-        let seller_signed = call::call_bool(&super_auth, sig_cd.as_slice()).unwrap_or(false);
+        let seller_signed = call::static_call_bool(&super_auth, sig_cd.as_slice()).unwrap_or(false);
         if !seller_signed {
             return Err(ERR_SELLER_CONSENT_REQUIRED);
         }
@@ -2510,7 +2510,7 @@ fn compute_award_esop_options_hash(
     cliff_timestamp: u64,
     schedule_blob: &[u8],
 ) -> [u8; 32] {
-    let sched_hash = hps_sdk::keccak::keccak256(schedule_blob);
+    let sched_hash = hps_sdk::crypto::keccak256_host(schedule_blob);
     ActionHasher::<192>::new(&context::self_address(), &ACTION_AWARD_ESOP_OPTIONS)
         .push_u64(program_id)
         .push_address(employee)
@@ -2914,7 +2914,7 @@ fn handle_exercise_employee_options(args: &CalldataReader) -> Result<(), i32> {
     let (holder_common, _) = query_converted_common_totals(&charter, &caller).unwrap_or((0, 0));
     let sha_q = CallEncoder::<64>::new(const { selector("hasSignedShareholdersAgreement(address)") })
         .push_address(&caller);
-    let already_signed_sha = call::call_bool(&charter, sha_q.as_slice()).unwrap_or(false);
+    let already_signed_sha = call::static_call_bool(&charter, sha_q.as_slice()).unwrap_or(false);
     let first_time_shareholder = holder_common == 0 && !already_signed_sha;
 
     if first_time_shareholder {

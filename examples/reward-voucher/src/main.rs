@@ -39,6 +39,8 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
+use hps_sdk::crypto::keccak256_host;
+#[cfg(test)]
 use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::vrf::{active_validators, verify_ed25519_schnorr, ED25519_BASEPOINT_BYTES};
@@ -196,7 +198,7 @@ pub fn voucher_commitment_for_pk(voucher_pk32: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 47];
     buf[0..15].copy_from_slice(DOMAIN_COMMITMENT);
     buf[15..47].copy_from_slice(voucher_pk32);
-    keccak256(&buf)
+    keccak256_host(&buf)
 }
 
 pub fn default_sku_price_micros(sku_code: u64) -> Option<u64> {
@@ -445,7 +447,7 @@ fn handle_record_foreign_epoch(args: &CalldataReader) -> Result<(), i32> {
     msg[72..80].copy_from_slice(&next_epoch_idx.to_be_bytes());
     msg[80..100].copy_from_slice(&validator_pk[0..20]);
     msg[100..108].copy_from_slice(&epoch_blocks.to_be_bytes());
-    let digest = keccak256(&msg);
+    let digest = keccak256_host(&msg);
 
     let mut prev_pk = [0u8; 32];
     let mut has_prev = false;
@@ -741,7 +743,7 @@ fn handle_redeem_cashback(args: &CalldataReader) -> Result<(), i32> {
     if cash_ledger != [0u8; 20] && vault_acc != [0u8; 20] {
         let cash_scale = {
             let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
-            let d = call::call_u64(&cash_ledger, dec_cd.as_slice()).unwrap_or(0);
+            let d = call::static_call_u64(&cash_ledger, dec_cd.as_slice()).unwrap_or(0);
             if d == 0 || d > 9 { 1u64 } else { 10u64.pow(d as u32) }
         };
         let scaled_payout = payout_cash.checked_mul(cash_scale).ok_or(-18)?;

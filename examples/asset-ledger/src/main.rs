@@ -1713,7 +1713,7 @@ fn execute_transfer_auction_settlement(
             };
         let q_cd = CallEncoder::<64>::new(const { selector("hasEscrowedAuction(address)") })
             .push_address(auth_obj);
-        if let Ok(true) = call::call_bool(&escrow_hps, q_cd.as_slice()) {
+        if let Ok(true) = call::static_call_bool(&escrow_hps, q_cd.as_slice()) {
             sl = 0;
             while sl < sell_count {
                 let fill = sell_fills[sl];
@@ -1827,7 +1827,7 @@ fn execute_issuance_auction_settlement(
     // Multi-step 5-Step Share Issuance MUST run through `ShareCapital.determineIssuanceAllocation`
     // (preserving 100% ROFR priority & Step 5 SHA claim) and can NEVER be settled inside `AssetLedger`!
     let ms_cd = CallEncoder::<16>::new(const { selector("isMultiStepIssuance()") });
-    if matches!(call::call_bool(auth_obj, ms_cd.as_slice()), Ok(true)) && eq_mod != [0u8; 20] {
+    if matches!(call::static_call_bool(auth_obj, ms_cd.as_slice()), Ok(true)) && eq_mod != [0u8; 20] {
         return Err(ERR_WRONG_AUCTION_STEP);
     }
 
@@ -1837,7 +1837,7 @@ fn execute_issuance_auction_settlement(
     // Check whether this Authorization is a full multi-class Equity Financing (`isEquityFinancing == 1`)
     let mut is_equity_financing = false;
     let eq_cd = CallEncoder::<16>::new(const { selector("equityFinancingTerms()") });
-    if let Ok(eq_raw) = call::call_raw(auth_obj, eq_cd.as_slice()) {
+    if let Ok(eq_raw) = call::static_call_raw(auth_obj, eq_cd.as_slice()) {
         if eq_raw.len() >= 32 {
             let mut w_eq = [0u8; 8];
             w_eq.copy_from_slice(&eq_raw[24..32]);
@@ -2078,10 +2078,10 @@ fn execute_issuance_auction_settlement(
     };
     let q_cd =
         CallEncoder::<64>::new(const { selector("hasEscrowedAuction(address)") }).push_address(auth_obj);
-    if let Ok(true) = call::call_bool(&escrow_hps, q_cd.as_slice()) {
+    if let Ok(true) = call::static_call_bool(&escrow_hps, q_cd.as_slice()) {
         if gross_proceeds > 0 {
             let tr_cd = CallEncoder::<16>::new(const { selector("treasuryRecipient()") });
-            let treasury_acct = call::call_raw(&escrow_hps, tr_cd.as_slice())
+            let treasury_acct = call::static_call_raw(&escrow_hps, tr_cd.as_slice())
                 .ok()
                 .filter(|r| r.len() >= 32)
                 .map(|r| {
@@ -2442,7 +2442,7 @@ fn require_non_share_shielded_ledger() -> Result<[u8; 20], i32> {
     if pinned_con != [0u8; 20] {
         let sc_cd = CallEncoder::<64>::new(const { selector("getShareClassByLedger(address)") })
             .push_address(&context::self_address());
-        if let Ok(raw) = call::call_raw(&pinned_con, sc_cd.as_slice()) {
+        if let Ok(raw) = call::static_call_raw(&pinned_con, sc_cd.as_slice()) {
             if raw.len() >= 32 && raw[31] == 1 {
                 return Err(ERR_SHIELDED_FORBIDDEN_ON_SHARES);
             }

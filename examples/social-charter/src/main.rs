@@ -592,7 +592,7 @@ fn handle_sync_verified_identity(args: &CalldataReader) -> Result<(), i32> {
     let mut meta = [0u8; MAX_META_LEN];
     let mut pos = 0usize;
 
-    if let Ok(n_raw) = call::call_raw(&target_identity, nick_cd.as_slice()) {
+    if let Ok(n_raw) = call::static_call_raw(&target_identity, nick_cd.as_slice()) {
         let n_bytes = decode_abi_bytes_slice(n_raw);
         if !n_bytes.is_empty() {
             push_capped(&mut meta, &mut pos, n_bytes);
@@ -603,7 +603,7 @@ fn handle_sync_verified_identity(args: &CalldataReader) -> Result<(), i32> {
     }
     push_capped(&mut meta, &mut pos, b"|@");
     let after_at = pos;
-    if let Ok(h_raw) = call::call_raw(&target_identity, handle_cd.as_slice()) {
+    if let Ok(h_raw) = call::static_call_raw(&target_identity, handle_cd.as_slice()) {
         let mut h_bytes = decode_abi_bytes_slice(h_raw);
         if !h_bytes.is_empty() && h_bytes[0] == b'@' {
             h_bytes = &h_bytes[1..];
@@ -673,13 +673,13 @@ fn handle_attach_product_ledger(args: &CalldataReader) -> Result<(), i32> {
 
     // Verify `ProductLedger.ownerIdentity() == caller_identity` AND `associatedCharter() == self`!
     let owner_cd = CallEncoder::<16>::new(const { selector("ownerIdentity()") });
-    let owner_raw = call::call_raw(&product_ledger, owner_cd.as_slice())?;
+    let owner_raw = call::static_call_raw(&product_ledger, owner_cd.as_slice())?;
     if owner_raw.len() < 32 || owner_raw[12..32] != caller_identity {
         return Err(ERR_SOCIAL_UNAUTHORIZED_MODULE);
     }
 
     let chr_cd = CallEncoder::<16>::new(const { selector("associatedCharter()") });
-    let chr_raw = call::call_raw(&product_ledger, chr_cd.as_slice())?;
+    let chr_raw = call::static_call_raw(&product_ledger, chr_cd.as_slice())?;
     if chr_raw.len() < 32 || chr_raw[12..32] != context::self_address() {
         return Err(ERR_SOCIAL_UNAUTHORIZED_MODULE);
     }

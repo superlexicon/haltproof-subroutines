@@ -902,7 +902,7 @@ fn quote_units_per_cent(ledger: &[u8; 20]) -> u64 {
         return 1;
     }
     let cd = CallEncoder::<16>::new(const { selector("decimals()") });
-    let d = call::call_u64(ledger, cd.as_slice()).unwrap_or(2);
+    let d = call::static_call_u64(ledger, cd.as_slice()).unwrap_or(2);
     if d <= 2 || d > 9 {
         1
     } else {
@@ -933,7 +933,7 @@ fn call_dex_transfer(
 
 fn call_balance_of(ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    let raw = call::call_u64(ledger, cd.as_slice())?;
+    let raw = call::static_call_u64(ledger, cd.as_slice())?;
     Ok(raw / quote_units_per_cent(ledger))
 }
 

@@ -170,7 +170,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     require_valid_identity(&registry, &caller)?;
 
     let chr_cd = CallEncoder::<16>::new(const { selector("associatedCharter()") });
-    let acc_chr_raw = call::call_raw(&acc_ledger, chr_cd.as_slice())?;
+    let acc_chr_raw = call::static_call_raw(&acc_ledger, chr_cd.as_slice())?;
     if acc_chr_raw.len() < 32 || acc_chr_raw[12..32] != charter {
         return Err(-12);
     }
@@ -253,16 +253,16 @@ fn require_accounting_ops_auth(
         let cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
             .push_bytes32(role_id)
             .push_address(&caller);
-        matches!(call::call_bool(&charter, cd.as_slice()), Ok(true))
+        matches!(call::static_call_bool(&charter, cd.as_slice()), Ok(true))
     };
     if check_role(&ROLE_CHIEF_ACCOUNTANT) || check_role(&ROLE_TREASURY_MANAGER) {
         return Ok((registry, charter, acc, caller));
     }
     let dcnt_cd = CallEncoder::<16>::new(const { selector("directorCount()") });
-    let dcnt = call::call_u64(&charter, dcnt_cd.as_slice()).unwrap_or(0);
+    let dcnt = call::static_call_u64(&charter, dcnt_cd.as_slice()).unwrap_or(0);
     let is_dir_cd =
         CallEncoder::<64>::new(const { selector("isDirector(address)") }).push_address(&caller);
-    if dcnt == 1 && matches!(call::call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
+    if dcnt == 1 && matches!(call::static_call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
         return Ok((registry, charter, acc, caller));
     }
     Err(ERR_MISSING_ROLE)
@@ -288,10 +288,10 @@ fn require_board_level_auth(
         return Err(ERR_AUTH_CONSUME_FAILED);
     }
     let dcnt_cd = CallEncoder::<16>::new(const { selector("directorCount()") });
-    let dcnt = call::call_u64(&charter, dcnt_cd.as_slice()).unwrap_or(0);
+    let dcnt = call::static_call_u64(&charter, dcnt_cd.as_slice()).unwrap_or(0);
     let is_dir_cd =
         CallEncoder::<64>::new(const { selector("isDirector(address)") }).push_address(&caller);
-    if dcnt == 1 && matches!(call::call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
+    if dcnt == 1 && matches!(call::static_call_bool(&charter, is_dir_cd.as_slice()), Ok(true)) {
         return Ok((registry, charter, acc, caller));
     }
     Err(ERR_AUTH_CONSUME_FAILED)
@@ -299,7 +299,7 @@ fn require_board_level_auth(
 
 fn query_accounting_bank_and_treasury(acc: &[u8; 20]) -> Result<([u8; 20], [u8; 20]), i32> {
     let b_cd = CallEncoder::<16>::new(const { selector("operatingBankLedger()") });
-    let b_raw = call::call_raw(acc, b_cd.as_slice())?;
+    let b_raw = call::static_call_raw(acc, b_cd.as_slice())?;
     if b_raw.len() < 32 {
         return Err(-10);
     }
@@ -307,7 +307,7 @@ fn query_accounting_bank_and_treasury(acc: &[u8; 20]) -> Result<([u8; 20], [u8; 
     bank.copy_from_slice(&b_raw[12..32]);
 
     let t_cd = CallEncoder::<16>::new(const { selector("treasuryIdentity()") });
-    let t_raw = call::call_raw(acc, t_cd.as_slice())?;
+    let t_raw = call::static_call_raw(acc, t_cd.as_slice())?;
     if t_raw.len() < 32 {
         return Err(-10);
     }
@@ -550,7 +550,7 @@ fn save_conf_cat(meta: &ConfCategoryMeta) -> Result<(), i32> {
 
 fn query_charter_audit_epoch(charter: &[u8; 20]) -> Result<(u64, [u8; 32]), i32> {
     let cd = CallEncoder::<16>::new(const { selector("getAuditEpochState()") });
-    let raw = call::call_raw(charter, cd.as_slice()).map_err(|_| ERR_IFRS_CONF_AUDIT_KEY_UNSET)?;
+    let raw = call::static_call_raw(charter, cd.as_slice()).map_err(|_| ERR_IFRS_CONF_AUDIT_KEY_UNSET)?;
     if raw.len() < 40 {
         return Err(ERR_IFRS_CONF_AUDIT_KEY_UNSET);
     }
@@ -565,7 +565,7 @@ fn query_charter_audit_epoch(charter: &[u8; 20]) -> Result<(u64, [u8; 32]), i32>
 
 fn query_charter_audit_pk_for_epoch(charter: &[u8; 20], epoch: u64) -> Result<[u8; 32], i32> {
     let cd = CallEncoder::<64>::new(const { selector("getAuditPubKey(uint64)") }).push_u64(epoch);
-    let raw = call::call_raw(charter, cd.as_slice()).map_err(|_| ERR_IFRS_CONF_AUDIT_KEY_UNSET)?;
+    let raw = call::static_call_raw(charter, cd.as_slice()).map_err(|_| ERR_IFRS_CONF_AUDIT_KEY_UNSET)?;
     if raw.len() != 32 {
         return Err(ERR_IFRS_CONF_AUDIT_KEY_UNSET);
     }
@@ -582,7 +582,7 @@ fn query_charter_insider_pks(
     out_pks: &mut [[u8; 32]; MAX_IAS24_INSIDER_PKS],
 ) -> Result<usize, i32> {
     let cd = CallEncoder::<16>::new(const { selector("getIas24InsiderEdPubKeys()") });
-    let raw = call::call_raw(charter, cd.as_slice())?;
+    let raw = call::static_call_raw(charter, cd.as_slice())?;
     if raw.len() < 2 {
         return Ok(0);
     }
@@ -604,7 +604,7 @@ fn compute_batch_tag(batch_id: u64) -> [u8; 32] {
     pre[0..16].copy_from_slice(b"SLX_CONF_BTAG_1:");
     pre[16..36].copy_from_slice(&context::self_address());
     pre[36..44].copy_from_slice(&batch_id.to_be_bytes());
-    keccak256(&pre)
+    hps_sdk::crypto::keccak256_host(&pre)
 }
 
 fn handle_define_confidential_category(args: &CalldataReader) -> Result<(), i32> {
@@ -1354,7 +1354,7 @@ fn handle_flush_confidential_receivable_epoch(args: &CalldataReader) -> Result<(
         .push_bytes32(&category_id)
         .push_bytes32(&period_tag)
         .push_u64(public_rollup_total)
-        .push_bytes32(&keccak256(staged_ids_raw))
+        .push_bytes32(&hps_sdk::crypto::keccak256_host(staged_ids_raw))
         .finish();
     let (_registry, charter, acc, _caller) =
         require_accounting_ops_auth(&SEL_FLUSH_CONF_REC, &ah, &auth_obj)?;
@@ -1488,7 +1488,7 @@ fn handle_bill_confidential_category_epoch(args: &CalldataReader) -> Result<(), 
         .push_bytes32(&category_id)
         .push_bytes32(&period_tag)
         .push_u64(public_billed_total)
-        .push_bytes32(&keccak256(rec_ids_raw))
+        .push_bytes32(&hps_sdk::crypto::keccak256_host(rec_ids_raw))
         .finish();
     let (_registry, charter, acc, _caller) =
         require_accounting_ops_auth(&SEL_BILL_CONF_CAT, &ah, &auth_obj)?;
@@ -1615,7 +1615,7 @@ fn handle_sweep_confidential_category_cash(args: &CalldataReader) -> Result<(), 
         .push_bytes32(&category_id)
         .push_bytes32(&period_tag)
         .push_u64(total_sweep_amt)
-        .push_bytes32(&keccak256(note_ids_raw))
+        .push_bytes32(&hps_sdk::crypto::keccak256_host(note_ids_raw))
         .finish();
     let (_registry, charter, acc, _caller) =
         require_accounting_ops_auth(&SEL_SWEEP_CONF_CASH, &ah, &auth_obj)?;

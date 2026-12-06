@@ -168,7 +168,7 @@ fn handle_place_ask_order(args: &CalldataReader) -> Result<(), i32> {
 
     let otc_self = context::self_address();
     let bal_q = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(&seller_id);
-    let seller_bal = call::call_u64(&base_ledger, bal_q.as_slice())?;
+    let seller_bal = call::static_call_u64(&base_ledger, bal_q.as_slice())?;
     if seller_bal < base_qty {
         return Err(-35);
     }
@@ -176,7 +176,7 @@ fn handle_place_ask_order(args: &CalldataReader) -> Result<(), i32> {
     let alw_q = CallEncoder::<96>::new(const { selector("allowance(address,address)") })
         .push_address(&seller_id)
         .push_address(&otc_self);
-    let seller_alw = call::call_u64(&base_ledger, alw_q.as_slice())?;
+    let seller_alw = call::static_call_u64(&base_ledger, alw_q.as_slice())?;
     if seller_alw < base_qty {
         return Err(-36);
     }

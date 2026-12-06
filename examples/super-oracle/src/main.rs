@@ -418,7 +418,7 @@ fn append_scalar_history(fid: &[u8; 32], m: &mut FeedMeta, blk: u64, med: i64, s
 
 fn call_balance_of(ledger: &[u8; 20], holder: &[u8; 20]) -> u64 {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(ledger, cd.as_slice()).unwrap_or(0)
+    call::static_call_u64(ledger, cd.as_slice()).unwrap_or(0)
 }
 
 fn ensure_valid_caller() -> Result<[u8; 20], i32> {

@@ -624,7 +624,7 @@ fn call_dex_transfer(ledger: &[u8; 20], from: &[u8; 20], to: &[u8; 20], amt: u64
 
 fn call_balance_of(ledger: &[u8; 20], holder: &[u8; 20]) -> u64 {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(ledger, cd.as_slice()).unwrap_or(0)
+    call::static_call_u64(ledger, cd.as_slice()).unwrap_or(0)
 }
 
 fn ensure_initialized_and_valid_caller() -> Result<([u8; 20], [u8; 20]), i32> {

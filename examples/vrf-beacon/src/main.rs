@@ -11,7 +11,7 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
-use hps_sdk::keccak::keccak256;
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::vrf::{self, MAX_VRF_VALIDATORS};
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
@@ -618,14 +618,14 @@ fn handle_request_randomness(args: &CalldataReader) -> Result<(), i32> {
     id_pre[46..54].copy_from_slice(&now_block.to_be_bytes());
     id_pre[54..86].copy_from_slice(&user_seed);
     id_pre[86..94].copy_from_slice(&req_seq.to_be_bytes());
-    let req_id = keccak256(&id_pre);
+    let req_id = keccak256_host(&id_pre);
 
     let mut alpha_pre = [0u8; 20 + 32 + 32 + 32];
     alpha_pre[0..20].copy_from_slice(b"SLX_BEACON_ALPHA_V1:");
     alpha_pre[20..52].copy_from_slice(&req_id);
     alpha_pre[52..84].copy_from_slice(&cur_meta.set_hash);
     alpha_pre[84..116].copy_from_slice(&user_seed);
-    let alpha = keccak256(&alpha_pre);
+    let alpha = keccak256_host(&alpha_pre);
 
     let rmeta = RequestMeta {
         status: REQ_PENDING,
@@ -1223,7 +1223,7 @@ fn handle_request_threshold_decryption(args: &CalldataReader) -> Result<(), i32>
     let req_seq = storage::get_u64(KEY_DEC_REQ_COUNT).saturating_add(1);
     storage::set_u64(KEY_DEC_REQ_COUNT, req_seq);
 
-    let ct_hash = keccak256(ciphertexts);
+    let ct_hash = keccak256_host(ciphertexts);
     let mut id_pre = [0u8; 18 + 8 + 20 + 8 + 32 + 8];
     id_pre[0..18].copy_from_slice(b"SLX_HE_DEC_REQ_V1:");
     id_pre[18..26].copy_from_slice(&emeta.epoch_id.to_be_bytes());
@@ -1231,14 +1231,14 @@ fn handle_request_threshold_decryption(args: &CalldataReader) -> Result<(), i32>
     id_pre[46..54].copy_from_slice(&now_block.to_be_bytes());
     id_pre[54..86].copy_from_slice(&ct_hash);
     id_pre[86..94].copy_from_slice(&req_seq.to_be_bytes());
-    let dec_req_id = keccak256(&id_pre);
+    let dec_req_id = keccak256_host(&id_pre);
 
     let mut ctx_pre = [0u8; 18 + 32 + 32 + 32];
     ctx_pre[0..18].copy_from_slice(b"SLX_HE_DEC_CTX_V1:");
     ctx_pre[18..50].copy_from_slice(&dec_req_id);
     ctx_pre[50..82].copy_from_slice(&emeta.set_hash);
     ctx_pre[82..114].copy_from_slice(&ct_hash);
-    let dec_ctx = keccak256(&ctx_pre);
+    let dec_ctx = keccak256_host(&ctx_pre);
 
     let dmeta = DecRequestMeta {
         status: REQ_PENDING,

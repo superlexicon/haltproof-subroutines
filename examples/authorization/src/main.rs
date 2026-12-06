@@ -218,7 +218,7 @@ fn verify_target_pinned_to_charter(constitution: &[u8; 20], target_hps: &[u8; 20
         return Ok(());
     }
     let cd = CallEncoder::<16>::new(const { selector("associatedCharter()") });
-    if let Ok(raw) = call::call_raw(target_hps, cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(target_hps, cd.as_slice()) {
         if raw.len() < 32 || &raw[12..32] != constitution {
             return Err(ERR_CHARTER_MISMATCH);
         }
@@ -259,13 +259,13 @@ fn save_auction_book(book: &AuctionBook) -> Result<(), i32> {
 
 fn query_ledger_balance(ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(ledger, cd.as_slice())
+    call::static_call_u64(ledger, cd.as_slice())
 }
 
 fn query_pre_money_common_shares(constitution: &[u8; 20], fallback_ledger: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("convertedCommonTotals(address)") })
         .push_address(&[0u8; 20]);
-    if let Ok(raw) = call::call_raw(constitution, cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(constitution, cd.as_slice()) {
         if raw.len() >= 64 {
             let mut w_tot = [0u8; 8];
             w_tot.copy_from_slice(&raw[56..64]);
@@ -276,7 +276,7 @@ fn query_pre_money_common_shares(constitution: &[u8; 20], fallback_ledger: &[u8;
         }
     }
     let cd_sup = CallEncoder::<16>::new(const { selector("totalOutstanding()") });
-    call::call_u64(fallback_ledger, cd_sup.as_slice())
+    call::static_call_u64(fallback_ledger, cd_sup.as_slice())
 }
 
 fn current_ssa_template_hash() -> [u8; 32] {
@@ -441,7 +441,7 @@ fn verify_constitution_active_or_ratifying(
     action_hash: &[u8; 32],
 ) -> Result<(), i32> {
     let st_cd = CallEncoder::<16>::new(const { selector("state()") });
-    let Ok(st) = call::call_u64(constitution, st_cd.as_slice()) else {
+    let Ok(st) = call::static_call_u64(constitution, st_cd.as_slice()) else {
         // Minimal unit-test stub without `state()`
         return Ok(());
     };
@@ -450,7 +450,7 @@ fn verify_constitution_active_or_ratifying(
     }
     if st == CONSTITUTION_STATE_PENDING_RATIFICATION && target_hps == constitution {
         let h_cd = CallEncoder::<16>::new(const { selector("hashActivateCharter()") });
-        let Ok(raw_h) = call::call_raw(constitution, h_cd.as_slice()) else {
+        let Ok(raw_h) = call::static_call_raw(constitution, h_cd.as_slice()) else {
             return Err(ERR_CONSTITUTION_NOT_ACTIVE);
         };
         if raw_h.len() < 32 || &raw_h[..32] != action_hash {
@@ -459,7 +459,7 @@ fn verify_constitution_active_or_ratifying(
         let f_cd = CallEncoder::<96>::new(const { selector("getFunctionAuth(address,bytes4)") })
             .push_address(constitution)
             .push_bytes4(&const { selector("activateCharter(address)") });
-        let Ok(raw_pol) = call::call_raw(constitution, f_cd.as_slice()) else {
+        let Ok(raw_pol) = call::static_call_raw(constitution, f_cd.as_slice()) else {
             return Err(ERR_CONSTITUTION_NOT_ACTIVE);
         };
         if raw_pol.len() < 32 || &raw_pol[..32] != policy_id {
@@ -490,7 +490,7 @@ fn handle_init_from_constitution(args: &CalldataReader) -> Result<(), i32> {
         .push_address(&target_hps)
         .push_bytes32(&policy_id);
     let mut raw_spec = [0u8; MAX_ENCODED_POLICY_BYTES];
-    let n = call::call_abi_bytes_into(&constitution, q.as_slice(), &mut raw_spec)?;
+    let n = call::static_call_abi_bytes_into(&constitution, q.as_slice(), &mut raw_spec)?;
     let spec = PolicySpec::decode(&raw_spec[..n]).ok_or(ERR_POLICY_INVALID)?;
 
     setup_instance(
@@ -518,7 +518,7 @@ fn handle_init_transfer_auction(args: &CalldataReader) -> Result<(), i32> {
     require_valid_identity(&registry, &caller)?;
 
     let st_cd = CallEncoder::<16>::new(const { selector("state()") });
-    if let Ok(st) = call::call_u64(&constitution, st_cd.as_slice()) {
+    if let Ok(st) = call::static_call_u64(&constitution, st_cd.as_slice()) {
         if st != CONSTITUTION_STATE_ACTIVE {
             return Err(ERR_CONSTITUTION_NOT_ACTIVE);
         }
@@ -529,7 +529,7 @@ fn handle_init_transfer_auction(args: &CalldataReader) -> Result<(), i32> {
         .push_address(&target_hps)
         .push_bytes32(&POLICY_SHARE_TRANSFER_AUCTION);
     let mut raw_spec = [0u8; MAX_ENCODED_POLICY_BYTES];
-    let n = call::call_abi_bytes_into(&constitution, q.as_slice(), &mut raw_spec)?;
+    let n = call::static_call_abi_bytes_into(&constitution, q.as_slice(), &mut raw_spec)?;
     let spec = PolicySpec::decode(&raw_spec[..n]).ok_or(ERR_POLICY_INVALID)?;
 
     setup_instance(
@@ -559,7 +559,7 @@ fn handle_init_share_issuance(args: &CalldataReader) -> Result<(), i32> {
     require_valid_identity(&registry, &caller)?;
 
     let st_cd = CallEncoder::<16>::new(const { selector("state()") });
-    if let Ok(st) = call::call_u64(&constitution, st_cd.as_slice()) {
+    if let Ok(st) = call::static_call_u64(&constitution, st_cd.as_slice()) {
         if st != CONSTITUTION_STATE_ACTIVE {
             return Err(ERR_CONSTITUTION_NOT_ACTIVE);
         }
@@ -570,7 +570,7 @@ fn handle_init_share_issuance(args: &CalldataReader) -> Result<(), i32> {
     let q_iss = CallEncoder::<96>::new(const { selector("getPolicyRaw(address,bytes32)") })
         .push_address(&target_hps)
         .push_bytes32(&POLICY_SHARE_ISSUANCE_AUCTION);
-    let (spec, spec_len) = match call::call_abi_bytes_into(&constitution, q_iss.as_slice(), &mut raw_spec) {
+    let (spec, spec_len) = match call::static_call_abi_bytes_into(&constitution, q_iss.as_slice(), &mut raw_spec) {
         Ok(n) => {
             let s = PolicySpec::decode(&raw_spec[..n]).ok_or(ERR_POLICY_INVALID)?;
             (s, n)
@@ -581,7 +581,7 @@ fn handle_init_share_issuance(args: &CalldataReader) -> Result<(), i32> {
                 .push_address(&target_hps)
                 .push_bytes32(&POLICY_SHARE_TRANSFER_AUCTION);
             let (w0, w1, ov) = if let Ok(tn) =
-                call::call_abi_bytes_into(&constitution, q_tr.as_slice(), &mut raw_spec)
+                call::static_call_abi_bytes_into(&constitution, q_tr.as_slice(), &mut raw_spec)
             {
                 if let Some(ts) = PolicySpec::decode(&raw_spec[..tn]) {
                     (
@@ -671,7 +671,7 @@ fn init_multistep_issuance_inner(
     require_valid_identity(&registry, &caller)?;
 
     let st_cd = CallEncoder::<16>::new(const { selector("state()") });
-    if let Ok(st) = call::call_u64(&constitution, st_cd.as_slice()) {
+    if let Ok(st) = call::static_call_u64(&constitution, st_cd.as_slice()) {
         if st != CONSTITUTION_STATE_ACTIVE {
             return Err(ERR_CONSTITUTION_NOT_ACTIVE);
         }
@@ -720,7 +720,7 @@ fn init_multistep_issuance_inner(
     let q_iss = CallEncoder::<96>::new(const { selector("getPolicyRaw(address,bytes32)") })
         .push_address(&target_hps)
         .push_bytes32(&POLICY_SHARE_ISSUANCE_AUCTION);
-    let (spec, spec_len) = match call::call_abi_bytes_into(&constitution, q_iss.as_slice(), &mut raw_spec) {
+    let (spec, spec_len) = match call::static_call_abi_bytes_into(&constitution, q_iss.as_slice(), &mut raw_spec) {
         Ok(n) => {
             let s = PolicySpec::decode(&raw_spec[..n]).ok_or(ERR_POLICY_INVALID)?;
             (s, n)
@@ -900,7 +900,7 @@ fn query_dynamic_shareholder_power(
     }
     let cd = CallEncoder::<64>::new(const { selector("shareholderVotingPower(address)") })
         .push_address(voter);
-    let Ok(raw) = call::call_raw(constitution, cd.as_slice()) else {
+    let Ok(raw) = call::static_call_raw(constitution, cd.as_slice()) else {
         return None;
     };
     if raw.len() < 128 {
@@ -926,7 +926,7 @@ fn query_live_board_status(bound_con: &[u8; 20], candidate: &[u8; 20]) -> Option
         return None;
     }
     let cnt_cd = CallEncoder::<16>::new(const { selector("directorCount()") });
-    let Ok(dir_cnt) = call::call_u64(bound_con, cnt_cd.as_slice()) else {
+    let Ok(dir_cnt) = call::static_call_u64(bound_con, cnt_cd.as_slice()) else {
         return None;
     };
     if dir_cnt == 0 {
@@ -937,10 +937,10 @@ fn query_live_board_status(bound_con: &[u8; 20], candidate: &[u8; 20]) -> Option
     }
     let is_cd =
         CallEncoder::<64>::new(const { selector("isDirector(address)") }).push_address(candidate);
-    let is_dir = matches!(call::call_bool(bound_con, is_cd.as_slice()), Ok(true));
+    let is_dir = matches!(call::static_call_bool(bound_con, is_cd.as_slice()), Ok(true));
     let con_cd = CallEncoder::<64>::new(const { selector("hasDirectorConsented(address)") })
         .push_address(candidate);
-    let consented = match call::call_bool(bound_con, con_cd.as_slice()) {
+    let consented = match call::static_call_bool(bound_con, con_cd.as_slice()) {
         Ok(b) => b,
         Err(_) => true,
     };
@@ -1095,7 +1095,7 @@ fn resolve_stage_authorizer_weight(
             let has_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
                 .push_bytes32(role_id)
                 .push_address(caller);
-            if let Ok(true) = call::call_bool(bound_con, has_cd.as_slice()) {
+            if let Ok(true) = call::static_call_bool(bound_con, has_cd.as_slice()) {
                 if stage.roles[r].weight > best_weight {
                     best_weight = stage.roles[r].weight;
                 }
@@ -1117,7 +1117,7 @@ fn resolve_stage_authorizer_weight(
         while r < stage.role_count {
             let cnt_cd = CallEncoder::<64>::new(const { selector("roleMemberCount(bytes32)") })
                 .push_bytes32(&stage.roles[r].role_id);
-            let cnt = call::call_u64(bound_con, cnt_cd.as_slice()).unwrap_or(0);
+            let cnt = call::static_call_u64(bound_con, cnt_cd.as_slice()).unwrap_or(0);
             total_role_weight =
                 total_role_weight.saturating_add(cnt.saturating_mul(stage.roles[r].weight));
             r += 1;
@@ -1376,7 +1376,7 @@ fn query_existing_company_shareholder(
     if *bound_con != [0u8; 20] {
         let cd = CallEncoder::<64>::new(const { selector("convertedCommonTotals(address)") })
             .push_address(who);
-        if let Ok(raw) = call::call_raw(bound_con, cd.as_slice()) {
+        if let Ok(raw) = call::static_call_raw(bound_con, cd.as_slice()) {
             if raw.len() >= 64 {
                 let mut w = [0u8; 8];
                 w.copy_from_slice(&raw[24..32]);

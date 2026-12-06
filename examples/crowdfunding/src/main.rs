@@ -251,7 +251,7 @@ fn get_state() -> u8 {
 }
 
 fn call_addr(target: &[u8; 20], cd: &[u8]) -> Result<[u8; 20], i32> {
-    let raw = call::call_raw(target, cd)?;
+    let raw = call::static_call_raw(target, cd)?;
     if raw.len() < 32 {
         return Err(ERR_SUBCALL_FAILED);
     }
@@ -263,11 +263,11 @@ fn call_addr(target: &[u8; 20], cd: &[u8]) -> Result<[u8; 20], i32> {
 fn is_charter_officer_or_director(charter: &[u8; 20], identity: &[u8; 20]) -> bool {
     let is_dir_cd =
         CallEncoder::<64>::new(const { selector("isDirector(address)") }).push_address(identity);
-    if matches!(call::call_bool(charter, is_dir_cd.as_slice()), Ok(true)) {
+    if matches!(call::static_call_bool(charter, is_dir_cd.as_slice()), Ok(true)) {
         let cons_cd = CallEncoder::<64>::new(const { selector("hasDirectorConsented(address)") })
             .push_address(identity);
         // Accept consented directors (or stubs that don't implement `hasDirectorConsented`)
-        if !matches!(call::call_bool(charter, cons_cd.as_slice()), Ok(false)) {
+        if !matches!(call::static_call_bool(charter, cons_cd.as_slice()), Ok(false)) {
             return true;
         }
     }
@@ -282,7 +282,7 @@ fn is_charter_officer_or_director(charter: &[u8; 20], identity: &[u8; 20]) -> bo
         let r_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
             .push_bytes32(&role)
             .push_address(identity);
-        if matches!(call::call_bool(charter, r_cd.as_slice()), Ok(true)) {
+        if matches!(call::static_call_bool(charter, r_cd.as_slice()), Ok(true)) {
             return true;
         }
     }
@@ -497,7 +497,7 @@ fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
     let me = context::self_address();
     if escrow_id != [0u8; 20] {
         let own_cd = CallEncoder::<16>::new(const { selector("owner()") });
-        let already_ours = match call::call_raw(&escrow_id, own_cd.as_slice()) {
+        let already_ours = match call::static_call_raw(&escrow_id, own_cd.as_slice()) {
             Ok(raw) if raw.len() >= 32 && raw[12..32] == me => true,
             _ => false,
         };
@@ -609,8 +609,8 @@ fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
     };
     clean_title[..n_title].copy_from_slice(&title_bytes[..n_title]);
 
-    let skus_hash = keccak256(skus_bytes);
-    let tiers_hash = keccak256(tiers_bytes);
+    let skus_hash = hps_sdk::crypto::keccak256_host(skus_bytes);
+    let tiers_hash = hps_sdk::crypto::keccak256_host(tiers_bytes);
     let spec_hash = ActionHasher::<256>::new(&accounting_led, &ACTION_LAUNCH_CROWDFUNDING)
         .push_address(&charter)
         .push_u64(mode)
@@ -957,13 +957,13 @@ fn handle_pledge_onchain(args: &CalldataReader) -> Result<(), i32> {
     if bank_led != [0u8; 20] {
         let bank_scale = {
             let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
-            let d = call::call_u64(&bank_led, dec_cd.as_slice()).unwrap_or(0);
+            let d = call::static_call_u64(&bank_led, dec_cd.as_slice()).unwrap_or(0);
             if d == 0 || d > 9 { 1u64 } else { 10u64.pow(d as u32) }
         };
         if esc_id != [0u8; 20] {
             let bal_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })
                 .push_address(&esc_id);
-            let live_bal = call::call_u64(&bank_led, bal_cd.as_slice())? / bank_scale;
+            let live_bal = call::static_call_u64(&bank_led, bal_cd.as_slice())? / bank_scale;
             let req_bal = prev_esc.checked_add(expected_amt).ok_or(ERR_INVALID_PARAMS)?;
             if live_bal < req_bal {
                 return Err(ERR_ESCROW_SHORTFALL);
@@ -1261,7 +1261,7 @@ fn sweep_escrow_into_accounting_ledger() -> Result<(), i32> {
     if bank_led != [0u8; 20] && treas_id != [0u8; 20] && esc_id != [0u8; 20] {
         let bank_scale = {
             let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
-            let d = call::call_u64(&bank_led, dec_cd.as_slice()).unwrap_or(0);
+            let d = call::static_call_u64(&bank_led, dec_cd.as_slice()).unwrap_or(0);
             if d == 0 || d > 9 { 1u64 } else { 10u64.pow(d as u32) }
         };
         let scaled_esc_total = esc_total.checked_mul(bank_scale).ok_or(ERR_INVALID_PARAMS)?;
@@ -1439,7 +1439,7 @@ fn handle_issue_backer_voucher(args: &CalldataReader) -> Result<(), i32> {
     let mut pay_ref = [0u8; 32];
     pay_ref.copy_from_slice(&p[64..96]);
     if pay_ref == [0u8; 32] {
-        pay_ref = keccak256(&p[0..56]);
+        pay_ref = hps_sdk::crypto::keccak256_host(&p[0..56]);
     }
 
     let rv_hfs = storage::get_address(KEY_REWARD_VOUCHER).unwrap_or([0u8; 20]);

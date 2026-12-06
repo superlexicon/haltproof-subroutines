@@ -18,7 +18,7 @@
 #![cfg_attr(target_arch = "wasm32", no_main)]
 
 use hps_sdk::abi::CalldataReader;
-use hps_sdk::keccak::keccak256;
+use hps_sdk::crypto::keccak256_host;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, storage};
 
@@ -592,7 +592,7 @@ fn pick_uprising_enclave(
     seed_in[0..32].copy_from_slice(rid);
     seed_in[32..52].copy_from_slice(caller);
     seed_in[52..60].copy_from_slice(&context::block_number().to_be_bytes());
-    let h = keccak256(&seed_in);
+    let h = keccak256_host(&seed_in);
     let start_off = (h[0] as usize) % SECTOR_COUNT;
 
     // Candidate score for primary Citadel:
@@ -934,7 +934,7 @@ fn tactical_roll(rid: &[u8; 32], cycle: u32, blk: u64, salt_a: u8, salt_b: u8) -
     buf[36..44].copy_from_slice(&blk.to_be_bytes());
     buf[44] = salt_a;
     buf[45] = salt_b;
-    let h = keccak256(&buf);
+    let h = keccak256_host(&buf);
     u32::from_be_bytes([h[0], h[1], h[2], h[3]])
 }
 

@@ -255,7 +255,7 @@ fn query_oracle_cursor(target_oracle: &[u8; 20], feed_id: &[u8; 32], reporter: &
     let cd = CallEncoder::<96>::new(const { selector("getReporterCursor(bytes32,address)") })
         .push_bytes32(feed_id)
         .push_address(reporter);
-    let packed = call::call_u64(target_oracle, cd.as_slice()).unwrap_or(0);
+    let packed = call::static_call_u64(target_oracle, cd.as_slice()).unwrap_or(0);
     (packed >> 8, (packed & 0xFF) as u8)
 }
 

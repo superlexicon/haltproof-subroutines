@@ -549,11 +549,11 @@ fn compute_converted_common_totals(shareholder: &[u8; 20]) -> (u64, u64) {
         if *shareholder != [0u8; 20] {
             let bal_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })
                 .push_address(shareholder);
-            let bal = call::call_u64(&c.ledger, bal_cd.as_slice()).unwrap_or(0);
+            let bal = call::static_call_u64(&c.ledger, bal_cd.as_slice()).unwrap_or(0);
             holder_common = holder_common.saturating_add(c.converted_common_shares(bal));
         }
         let sup_cd = CallEncoder::<16>::new(const { selector("totalOutstanding()") });
-        let supply = call::call_u64(&c.ledger, sup_cd.as_slice()).unwrap_or(0);
+        let supply = call::static_call_u64(&c.ledger, sup_cd.as_slice()).unwrap_or(0);
         total_common = total_common.saturating_add(c.converted_common_shares(supply));
         i += 1;
     }
@@ -1500,7 +1500,7 @@ fn verify_subroutine_pinned_to_self(sub_hps: &[u8; 20]) -> Result<(), i32> {
         return Err(ERR_CHARTER_MISMATCH);
     }
     let cd = CallEncoder::<16>::new(const { selector("associatedCharter()") });
-    if let Ok(raw) = call::call_raw(sub_hps, cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(sub_hps, cd.as_slice()) {
         if raw.len() < 32 || &raw[12..32] != &context::self_address() {
             return Err(ERR_CHARTER_MISMATCH);
         }
@@ -2323,9 +2323,9 @@ fn handle_shareholder_voting_power(args: &CalldataReader) -> Result<(), i32> {
         let c = &classes[i];
         let bal_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })
             .push_address(&voter);
-        let bal = call::call_u64(&c.ledger, bal_cd.as_slice()).unwrap_or(0);
+        let bal = call::static_call_u64(&c.ledger, bal_cd.as_slice()).unwrap_or(0);
         let sup_cd = CallEncoder::<16>::new(const { selector("totalOutstanding()") });
-        let supply = call::call_u64(&c.ledger, sup_cd.as_slice()).unwrap_or(0);
+        let supply = call::static_call_u64(&c.ledger, sup_cd.as_slice()).unwrap_or(0);
 
         voter_power = voter_power.saturating_add(c.voting_power(bal));
         total_power = total_power.saturating_add(c.voting_power(supply));
@@ -2407,13 +2407,13 @@ fn handle_validate_capital_process_auth(args: &CalldataReader) -> Result<(), i32
     require_valid_authorization_hps(&registry, &auth_obj)?;
 
     let chr_cd = CallEncoder::<16>::new(const { selector("charter()") });
-    let raw_chr = call::call_raw(&auth_obj, chr_cd.as_slice())?;
+    let raw_chr = call::static_call_raw(&auth_obj, chr_cd.as_slice())?;
     if raw_chr.len() < 32 || raw_chr[12..32] != context::self_address() {
         return Err(-19);
     }
 
     let pol_cd = CallEncoder::<16>::new(const { selector("policyId()") });
-    let raw_pol = call::call_raw(&auth_obj, pol_cd.as_slice())?;
+    let raw_pol = call::static_call_raw(&auth_obj, pol_cd.as_slice())?;
     if raw_pol.len() < 32 {
         return Err(ERR_POLICY_INVALID);
     }
@@ -2424,12 +2424,12 @@ fn handle_validate_capital_process_auth(args: &CalldataReader) -> Result<(), i32
     }
 
     let failed_cd = CallEncoder::<16>::new(const { selector("hasFailedBidsStage()") });
-    if matches!(call::call_bool(&auth_obj, failed_cd.as_slice()), Ok(true)) {
+    if matches!(call::static_call_bool(&auth_obj, failed_cd.as_slice()), Ok(true)) {
         return Err(ERR_NO_BIDS_IN_STAGE);
     }
 
     let bids_cd = CallEncoder::<16>::new(const { selector("activeStep1BidCount()") });
-    if call::call_u64(&auth_obj, bids_cd.as_slice()).unwrap_or(0) == 0 {
+    if call::static_call_u64(&auth_obj, bids_cd.as_slice()).unwrap_or(0) == 0 {
         return Err(ERR_NO_BIDS_IN_STAGE);
     }
 
@@ -2438,7 +2438,7 @@ fn handle_validate_capital_process_auth(args: &CalldataReader) -> Result<(), i32
     // matches live company `convertedCommonTotals` (preventing concurrent/stale-snapshot double dilution)!
     if pid == POLICY_SHARE_ISSUANCE_AUCTION {
         let eq_cd = CallEncoder::<16>::new(const { selector("equityFinancingTerms()") });
-        if let Ok(eq_raw) = call::call_raw(&auth_obj, eq_cd.as_slice()) {
+        if let Ok(eq_raw) = call::static_call_raw(&auth_obj, eq_cd.as_slice()) {
             if eq_raw.len() >= 9 * 32 {
                 let mut w_flag = [0u8; 8];
                 let mut w_pre = [0u8; 8];
@@ -2466,7 +2466,7 @@ fn handle_validate_capital_process_auth(args: &CalldataReader) -> Result<(), i32
     }
 
     let ready_cd = CallEncoder::<16>::new(const { selector("isReadyToConsume()") });
-    if !matches!(call::call_bool(&auth_obj, ready_cd.as_slice()), Ok(true)) {
+    if !matches!(call::static_call_bool(&auth_obj, ready_cd.as_slice()), Ok(true)) {
         return Err(-62);
     }
 
@@ -2628,7 +2628,7 @@ fn handle_set_accounting_ledger(args: &CalldataReader) -> Result<(), i32> {
 
     // Sync `treasuryAccount()` directly to `accountingLedger.treasuryIdentity()` if exposed!
     let tr_cd = CallEncoder::<16>::new(const { selector("treasuryIdentity()") });
-    if let Ok(raw_tr) = call::call_raw(&accounting_ledger, tr_cd.as_slice()) {
+    if let Ok(raw_tr) = call::static_call_raw(&accounting_ledger, tr_cd.as_slice()) {
         if raw_tr.len() >= 32 {
             let mut tr = [0u8; 20];
             tr.copy_from_slice(&raw_tr[12..32]);
@@ -2929,7 +2929,7 @@ fn resolve_charter_board_or_fn_policy(sel: &[u8; 4]) -> Result<[u8; 32], i32> {
 fn compute_rotate_audit_epoch_hash(new_audit_pk: &[u8; 32], wraps_blob: &[u8]) -> [u8; 32] {
     ActionHasher::<160>::new(&context::self_address(), &ACTION_ROTATE_AUDIT_KEY)
         .push_bytes32(new_audit_pk)
-        .push_bytes32(&keccak256(wraps_blob))
+        .push_bytes32(&hps_sdk::crypto::keccak256_host(wraps_blob))
         .finish()
 }
 
@@ -2945,7 +2945,7 @@ fn compute_grant_auditor_key_hash(
         .push_bytes32(category_id)
         .push_bytes32(period_tag)
         .push_address(auditor_id)
-        .push_bytes32(&keccak256(envelope))
+        .push_bytes32(&hps_sdk::crypto::keccak256_host(envelope))
         .finish()
 }
 
@@ -3278,12 +3278,12 @@ fn handle_get_ias24_insider_ed_pubkeys(_args: &CalldataReader) -> Result<(), i32
     while c < sc_cnt {
         let led = &classes[c].ledger;
         let hc_cd = CallEncoder::<16>::new(const { selector("registeredHolderCount()") });
-        let h_cnt = call::call_u64(led, hc_cd.as_slice()).unwrap_or(0).min(64);
+        let h_cnt = call::static_call_u64(led, hc_cd.as_slice()).unwrap_or(0).min(64);
         let mut h = 0u64;
         while h < h_cnt {
             let ha_cd =
                 CallEncoder::<64>::new(const { selector("registeredHolderAt(uint64)") }).push_u64(h);
-            if let Ok(raw) = call::call_raw(led, ha_cd.as_slice()) {
+            if let Ok(raw) = call::static_call_raw(led, ha_cd.as_slice()) {
                 if raw.len() >= 32 {
                     let mut holder = [0u8; 20];
                     holder.copy_from_slice(&raw[12..32]);
@@ -3305,7 +3305,7 @@ fn handle_get_ias24_insider_ed_pubkeys(_args: &CalldataReader) -> Result<(), i32
     while idx < count {
         let off = 2 + idx * 52;
         out[off..off + 20].copy_from_slice(&insiders[idx]);
-        if let Ok(raw) = call::call_raw(&insiders[idx], ed_cd.as_slice()) {
+        if let Ok(raw) = call::static_call_raw(&insiders[idx], ed_cd.as_slice()) {
             if raw.len() == 32 {
                 out[off + 20..off + 52].copy_from_slice(raw);
             }
@@ -3589,21 +3589,21 @@ fn enumerate_all_company_members(out: &mut [[u8; 20]; MAX_SUBGROUP_MEMBERS]) -> 
         let led = &classes[c].ledger;
         if has_deployed_wasm_at(led) {
             let hc_cd = CallEncoder::<16>::new(const { selector("registeredHolderCount()") });
-            let h_cnt = call::call_u64(led, hc_cd.as_slice()).unwrap_or(0).min(64);
+            let h_cnt = call::static_call_u64(led, hc_cd.as_slice()).unwrap_or(0).min(64);
             let mut h = 0u64;
             while h < h_cnt {
                 let ha_cd = CallEncoder::<64>::new(const {
                     selector("registeredHolderAt(uint64)")
                 })
                 .push_u64(h);
-                if let Ok(raw) = call::call_raw(led, ha_cd.as_slice()) {
+                if let Ok(raw) = call::static_call_raw(led, ha_cd.as_slice()) {
                     if raw.len() >= 32 {
                         let mut holder = [0u8; 20];
                         holder.copy_from_slice(&raw[12..32]);
                         let bal_cd =
                             CallEncoder::<64>::new(const { selector("balanceOf(address)") })
                                 .push_address(&holder);
-                        if call::call_u64(led, bal_cd.as_slice()).unwrap_or(0) > 0 {
+                        if call::static_call_u64(led, bal_cd.as_slice()).unwrap_or(0) > 0 {
                             push_uniq(out, &mut count, &holder);
                         }
                     }
@@ -3697,7 +3697,7 @@ fn is_company_social_member_internal(registry: &[u8; 20], account: &[u8; 20]) ->
     while c < sc_cnt {
         let bal_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })
             .push_address(account);
-        if call::call_u64(&classes[c].ledger, bal_cd.as_slice()).unwrap_or(0) > 0 {
+        if call::static_call_u64(&classes[c].ledger, bal_cd.as_slice()).unwrap_or(0) > 0 {
             return true;
         }
         c += 1;
@@ -3744,11 +3744,11 @@ fn identity_authorizes_actor(identity_hps: &[u8; 20], actor: &[u8; 20]) -> bool 
     }
     let auth_cd =
         CallEncoder::<64>::new(const { selector("isAuthorized(address)") }).push_address(actor);
-    if let Ok(true) = call::call_bool(identity_hps, auth_cd.as_slice()) {
+    if let Ok(true) = call::static_call_bool(identity_hps, auth_cd.as_slice()) {
         return true;
     }
     let own_cd = CallEncoder::<16>::new(const { selector("owner()") });
-    if let Ok(raw) = call::call_raw(identity_hps, own_cd.as_slice()) {
+    if let Ok(raw) = call::static_call_raw(identity_hps, own_cd.as_slice()) {
         if raw.len() >= 32 && raw[0..12] == [0u8; 12] && &raw[12..32] == actor {
             return true;
         }
@@ -3821,7 +3821,7 @@ fn configure_entity_and_social_internal(
 
     auto_provision_company_social_group();
 
-    let name_hash = keccak256(legal_name);
+    let name_hash = hps_sdk::crypto::keccak256_host(legal_name);
     let is_sov = storage::get_u64(KEY_SOVEREIGN_SEALED) == 1;
     events::emit(
         &[ENTITY_CONFIGURED, addr_topic(&me), name_hash],

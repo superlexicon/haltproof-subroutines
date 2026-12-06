@@ -479,7 +479,7 @@ fn call_dex_transfer(
 
 fn call_balance_of(ledger: &[u8; 20], holder: &[u8; 20]) -> Result<u64, i32> {
     let cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(holder);
-    call::call_u64(ledger, cd.as_slice())
+    call::static_call_u64(ledger, cd.as_slice())
 }
 
 fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
@@ -733,7 +733,7 @@ fn handle_register_event(args: &CalldataReader) -> Result<(), i32> {
         i += 1;
     }
 
-    let genesis_ev = keccak256(b"GENESIS_ORACLE_CONSENSUS");
+    let genesis_ev = const { keccak256(b"GENESIS_ORACLE_CONSENSUS") };
     i = 0;
     while i < rep_n {
         let mut acct = load_reporter_acct(&reps[i]);
