@@ -1,14 +1,22 @@
-//! Post-Quantum E2EE Due Diligence Data Room Vault (`diligence-vault`).
+//! Post-Quantum E2EE Personal & Corporate File, Archive & Due Diligence Vault (`diligence-vault` v3).
 //!
-//! Replaces static shared `PBKDF2` access codes on presentation/diligence decks with
-//! non-transferable, per-`Identity` post-quantum (`ML-KEM-1024 + X25519` / `secp256k1`) grants:
-//!  1. **Encrypted Request Inbox:** Any deployed `Identity` contract calls `requestAccess(bytes)`
-//!     with its contact/request JSON E2EE-encrypted to `inboxPub` (`ML-KEM-1024 + X25519`), so
-//!     on-chain observers never see investor names, firms, or emails in plaintext.
-//!  2. **1-Click Per-User Grant & Instant Revocation:** Admins call `grantAccess(viewer, sealedCek, expiresAtUnix)`
-//!     wrapping the random 256-bit `AES-256-GCM` deck `CEK` strictly to `viewer`'s `Identity` public key.
-//!     `revokeAccess(viewer)` / `rejectRequest(viewer)` immediately wipes `sealedCek` on-chain.
-//!  3. **One-Time Self-Wiping Admin Bootstrap:** Supports `claimBootstrapAdmin(sig65, newAdminSeal)`
+//! Supports both Natural-Person Personal Vaults (`initialize` / `initializePersonal`) and
+//! Body-Corporate Data Rooms governed by a `CorporateCharter` (`initializeWithCharter` / `initializeCorporate`),
+//! with ZERO file or archive bytes ever stored on-chain or transmitted over the consensus radio:
+//!  1. **Root Deck (`itemId = 0`) + Multi-Item Encrypted File/Archive Catalog (`itemId >= 1`):**
+//!     Each published `.slxvault` file or multi-file ZIP archive anchors only its 32-byte
+//!     `ciphertextMerkleRoot`, `16 KiB` chunk layout (`chunkSize`, `chunkCount`, `totalPlainBytes`),
+//!     optional off-chain URI hint, and a 60-byte `adminWrappedItemCek` on-chain.
+//!  2. **Encrypted Request Inbox:** Any deployed `Identity` contract calls `requestAccess(bytes)`
+//!     or `requestItemAccess(itemId, bytes)` with contact/request JSON E2EE-encrypted to `inboxPub`
+//!     (`ML-KEM-1024 + X25519`), so observers never see requester names, emails, or notes in plaintext.
+//!  3. **1-Click Per-User Grant, Expiry & Instant Revocation:** Admins call `grantAccess` or
+//!     `grantItemAccess(itemId, viewer, sealedItemCek, expiresAtUnix)` wrapping that specific item's
+//!     independent 256-bit `AES-256-GCM` `itemCek` strictly to `viewer`'s `Identity` public key.
+//!     `revokeItemAccess` / `rejectItemRequest` immediately wipes `sealedItemCek` on-chain, and
+//!     `canReadItem(itemId, viewer, nowUnix)` provides an `O(1)` authorization gate for future
+//!     Dual-Radio (`Radio 2`) off-consensus chunk seeders.
+//!  4. **One-Time Self-Wiping Admin Bootstrap:** Supports `claimBootstrapAdmin(sig65, newAdminSeal)`
 //!     bound to `(self_address, caller_identity, keccak256(newAdminSeal))`, permanently wiping
 //!     the bootstrap ciphertext from storage on first claim.
 
@@ -33,15 +41,36 @@ const MAX_INBOX_PUB_LEN: usize = 1728;
 const MAX_SEAL_LEN: usize = 2048;
 const MAX_REQ_CT_LEN: usize = 2304;
 const MAX_BOOT_CT_LEN: usize = 256;
+const MAX_VAULT_TITLE_LEN: usize = 128;
+const MAX_ITEM_TITLE_LEN: usize = 128;
+const MAX_ITEM_KIND_LEN: usize = 64;
+const MAX_ITEM_URI_LEN: usize = 256;
+const MAX_ADMIN_WRAP_LEN: usize = 96;
 const MAX_LIST_LIMIT: u64 = 16;
+const MAX_ITEMS_LIMIT: u64 = 8;
 
-const META_OUT_CAP: usize =
-    84 + MAX_INBOX_PUB_LEN + MAX_SEAL_LEN + MAX_SEAL_LEN + MAX_BOOT_CT_LEN;
+const META_OUT_CAP: usize = 114
+    + MAX_INBOX_PUB_LEN
+    + MAX_SEAL_LEN
+    + MAX_SEAL_LEN
+    + MAX_BOOT_CT_LEN
+    + MAX_VAULT_TITLE_LEN;
 const LIST_ITEM_MAX: usize = 55 + MAX_REQ_CT_LEN;
 const LIST_OUT_CAP: usize = 16 + (MAX_LIST_LIMIT as usize) * LIST_ITEM_MAX;
 
+const ITEM_WIRE_FIXED_LEN: usize = 156;
+const ITEM_WIRE_MAX_LEN: usize = ITEM_WIRE_FIXED_LEN
+    + MAX_ITEM_TITLE_LEN
+    + MAX_ITEM_KIND_LEN
+    + MAX_ITEM_URI_LEN
+    + MAX_ADMIN_WRAP_LEN
+    + MAX_SEAL_LEN;
+const ITEMS_OUT_CAP: usize = 16 + (MAX_ITEMS_LIMIT as usize) * ITEM_WIRE_MAX_LEN;
+
 const KEY_INIT: &[u8] = b"dv:init";
 const KEY_SOVEREIGN_CHARTER: &[u8] = b"dv:sov_chr";
+const KEY_OWNER_IDENTITY: &[u8] = b"dv:owner_id";
+const KEY_VAULT_TITLE: &[u8] = b"dv:title";
 const KEY_CEK_EPOCH: &[u8] = b"dv:epoch";
 const KEY_INBOX_PUB: &[u8] = b"dv:inbox_pub";
 const KEY_ADMIN_LIST: &[u8] = b"dv:admins";
@@ -49,6 +78,7 @@ const KEY_BOOT_VERIFIER: &[u8] = b"dv:boot_ver";
 const KEY_BOOT_CT: &[u8] = b"dv:boot_ct";
 const KEY_BOOT_CLAIMED: &[u8] = b"dv:boot_done";
 const KEY_REQ_TOTAL: &[u8] = b"dv:req_total";
+const KEY_ITEM_COUNT: &[u8] = b"dv:item_cnt";
 
 const EV_INITIALIZED: [u8; 32] = event_topic("DiligenceVaultInitialized(address,uint64)");
 const EV_ADMIN_ADDED: [u8; 32] = event_topic("DiligenceAdminAdded(address,address)");
@@ -57,19 +87,44 @@ const EV_ACCESS_REQUESTED: [u8; 32] = event_topic("DiligenceAccessRequested(addr
 const EV_ACCESS_GRANTED: [u8; 32] =
     event_topic("DiligenceAccessGranted(address,address,uint64,uint64)");
 const EV_ACCESS_REVOKED: [u8; 32] = event_topic("DiligenceAccessRevoked(address,address,uint64)");
+const EV_ITEM_PUBLISHED: [u8; 32] =
+    event_topic("VaultItemPublished(uint64,address,bytes32,uint64,uint64)");
+const EV_ITEM_UPDATED: [u8; 32] =
+    event_topic("VaultItemUpdated(uint64,address,bytes32,uint64,bool)");
+const EV_ITEM_ACCESS_REQUESTED: [u8; 32] =
+    event_topic("VaultItemAccessRequested(uint64,address,uint64,uint64)");
+const EV_ITEM_ACCESS_GRANTED: [u8; 32] =
+    event_topic("VaultItemAccessGranted(uint64,address,address,uint64,uint64)");
+const EV_ITEM_ACCESS_REVOKED: [u8; 32] =
+    event_topic("VaultItemAccessRevoked(uint64,address,address,uint64)");
 
 hps_entry! {
     "initialize(address,bytes,bytes,address,bytes)"            => handle_initialize,
     "initializeWithCharter(address,bytes,address,bytes)"       => handle_initialize_with_charter,
+    "initializePersonal(address,string,bytes,bytes)"           => handle_initialize_personal,
+    "initializeCorporate(address,address,string,bytes,bytes)"  => handle_initialize_corporate,
     "claimBootstrapAdmin(bytes,bytes)"                         => handle_claim_bootstrap_admin,
     "sealKeysForCharterAdmin(address,bytes)"                   => handle_seal_keys_for_charter_admin,
     "addAdmin(address,bytes)"                                  => handle_add_admin,
     "removeAdmin(address)"                                     => handle_remove_admin,
+    "setVaultTitle(string)"                                    => handle_set_vault_title,
+    "vaultTitle()"                                             => handle_vault_title,
     "requestAccess(bytes)"                                     => handle_request_access,
     "grantAccess(address,bytes,uint64)"                        => handle_grant_access,
     "revokeAccess(address)"                                    => handle_revoke_access,
     "rejectRequest(address)"                                   => handle_reject_request,
     "rotateVaultConfig(uint64,bytes,address,bytes)"            => handle_rotate_vault_config,
+    "publishItem(string,string,uint64,uint64,uint64,bytes32,string,bytes)" => handle_publish_item,
+    "updateItem(uint64,string,string,uint64,uint64,uint64,bytes32,string,bytes,bool)" => handle_update_item,
+    "requestItemAccess(uint64,bytes)"                          => handle_request_item_access,
+    "grantItemAccess(uint64,address,bytes,uint64)"             => handle_grant_item_access,
+    "revokeItemAccess(uint64,address)"                         => handle_revoke_item_access,
+    "rejectItemRequest(uint64,address)"                        => handle_reject_item_request,
+    "itemCount()"                                              => handle_item_count,
+    "getItem(uint64,address)"                                  => handle_get_item,
+    "listItems(uint64,uint64,address)"                         => handle_list_items,
+    "listItemRequests(uint64,uint64,uint64)"                   => handle_list_item_requests,
+    "canReadItem(uint64,address,uint64)"                       => handle_can_read_item,
     "sovereignCharter()"                                       => handle_sovereign_charter,
     "getVaultMeta(address)"                                    => handle_get_vault_meta,
     "listRequests(uint64,uint64)"                              => handle_list_requests,
@@ -709,7 +764,823 @@ fn handle_get_vault_meta(args: &CalldataReader) -> Result<(), i32> {
     out[pos..pos + 20].copy_from_slice(&sov_chr);
     pos += 20;
 
+    // v3 trailing metadata (backward-compatible with v1/v2 `decodeDiligenceVaultMetaHex`):
+    // `[itemCount (u64 BE)][ownerIdentity (20B)][titleLen (u16 BE)][titleBytes]`
+    let item_cnt = storage::get_u64(KEY_ITEM_COUNT);
+    out[pos..pos + 8].copy_from_slice(&item_cnt.to_be_bytes());
+    pos += 8;
+
+    let owner_id = storage::get_address(KEY_OWNER_IDENTITY).unwrap_or_else(|| {
+        if sov_chr == [0u8; 20] && admin_cnt > 0 {
+            admins[0]
+        } else {
+            [0u8; 20]
+        }
+    });
+    out[pos..pos + 20].copy_from_slice(&owner_id);
+    pos += 20;
+
+    let mut title_buf = [0u8; MAX_VAULT_TITLE_LEN];
+    let title_len = storage::get_into(KEY_VAULT_TITLE, &mut title_buf)
+        .unwrap_or(0)
+        .min(MAX_VAULT_TITLE_LEN);
+    out[pos..pos + 2].copy_from_slice(&(title_len as u16).to_be_bytes());
+    pos += 2;
+    out[pos..pos + title_len].copy_from_slice(&title_buf[..title_len]);
+    pos += title_len;
+
     ret::write(&out[..pos]);
+    Ok(())
+}
+
+// ============================================================================
+// Multi-Item Personal & Corporate Encrypted File / Archive Catalog (v3)
+// ============================================================================
+
+fn u64_topic(val: u64) -> [u8; 32] {
+    let mut t = [0u8; 32];
+    t[24..32].copy_from_slice(&val.to_be_bytes());
+    t
+}
+
+fn item_hdr_key(item_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new().push(b"dv:ihdr:").push_u64_be(item_id)
+}
+
+fn item_title_key(item_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new().push(b"dv:itit:").push_u64_be(item_id)
+}
+
+fn item_kind_key(item_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new().push(b"dv:iknd:").push_u64_be(item_id)
+}
+
+fn item_uri_key(item_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new().push(b"dv:iuri:").push_u64_be(item_id)
+}
+
+fn item_awrap_key(item_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new().push(b"dv:iawr:").push_u64_be(item_id)
+}
+
+fn item_req_total_key(item_id: u64) -> KeyBuilder<24> {
+    KeyBuilder::<24>::new().push(b"dv:irtot:").push_u64_be(item_id)
+}
+
+fn item_req_idx_plus1_key(item_id: u64, addr: &[u8; 20]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new()
+        .push(b"dv:iridx:")
+        .push_u64_be(item_id)
+        .push(addr)
+}
+
+fn item_req_addr_by_idx_key(item_id: u64, idx: u64) -> KeyBuilder<32> {
+    KeyBuilder::<32>::new()
+        .push(b"dv:iradr:")
+        .push_u64_be(item_id)
+        .push_u64_be(idx)
+}
+
+fn item_user_state_key(item_id: u64, addr: &[u8; 20]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new()
+        .push(b"dv:iust:")
+        .push_u64_be(item_id)
+        .push(addr)
+}
+
+fn item_user_req_meta_key(item_id: u64, addr: &[u8; 20]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new()
+        .push(b"dv:irmt:")
+        .push_u64_be(item_id)
+        .push(addr)
+}
+
+fn item_user_grant_seal_key(item_id: u64, addr: &[u8; 20]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new()
+        .push(b"dv:igsl:")
+        .push_u64_be(item_id)
+        .push(addr)
+}
+
+#[derive(Clone, Copy)]
+struct ItemHeader {
+    item_epoch: u64,
+    active: u8,
+    total_plain_bytes: u64,
+    chunk_size: u32,
+    chunk_count: u64,
+    created_block: u64,
+    updated_block: u64,
+    merkle_root: [u8; 32],
+    publisher: [u8; 20],
+}
+
+impl ItemHeader {
+    const LEN: usize = 97;
+
+    fn encode(&self) -> [u8; Self::LEN] {
+        let mut b = [0u8; Self::LEN];
+        b[0..8].copy_from_slice(&self.item_epoch.to_be_bytes());
+        b[8] = self.active;
+        b[9..17].copy_from_slice(&self.total_plain_bytes.to_be_bytes());
+        b[17..21].copy_from_slice(&self.chunk_size.to_be_bytes());
+        b[21..29].copy_from_slice(&self.chunk_count.to_be_bytes());
+        b[29..37].copy_from_slice(&self.created_block.to_be_bytes());
+        b[37..45].copy_from_slice(&self.updated_block.to_be_bytes());
+        b[45..77].copy_from_slice(&self.merkle_root);
+        b[77..97].copy_from_slice(&self.publisher);
+        b
+    }
+
+    fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < Self::LEN {
+            return None;
+        }
+        let rd_u64 = |off: usize| -> u64 {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&raw[off..off + 8]);
+            u64::from_be_bytes(a)
+        };
+        let mut cs = [0u8; 4];
+        cs.copy_from_slice(&raw[17..21]);
+        let mut mr = [0u8; 32];
+        mr.copy_from_slice(&raw[45..77]);
+        let mut pub_addr = [0u8; 20];
+        pub_addr.copy_from_slice(&raw[77..97]);
+        Some(Self {
+            item_epoch: rd_u64(0),
+            active: raw[8],
+            total_plain_bytes: rd_u64(9),
+            chunk_size: u32::from_be_bytes(cs),
+            chunk_count: rd_u64(21),
+            created_block: rd_u64(29),
+            updated_block: rd_u64(37),
+            merkle_root: mr,
+            publisher: pub_addr,
+        })
+    }
+}
+
+fn load_item_header(item_id: u64) -> Option<ItemHeader> {
+    if item_id == 0 || item_id > storage::get_u64(KEY_ITEM_COUNT) {
+        return None;
+    }
+    let hk = item_hdr_key(item_id);
+    let mut buf = [0u8; ItemHeader::LEN];
+    let n = storage::get_into(hk.as_slice(), &mut buf)?;
+    ItemHeader::decode(&buf[..n.min(ItemHeader::LEN)])
+}
+
+fn save_item_header(item_id: u64, hdr: &ItemHeader) {
+    let hk = item_hdr_key(item_id);
+    storage::set(hk.as_slice(), &hdr.encode());
+}
+
+fn load_item_user_state(item_id: u64, addr: &[u8; 20]) -> UserState {
+    let k = item_user_state_key(item_id, addr);
+    let mut buf = [0u8; 33];
+    let n = storage::get_into(k.as_slice(), &mut buf).unwrap_or(0);
+    UserState::decode(&buf[..n.min(33)])
+}
+
+fn save_item_user_state(item_id: u64, addr: &[u8; 20], st: &UserState) {
+    let k = item_user_state_key(item_id, addr);
+    storage::set(k.as_slice(), &st.encode());
+}
+
+fn ensure_indexed_item_requester(item_id: u64, addr: &[u8; 20]) -> u64 {
+    let ik = item_req_idx_plus1_key(item_id, addr);
+    let existing = storage::get_u64(ik.as_slice());
+    if existing > 0 {
+        return existing - 1;
+    }
+    let tk = item_req_total_key(item_id);
+    let idx = storage::get_u64(tk.as_slice());
+    storage::set_u64(tk.as_slice(), idx + 1);
+    storage::set_u64(ik.as_slice(), idx + 1);
+    let ak = item_req_addr_by_idx_key(item_id, idx);
+    storage::set(ak.as_slice(), addr);
+    idx
+}
+
+fn handle_initialize_personal(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 1 {
+        return Err(-13);
+    }
+    let owner_id = args.address(0).ok_or(-1)?;
+    let title = args.dynamic_bytes(1).ok_or(-1)?;
+    let admin_seal = args.dynamic_bytes(2).ok_or(-1)?;
+    let inbox_pub = args.dynamic_bytes(3).ok_or(-1)?;
+
+    require_deployed_identity(&owner_id)?;
+    if title.len() > MAX_VAULT_TITLE_LEN {
+        return Err(-18);
+    }
+    if inbox_pub.len() < 64 || inbox_pub.len() > MAX_INBOX_PUB_LEN {
+        return Err(-16);
+    }
+
+    storage::set_u64(KEY_INIT, 1);
+    storage::set_u64(KEY_CEK_EPOCH, 1);
+    storage::set_u64(KEY_BOOT_CLAIMED, 1);
+    storage::set_address(KEY_OWNER_IDENTITY, &owner_id);
+    if !title.is_empty() {
+        storage::set(KEY_VAULT_TITLE, title);
+    }
+    storage::set(KEY_INBOX_PUB, inbox_pub);
+    upsert_admin_entry(&owner_id, admin_seal)?;
+
+    events::emit(
+        &[EV_INITIALIZED, addr_topic(&owner_id)],
+        &1u64.to_be_bytes(),
+    );
+    ret::write_u64_word(1);
+    Ok(())
+}
+
+fn handle_initialize_corporate(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 1 {
+        return Err(-13);
+    }
+    let sov_charter = args.address(0).ok_or(-1)?;
+    let officer_admin = args.address(1).ok_or(-1)?;
+    let title = args.dynamic_bytes(2).ok_or(-1)?;
+    let officer_seal = args.dynamic_bytes(3).ok_or(-1)?;
+    let inbox_pub = args.dynamic_bytes(4).ok_or(-1)?;
+
+    require_deployed_identity(&sov_charter)?;
+    require_deployed_identity(&officer_admin)?;
+    if title.len() > MAX_VAULT_TITLE_LEN {
+        return Err(-18);
+    }
+    if officer_seal.is_empty() || officer_seal.len() > MAX_SEAL_LEN {
+        return Err(-14);
+    }
+    if inbox_pub.len() < 64 || inbox_pub.len() > MAX_INBOX_PUB_LEN {
+        return Err(-16);
+    }
+
+    storage::set_address(KEY_SOVEREIGN_CHARTER, &sov_charter);
+    if !is_charter_associated_admin(&officer_admin) {
+        return Err(-26);
+    }
+
+    storage::set_u64(KEY_INIT, 1);
+    storage::set_u64(KEY_CEK_EPOCH, 1);
+    storage::set_u64(KEY_BOOT_CLAIMED, 1);
+    if !title.is_empty() {
+        storage::set(KEY_VAULT_TITLE, title);
+    }
+    storage::set(KEY_INBOX_PUB, inbox_pub);
+    let sk = admin_seal_key(&officer_admin);
+    storage::set(sk.as_slice(), officer_seal);
+
+    events::emit(
+        &[EV_INITIALIZED, addr_topic(&sov_charter)],
+        &1u64.to_be_bytes(),
+    );
+    ret::write_u64_word(1);
+    Ok(())
+}
+
+fn handle_set_vault_title(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = require_admin_caller()?;
+    let title = args.dynamic_bytes(0).ok_or(-1)?;
+    if title.len() > MAX_VAULT_TITLE_LEN {
+        return Err(-18);
+    }
+    storage::set(KEY_VAULT_TITLE, title);
+    ret::write_u64_word(1);
+    Ok(())
+}
+
+fn handle_vault_title(_args: &CalldataReader) -> Result<(), i32> {
+    let mut buf = [0u8; MAX_VAULT_TITLE_LEN];
+    let n = storage::get_into(KEY_VAULT_TITLE, &mut buf)
+        .unwrap_or(0)
+        .min(MAX_VAULT_TITLE_LEN);
+    ret::write_abi_bytes(&buf[..n]);
+    Ok(())
+}
+
+fn handle_publish_item(args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_admin_caller()?;
+    let title = args.dynamic_bytes(0).ok_or(-1)?;
+    let kind = args.dynamic_bytes(1).ok_or(-1)?;
+    let total_plain_bytes = args.u64(2).ok_or(-1)?;
+    let chunk_size_u64 = args.u64(3).ok_or(-1)?;
+    let chunk_count = args.u64(4).ok_or(-1)?;
+    let merkle_root = args.bytes32(5).ok_or(-1)?;
+    let external_uri = args.dynamic_bytes(6).ok_or(-1)?;
+    let admin_wrap = args.dynamic_bytes(7).ok_or(-1)?;
+
+    if title.is_empty() || title.len() > MAX_ITEM_TITLE_LEN {
+        return Err(-50);
+    }
+    if kind.is_empty() || kind.len() > MAX_ITEM_KIND_LEN {
+        return Err(-51);
+    }
+    if chunk_size_u64 == 0 || chunk_size_u64 > (u32::MAX as u64) || chunk_count == 0 {
+        return Err(-52);
+    }
+    if merkle_root == [0u8; 32] {
+        return Err(-53);
+    }
+    if external_uri.len() > MAX_ITEM_URI_LEN {
+        return Err(-54);
+    }
+    if admin_wrap.len() < 28 || admin_wrap.len() > MAX_ADMIN_WRAP_LEN {
+        return Err(-55);
+    }
+
+    let item_id = storage::get_u64(KEY_ITEM_COUNT).checked_add(1).ok_or(-56)?;
+    storage::set_u64(KEY_ITEM_COUNT, item_id);
+
+    let blk = context::block_number();
+    let hdr = ItemHeader {
+        item_epoch: 1,
+        active: 1,
+        total_plain_bytes,
+        chunk_size: chunk_size_u64 as u32,
+        chunk_count,
+        created_block: blk,
+        updated_block: blk,
+        merkle_root,
+        publisher: caller,
+    };
+    save_item_header(item_id, &hdr);
+    storage::set(item_title_key(item_id).as_slice(), title);
+    storage::set(item_kind_key(item_id).as_slice(), kind);
+    if !external_uri.is_empty() {
+        storage::set(item_uri_key(item_id).as_slice(), external_uri);
+    }
+    storage::set(item_awrap_key(item_id).as_slice(), admin_wrap);
+
+    let mut ev_data = [0u8; 16];
+    ev_data[0..8].copy_from_slice(&total_plain_bytes.to_be_bytes());
+    ev_data[8..16].copy_from_slice(&chunk_count.to_be_bytes());
+    events::emit(
+        &[
+            EV_ITEM_PUBLISHED,
+            u64_topic(item_id),
+            addr_topic(&caller),
+            merkle_root,
+        ],
+        &ev_data,
+    );
+    ret::write_u64_word(item_id);
+    Ok(())
+}
+
+fn handle_update_item(args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_admin_caller()?;
+    let item_id = args.u64(0).ok_or(-1)?;
+    let title = args.dynamic_bytes(1).ok_or(-1)?;
+    let kind = args.dynamic_bytes(2).ok_or(-1)?;
+    let total_plain_bytes = args.u64(3).ok_or(-1)?;
+    let chunk_size_u64 = args.u64(4).ok_or(-1)?;
+    let chunk_count = args.u64(5).ok_or(-1)?;
+    let merkle_root = args.bytes32(6).ok_or(-1)?;
+    let external_uri = args.dynamic_bytes(7).ok_or(-1)?;
+    let admin_wrap = args.dynamic_bytes(8).ok_or(-1)?;
+    let active = args.bool(9).ok_or(-1)?;
+
+    let mut hdr = load_item_header(item_id).ok_or(-57)?;
+    if title.is_empty() || title.len() > MAX_ITEM_TITLE_LEN {
+        return Err(-50);
+    }
+    if kind.is_empty() || kind.len() > MAX_ITEM_KIND_LEN {
+        return Err(-51);
+    }
+    if chunk_size_u64 == 0 || chunk_size_u64 > (u32::MAX as u64) || chunk_count == 0 {
+        return Err(-52);
+    }
+    if merkle_root == [0u8; 32] {
+        return Err(-53);
+    }
+    if external_uri.len() > MAX_ITEM_URI_LEN {
+        return Err(-54);
+    }
+    if admin_wrap.len() < 28 || admin_wrap.len() > MAX_ADMIN_WRAP_LEN {
+        return Err(-55);
+    }
+
+    let awk = item_awrap_key(item_id);
+    let mut old_awrap = [0u8; MAX_ADMIN_WRAP_LEN];
+    let old_awrap_len = storage::get_into(awk.as_slice(), &mut old_awrap)
+        .unwrap_or(0)
+        .min(MAX_ADMIN_WRAP_LEN);
+    let key_or_ciphertext_rotated =
+        merkle_root != hdr.merkle_root || &old_awrap[..old_awrap_len] != admin_wrap;
+
+    if key_or_ciphertext_rotated {
+        hdr.item_epoch = hdr.item_epoch.saturating_add(1);
+    }
+    hdr.active = u8::from(active);
+    hdr.total_plain_bytes = total_plain_bytes;
+    hdr.chunk_size = chunk_size_u64 as u32;
+    hdr.chunk_count = chunk_count;
+    hdr.merkle_root = merkle_root;
+    hdr.updated_block = context::block_number();
+    save_item_header(item_id, &hdr);
+
+    storage::set(item_title_key(item_id).as_slice(), title);
+    storage::set(item_kind_key(item_id).as_slice(), kind);
+    storage::set(item_uri_key(item_id).as_slice(), external_uri);
+    storage::set(awk.as_slice(), admin_wrap);
+
+    let mut ev_data = [0u8; 16];
+    ev_data[0..8].copy_from_slice(&hdr.item_epoch.to_be_bytes());
+    ev_data[15] = u8::from(active);
+    events::emit(
+        &[
+            EV_ITEM_UPDATED,
+            u64_topic(item_id),
+            addr_topic(&caller),
+            merkle_root,
+        ],
+        &ev_data,
+    );
+    ret::write_u64_word(hdr.item_epoch);
+    Ok(())
+}
+
+fn handle_request_item_access(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-11);
+    }
+    let item_id = args.u64(0).ok_or(-1)?;
+    let enc_meta = args.dynamic_bytes(1).ok_or(-1)?;
+    if enc_meta.is_empty() || enc_meta.len() > MAX_REQ_CT_LEN {
+        return Err(-30);
+    }
+    let hdr = load_item_header(item_id).ok_or(-57)?;
+    if hdr.active != 1 {
+        return Err(-58);
+    }
+    let caller = context::msg_sender();
+    require_deployed_identity(&caller)?;
+
+    let req_idx = ensure_indexed_item_requester(item_id, &caller);
+    let mk = item_user_req_meta_key(item_id, &caller);
+    storage::set(mk.as_slice(), enc_meta);
+
+    let blk = context::block_number();
+    let mut st = load_item_user_state(item_id, &caller);
+    st.req_block = blk;
+    if !(st.status == STATUS_GRANTED && st.grant_epoch == hdr.item_epoch) {
+        st.status = STATUS_PENDING;
+    }
+    save_item_user_state(item_id, &caller, &st);
+
+    let mut ev_data = [0u8; 16];
+    ev_data[0..8].copy_from_slice(&req_idx.to_be_bytes());
+    ev_data[8..16].copy_from_slice(&blk.to_be_bytes());
+    events::emit(
+        &[
+            EV_ITEM_ACCESS_REQUESTED,
+            u64_topic(item_id),
+            addr_topic(&caller),
+        ],
+        &ev_data,
+    );
+    ret::write_u64_word(req_idx);
+    Ok(())
+}
+
+fn handle_grant_item_access(args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_admin_caller()?;
+    let item_id = args.u64(0).ok_or(-1)?;
+    let viewer = args.address(1).ok_or(-1)?;
+    let sealed_cek = args.dynamic_bytes(2).ok_or(-1)?;
+    let expires_at_unix = args.u64(3).ok_or(-1)?;
+
+    let hdr = load_item_header(item_id).ok_or(-57)?;
+    require_deployed_identity(&viewer)?;
+    if sealed_cek.is_empty() || sealed_cek.len() > MAX_SEAL_LEN {
+        return Err(-31);
+    }
+
+    let _ = ensure_indexed_item_requester(item_id, &viewer);
+    let blk = context::block_number();
+    let mut st = load_item_user_state(item_id, &viewer);
+    st.status = STATUS_GRANTED;
+    st.grant_epoch = hdr.item_epoch;
+    st.expires_at_unix = expires_at_unix;
+    st.grant_block = blk;
+    save_item_user_state(item_id, &viewer, &st);
+
+    let gk = item_user_grant_seal_key(item_id, &viewer);
+    storage::set(gk.as_slice(), sealed_cek);
+
+    let mut ev_data = [0u8; 16];
+    ev_data[0..8].copy_from_slice(&hdr.item_epoch.to_be_bytes());
+    ev_data[8..16].copy_from_slice(&expires_at_unix.to_be_bytes());
+    events::emit(
+        &[
+            EV_ITEM_ACCESS_GRANTED,
+            u64_topic(item_id),
+            addr_topic(&viewer),
+            addr_topic(&caller),
+        ],
+        &ev_data,
+    );
+    ret::write_u64_word(1);
+    Ok(())
+}
+
+fn clear_item_viewer_grant(
+    item_id: u64,
+    viewer: &[u8; 20],
+    new_status: u8,
+    caller: &[u8; 20],
+) -> Result<(), i32> {
+    let _hdr = load_item_header(item_id).ok_or(-57)?;
+    require_deployed_identity(viewer)?;
+    let mut st = load_item_user_state(item_id, viewer);
+    st.status = new_status;
+    st.expires_at_unix = 0;
+    st.grant_block = context::block_number();
+    save_item_user_state(item_id, viewer, &st);
+
+    let gk = item_user_grant_seal_key(item_id, viewer);
+    storage::set(gk.as_slice(), &[]);
+
+    events::emit(
+        &[
+            EV_ITEM_ACCESS_REVOKED,
+            u64_topic(item_id),
+            addr_topic(viewer),
+            addr_topic(caller),
+        ],
+        &(new_status as u64).to_be_bytes(),
+    );
+    ret::write_u64_word(1);
+    Ok(())
+}
+
+fn handle_revoke_item_access(args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_admin_caller()?;
+    let item_id = args.u64(0).ok_or(-1)?;
+    let viewer = args.address(1).ok_or(-1)?;
+    clear_item_viewer_grant(item_id, &viewer, STATUS_REVOKED, &caller)
+}
+
+fn handle_reject_item_request(args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_admin_caller()?;
+    let item_id = args.u64(0).ok_or(-1)?;
+    let viewer = args.address(1).ok_or(-1)?;
+    clear_item_viewer_grant(item_id, &viewer, STATUS_REJECTED, &caller)
+}
+
+fn handle_item_count(_args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-11);
+    }
+    ret::write_u64_word(storage::get_u64(KEY_ITEM_COUNT));
+    Ok(())
+}
+
+fn encode_item_wire_record(
+    item_id: u64,
+    hdr: &ItemHeader,
+    viewer: &[u8; 20],
+    viewer_is_admin: bool,
+    dst: &mut [u8],
+) -> Option<usize> {
+    let mut title_buf = [0u8; MAX_ITEM_TITLE_LEN];
+    let title_len = storage::get_into(item_title_key(item_id).as_slice(), &mut title_buf)
+        .unwrap_or(0)
+        .min(MAX_ITEM_TITLE_LEN);
+
+    let mut kind_buf = [0u8; MAX_ITEM_KIND_LEN];
+    let kind_len = storage::get_into(item_kind_key(item_id).as_slice(), &mut kind_buf)
+        .unwrap_or(0)
+        .min(MAX_ITEM_KIND_LEN);
+
+    let mut uri_buf = [0u8; MAX_ITEM_URI_LEN];
+    let uri_len = storage::get_into(item_uri_key(item_id).as_slice(), &mut uri_buf)
+        .unwrap_or(0)
+        .min(MAX_ITEM_URI_LEN);
+
+    let mut awrap_buf = [0u8; MAX_ADMIN_WRAP_LEN];
+    let awrap_len = if viewer_is_admin {
+        storage::get_into(item_awrap_key(item_id).as_slice(), &mut awrap_buf)
+            .unwrap_or(0)
+            .min(MAX_ADMIN_WRAP_LEN)
+    } else {
+        0
+    };
+
+    let st = if *viewer != [0u8; 20] {
+        load_item_user_state(item_id, viewer)
+    } else {
+        UserState::default()
+    };
+
+    let mut gseal_buf = [0u8; MAX_SEAL_LEN];
+    let gseal_len = if st.status == STATUS_GRANTED && st.grant_epoch == hdr.item_epoch {
+        storage::get_into(item_user_grant_seal_key(item_id, viewer).as_slice(), &mut gseal_buf)
+            .unwrap_or(0)
+            .min(MAX_SEAL_LEN)
+    } else {
+        0
+    };
+
+    let total_len =
+        ITEM_WIRE_FIXED_LEN + title_len + kind_len + uri_len + awrap_len + gseal_len;
+    if total_len > dst.len() {
+        return None;
+    }
+
+    let req_total = storage::get_u64(item_req_total_key(item_id).as_slice());
+
+    dst[0..8].copy_from_slice(&item_id.to_be_bytes());
+    dst[8..16].copy_from_slice(&hdr.item_epoch.to_be_bytes());
+    dst[16] = hdr.active;
+    dst[17..25].copy_from_slice(&hdr.total_plain_bytes.to_be_bytes());
+    dst[25..29].copy_from_slice(&hdr.chunk_size.to_be_bytes());
+    dst[29..37].copy_from_slice(&hdr.chunk_count.to_be_bytes());
+    dst[37..45].copy_from_slice(&hdr.created_block.to_be_bytes());
+    dst[45..53].copy_from_slice(&hdr.updated_block.to_be_bytes());
+    dst[53..61].copy_from_slice(&req_total.to_be_bytes());
+    dst[61..93].copy_from_slice(&hdr.merkle_root);
+    dst[93..113].copy_from_slice(&hdr.publisher);
+    dst[113] = st.status;
+    dst[114..122].copy_from_slice(&st.grant_epoch.to_be_bytes());
+    dst[122..130].copy_from_slice(&st.expires_at_unix.to_be_bytes());
+    dst[130..138].copy_from_slice(&st.req_block.to_be_bytes());
+    dst[138..146].copy_from_slice(&st.grant_block.to_be_bytes());
+    dst[146..148].copy_from_slice(&(title_len as u16).to_be_bytes());
+    dst[148..150].copy_from_slice(&(kind_len as u16).to_be_bytes());
+    dst[150..152].copy_from_slice(&(uri_len as u16).to_be_bytes());
+    dst[152..154].copy_from_slice(&(awrap_len as u16).to_be_bytes());
+    dst[154..156].copy_from_slice(&(gseal_len as u16).to_be_bytes());
+
+    let mut p = ITEM_WIRE_FIXED_LEN;
+    dst[p..p + title_len].copy_from_slice(&title_buf[..title_len]);
+    p += title_len;
+    dst[p..p + kind_len].copy_from_slice(&kind_buf[..kind_len]);
+    p += kind_len;
+    dst[p..p + uri_len].copy_from_slice(&uri_buf[..uri_len]);
+    p += uri_len;
+    dst[p..p + awrap_len].copy_from_slice(&awrap_buf[..awrap_len]);
+    p += awrap_len;
+    dst[p..p + gseal_len].copy_from_slice(&gseal_buf[..gseal_len]);
+    p += gseal_len;
+
+    Some(p)
+}
+
+fn handle_get_item(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-11);
+    }
+    let item_id = args.u64(0).ok_or(-1)?;
+    let viewer = args.address(1).unwrap_or([0u8; 20]);
+    let Some(hdr) = load_item_header(item_id) else {
+        ret::write(&[]);
+        return Ok(());
+    };
+    let viewer_is_admin = is_admin(&viewer);
+    let mut out = [0u8; ITEM_WIRE_MAX_LEN];
+    if let Some(n) = encode_item_wire_record(item_id, &hdr, &viewer, viewer_is_admin, &mut out) {
+        ret::write(&out[..n]);
+    } else {
+        ret::write(&[]);
+    }
+    Ok(())
+}
+
+fn handle_list_items(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-11);
+    }
+    let offset = args.u64(0).unwrap_or(0);
+    let limit = args.u64(1).unwrap_or(MAX_ITEMS_LIMIT).min(MAX_ITEMS_LIMIT);
+    let viewer = args.address(2).unwrap_or([0u8; 20]);
+    let total = storage::get_u64(KEY_ITEM_COUNT);
+    let viewer_is_admin = is_admin(&viewer);
+
+    let mut out = [0u8; ITEMS_OUT_CAP];
+    out[0..8].copy_from_slice(&total.to_be_bytes());
+    let mut pos = 10usize;
+    let mut returned = 0u16;
+
+    let mut i = 0u64;
+    while i < limit && offset.saturating_add(i) < total {
+        let item_id = offset + i + 1;
+        if let Some(hdr) = load_item_header(item_id) {
+            if let Some(written) =
+                encode_item_wire_record(item_id, &hdr, &viewer, viewer_is_admin, &mut out[pos..])
+            {
+                pos += written;
+                returned += 1;
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    out[8..10].copy_from_slice(&returned.to_be_bytes());
+    ret::write(&out[..pos]);
+    Ok(())
+}
+
+fn handle_list_item_requests(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-11);
+    }
+    let item_id = args.u64(0).ok_or(-1)?;
+    let offset = args.u64(1).unwrap_or(0);
+    let limit = args.u64(2).unwrap_or(MAX_LIST_LIMIT).min(MAX_LIST_LIMIT);
+    let _hdr = load_item_header(item_id).ok_or(-57)?;
+    let total = storage::get_u64(item_req_total_key(item_id).as_slice());
+
+    let mut out = [0u8; LIST_OUT_CAP];
+    out[0..8].copy_from_slice(&total.to_be_bytes());
+    let mut pos = 10usize;
+    let mut returned = 0u16;
+
+    let mut i = 0u64;
+    while i < limit && offset.saturating_add(i) < total {
+        let idx = offset + i;
+        let ak = item_req_addr_by_idx_key(item_id, idx);
+        let mut addr = [0u8; 20];
+        if storage::get_into(ak.as_slice(), &mut addr).unwrap_or(0) == 20 {
+            let st = load_item_user_state(item_id, &addr);
+            let mk = item_user_req_meta_key(item_id, &addr);
+            let mut meta_buf = [0u8; MAX_REQ_CT_LEN];
+            let mlen = storage::get_into(mk.as_slice(), &mut meta_buf)
+                .unwrap_or(0)
+                .min(MAX_REQ_CT_LEN);
+
+            if pos + 55 + mlen <= LIST_OUT_CAP {
+                out[pos..pos + 20].copy_from_slice(&addr);
+                out[pos + 20] = st.status;
+                out[pos + 21..pos + 29].copy_from_slice(&st.grant_epoch.to_be_bytes());
+                out[pos + 29..pos + 37].copy_from_slice(&st.expires_at_unix.to_be_bytes());
+                out[pos + 37..pos + 45].copy_from_slice(&st.req_block.to_be_bytes());
+                out[pos + 45..pos + 53].copy_from_slice(&st.grant_block.to_be_bytes());
+                out[pos + 53..pos + 55].copy_from_slice(&(mlen as u16).to_be_bytes());
+                out[pos + 55..pos + 55 + mlen].copy_from_slice(&meta_buf[..mlen]);
+                pos += 55 + mlen;
+                returned += 1;
+            }
+        }
+        i += 1;
+    }
+
+    out[8..10].copy_from_slice(&returned.to_be_bytes());
+    ret::write(&out[..pos]);
+    Ok(())
+}
+
+/// Fast `O(1)` authorization query for off-chain gateways and future Dual-Radio (`Radio 2`) seeders.
+fn handle_can_read_item(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-11);
+    }
+    let item_id = args.u64(0).ok_or(-1)?;
+    let viewer = args.address(1).ok_or(-1)?;
+    let now_unix = args.u64(2).unwrap_or(0);
+
+    if viewer == [0u8; 20] {
+        ret::write_bool(false);
+        return Ok(());
+    }
+    if item_id == 0 {
+        if is_admin(&viewer) {
+            ret::write_bool(true);
+            return Ok(());
+        }
+        let st = load_user_state(&viewer);
+        let cur_epoch = storage::get_u64(KEY_CEK_EPOCH);
+        let ok = st.status == STATUS_GRANTED
+            && st.grant_epoch == cur_epoch
+            && (st.expires_at_unix == 0 || now_unix <= st.expires_at_unix);
+        ret::write_bool(ok);
+        return Ok(());
+    }
+
+    let Some(hdr) = load_item_header(item_id) else {
+        ret::write_bool(false);
+        return Ok(());
+    };
+    if is_admin(&viewer) {
+        ret::write_bool(true);
+        return Ok(());
+    }
+    if hdr.active != 1 {
+        ret::write_bool(false);
+        return Ok(());
+    }
+    let st = load_item_user_state(item_id, &viewer);
+    let ok = st.status == STATUS_GRANTED
+        && st.grant_epoch == hdr.item_epoch
+        && (st.expires_at_unix == 0 || now_unix <= st.expires_at_unix);
+    ret::write_bool(ok);
     Ok(())
 }
 
@@ -1080,5 +1951,192 @@ mod tests {
         assert_eq!(u16::from_be_bytes([meta_cto[54], meta_cto[55]]), 0); // adminSeal hidden!
         let rev_cd = CallEncoder::<64>::new(selector("revokeAccess(address)")).push_address(&viewer_id);
         assert_eq!(mock::transact_as(cto_id, vault_addr, rev_cd.as_slice()), Err(-12));
+    }
+
+    #[test]
+    fn personal_and_corporate_multi_item_merkle_vault_lifecycle() {
+        mock::reset();
+        let vault_addr = [0x99u8; 20];
+        let owner_id = [0xA1u8; 20];
+        let viewer_a = [0xB1u8; 20];
+        let viewer_b = [0xB2u8; 20];
+
+        mock::register_hps(vault_addr, dispatch_calldata);
+        for id in [owner_id, viewer_a, viewer_b] {
+            mock::register_hps_with_code_hash(id, [0x11; 32], |_| 0);
+        }
+        mock::set_block_number(100);
+
+        let push_dyn = |b: &[u8], head_len: usize, head: &mut Vec<u8>, tail: &mut Vec<u8>| {
+            let mut off_w = [0u8; 32];
+            off_w[24..32].copy_from_slice(&((head_len + tail.len()) as u64).to_be_bytes());
+            head.extend_from_slice(&off_w);
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(b.len() as u64).to_be_bytes());
+            tail.extend_from_slice(&lw);
+            tail.extend_from_slice(b);
+            let pad = (32 - (b.len() % 32)) % 32;
+            tail.resize(tail.len() + pad, 0);
+        };
+
+        // 1. Initialize Personal Vault via `initializePersonal`
+        let mut init_cd = Vec::from(&selector("initializePersonal(address,string,bytes,bytes)")[..]);
+        let mut head = Vec::new();
+        let mut tail = Vec::new();
+        let mut w_own = [0u8; 32];
+        w_own[12..32].copy_from_slice(&owner_id);
+        head.extend_from_slice(&w_own);
+        push_dyn(b"Mano Personal Archive Vault", 128, &mut head, &mut tail);
+        push_dyn(&[0xAA; 80], 128, &mut head, &mut tail);
+        push_dyn(&[0xBB; 66], 128, &mut head, &mut tail);
+        init_cd.extend_from_slice(&head);
+        init_cd.extend_from_slice(&tail);
+        mock::transact_as(owner_id, vault_addr, &init_cd).unwrap();
+
+        // 2. Publish 2 independent encrypted items (`item #1` single PDF, `item #2` multi-file ZIP archive)
+        let encode_publish = |title: &[u8],
+                              kind: &[u8],
+                              plain_bytes: u64,
+                              chunk_sz: u64,
+                              chunks: u64,
+                              root: [u8; 32],
+                              uri: &[u8],
+                              awrap: &[u8]|
+         -> Vec<u8> {
+            let mut cd = Vec::from(
+                &selector("publishItem(string,string,uint64,uint64,uint64,bytes32,string,bytes)")[..],
+            );
+            let hl = 8 * 32;
+            let mut h = Vec::new();
+            let mut t = Vec::new();
+            push_dyn(title, hl, &mut h, &mut t);
+            push_dyn(kind, hl, &mut h, &mut t);
+            for v in [plain_bytes, chunk_sz, chunks] {
+                let mut w = [0u8; 32];
+                w[24..32].copy_from_slice(&v.to_be_bytes());
+                h.extend_from_slice(&w);
+            }
+            h.extend_from_slice(&root);
+            push_dyn(uri, hl, &mut h, &mut t);
+            push_dyn(awrap, hl, &mut h, &mut t);
+            cd.extend_from_slice(&h);
+            cd.extend_from_slice(&t);
+            cd
+        };
+
+        let root1 = [0x11u8; 32];
+        let root2 = [0x22u8; 32];
+        let awrap1 = [0xC1u8; 60];
+        let awrap2 = [0xC2u8; 60];
+
+        // Non-admin cannot publish
+        let pub1 = encode_publish(
+            b"Q4 Financials.pdf",
+            b"application/pdf",
+            52_400,
+            16_384,
+            4,
+            root1,
+            b"",
+            &awrap1,
+        );
+        assert_eq!(mock::transact_as(viewer_a, vault_addr, &pub1), Err(-12));
+
+        let r1 = mock::transact_as(owner_id, vault_addr, &pub1).unwrap();
+        assert_eq!(r1[31], 1);
+        let pub2 = encode_publish(
+            b"Board-Bundle.zip",
+            b"slx/archive-zip",
+            198_000,
+            16_384,
+            13,
+            root2,
+            b"https://files.example/board.slxvault",
+            &awrap2,
+        );
+        let r2 = mock::transact_as(owner_id, vault_addr, &pub2).unwrap();
+        assert_eq!(r2[31], 2);
+
+        // 3. `viewer_a` requests access ONLY to item #2
+        let mut req2 = Vec::from(&selector("requestItemAccess(uint64,bytes)")[..]);
+        let mut w_id2 = [0u8; 32];
+        w_id2[31] = 2;
+        let mut w_off = [0u8; 32];
+        w_off[31] = 64;
+        req2.extend_from_slice(&w_id2);
+        req2.extend_from_slice(&w_off);
+        let mut l_req = [0u8; 32];
+        l_req[31] = 96;
+        req2.extend_from_slice(&l_req);
+        req2.extend_from_slice(&[0xEE; 96]);
+        mock::transact_as(viewer_a, vault_addr, &req2).unwrap();
+
+        // 4. Before grant, `canReadItem(2, viewer_a, 1000)` is false, while `owner_id` is true
+        let can_read = |item_id: u64, who: [u8; 20], now: u64| -> bool {
+            let cd = CallEncoder::<128>::new(selector("canReadItem(uint64,address,uint64)"))
+                .push_u64(item_id)
+                .push_address(&who)
+                .push_u64(now);
+            let res = mock::transact_static_as([0; 20], vault_addr, cd.as_slice()).unwrap();
+            res[31] == 1
+        };
+        assert!(!can_read(2, viewer_a, 1000));
+        assert!(can_read(2, owner_id, 1000));
+
+        // 5. Owner grants `viewer_a` access to item #2 with expiry = 2000
+        let mut gr2 = Vec::from(&selector("grantItemAccess(uint64,address,bytes,uint64)")[..]);
+        gr2.extend_from_slice(&w_id2);
+        let mut w_va = [0u8; 32];
+        w_va[12..32].copy_from_slice(&viewer_a);
+        gr2.extend_from_slice(&w_va);
+        let mut w_goff = [0u8; 32];
+        w_goff[31] = 128;
+        gr2.extend_from_slice(&w_goff);
+        let mut w_exp = [0u8; 32];
+        w_exp[24..32].copy_from_slice(&2000u64.to_be_bytes());
+        gr2.extend_from_slice(&w_exp);
+        let mut l_gs = [0u8; 32];
+        l_gs[31] = 128;
+        gr2.extend_from_slice(&l_gs);
+        gr2.extend_from_slice(&[0x77; 128]);
+        mock::transact_as(owner_id, vault_addr, &gr2).unwrap();
+
+        // `viewer_a` can read item #2 at t=1500, CANNOT read item #1, and CANNOT read item #2 after expiry t=2001!
+        assert!(can_read(2, viewer_a, 1500));
+        assert!(!can_read(1, viewer_a, 1500));
+        assert!(!can_read(2, viewer_a, 2001));
+        assert!(!can_read(2, viewer_b, 1500));
+
+        // 6. Verify `getItem(2, viewer_a)` hides `adminWrap` (`len == 0`) & exposes `viewerGrantSeal` (`len == 128`),
+        //    whereas `getItem(2, owner_id)` exposes `adminWrap` (`len == 60`)!
+        let gi_va = mock::transact_static_as(
+            [0; 20],
+            vault_addr,
+            CallEncoder::<96>::new(selector("getItem(uint64,address)"))
+                .push_u64(2)
+                .push_address(&viewer_a)
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(u16::from_be_bytes([gi_va[152], gi_va[153]]), 0); // adminWrap hidden from viewer!
+        assert_eq!(u16::from_be_bytes([gi_va[154], gi_va[155]]), 128); // viewerGrantSeal returned!
+
+        let gi_own = mock::transact_static_as(
+            [0; 20],
+            vault_addr,
+            CallEncoder::<96>::new(selector("getItem(uint64,address)"))
+                .push_u64(2)
+                .push_address(&owner_id)
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(u16::from_be_bytes([gi_own[152], gi_own[153]]), 60); // adminWrap returned to owner!
+
+        // 7. Revoke item #2 for `viewer_a` -> wipes seal and `canReadItem(2, viewer_a, 1500)` becomes false!
+        let rev2 = CallEncoder::<96>::new(selector("revokeItemAccess(uint64,address)"))
+            .push_u64(2)
+            .push_address(&viewer_a);
+        mock::transact_as(owner_id, vault_addr, rev2.as_slice()).unwrap();
+        assert!(!can_read(2, viewer_a, 1500));
     }
 }
