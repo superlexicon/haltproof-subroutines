@@ -13,6 +13,12 @@
 
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
+use hps_sdk::governance::{
+    is_active_charter_director_or_officer, verify_and_consume_auth, ActionHasher,
+    IDENTITY_STATE_ACTIVE, IDENTITY_STATE_PENDING_TAKEOVER, IDENTITY_STATE_UNINITIALIZED,
+    PERSON_TYPE_CORPORATE, PERSON_TYPE_NATURAL, POLICY_BOARD_RESOLUTION,
+};
+use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::vrf::{
     ec_elgamal_lincomb, IDENTITY_POINT_BYTES, SCALAR_ONE_BYTES,
@@ -47,8 +53,9 @@ pub const HFS_STATUS_PENDING: u8 = 1;
 pub const HFS_STATUS_WHITELISTED: u8 = 2;
 pub const HFS_STATUS_SPAM: u8 = 3;
 
-pub const IDENTITY_ABI_VERSION: u64 = 8;
+pub const IDENTITY_ABI_VERSION: u64 = 9;
 const MAX_PROFILE_FIELD_LEN: usize = 1024;
+const MAX_CORP_KEY_SEAL_LEN: usize = 2048;
 const MAX_HFS_LABEL_LEN: usize = 64;
 const FIXED_HFS_REC_HDR: usize = 83; // [status:1][addr:20][type_id:32][blk:8][actor:20][lbl_len:2]
 const MAX_HFS_REC_BYTES: usize = FIXED_HFS_REC_HDR + MAX_HFS_LABEL_LEN;
@@ -62,6 +69,11 @@ const HYBRID_KEM_EK_LEN: usize = 1600; // ML-KEM-1024 (1568B) || X25519 (32B)
 pub const ERR_PASSKEY_CUSTODY_LOCKED: i32 = -44;
 pub const ERR_SELF_CALL_FORBIDDEN: i32 = -45;
 pub const ERR_DUAL_AUTH_REQUIRED: i32 = -46;
+pub const ERR_IDENTITY_PENDING_TAKEOVER: i32 = -48;
+pub const ERR_INVALID_TAKEOVER_PROOF: i32 = -49;
+pub const ERR_NOT_BODY_CORPORATE: i32 = -50;
+pub const ERR_NOT_NATURAL_PERSON: i32 = -51;
+pub const ERR_CHARTER_BYPASS_FORBIDDEN: i32 = -52;
 
 pub const SECOND_FACTOR_MASTER_KEY: u8 = 1;
 pub const SECOND_FACTOR_PASSKEY: u8 = 2;
@@ -98,6 +110,20 @@ const KEY_MASTER_ADDR: &[u8] = b"id:mk:addr";
 const KEY_MASTER_WRAPPED_E2EE: &[u8] = b"id:mk:wrap";
 const KEY_MASTER_EMERG: &[u8] = b"id:mk:emg";
 const KEY_DELEGATE_EPOCH: &[u8] = b"id:del:ep";
+const KEY_PERSON_TYPE: &[u8] = b"id:ptype";
+const KEY_LIFECYCLE_STATE: &[u8] = b"id:lstate";
+const KEY_TAKEOVER_VERIFIER: &[u8] = b"id:tk:vrf";
+const KEY_CORP_CHARTER: &[u8] = b"id:corp:chr";
+const KEY_CORP_REGISTRY: &[u8] = b"id:corp:reg";
+const TAG_CORP_EXECUTE: [u8; 32] = keccak256(b"BODY_CORPORATE_EXECUTE_V1");
+const EV_PROVISIONED_PENDING_TAKEOVER: [u8; 32] =
+    event_topic("IdentityProvisionedPendingTakeover(address,address)");
+const EV_NATURAL_IDENTITY_CLAIMED: [u8; 32] =
+    event_topic("NaturalPersonIdentityClaimed(address,address)");
+const EV_BODY_CORPORATE_INITIALIZED: [u8; 32] =
+    event_topic("BodyCorporateIdentityInitialized(address,address)");
+const EV_CORP_OFFICER_KEY_SEALED: [u8; 32] =
+    event_topic("CorporateOfficerKeySealed(address,uint64)");
 const PASSKEY_ADDED: [u8; 32] = event_topic("PasskeyAdded(uint64,bytes32,address)");
 const PASSKEY_REMOVED: [u8; 32] = event_topic("PasskeyRemoved(uint64,bytes32)");
 const PASSKEY_PRF_SEALED: [u8; 32] = event_topic("PasskeyPrfSealed(uint64,address)");
@@ -218,6 +244,17 @@ hps_entry! {
     "cancelMasterEmergencyRecovery(uint64,bytes,bytes,bytes)"                         => handle_cancel_master_emergency_recovery,
     "finalizeMasterEmergencyRecovery()"                                               => handle_finalize_master_emergency_recovery,
     "getMasterRecoveryInfo()"                                                         => handle_get_master_recovery_info,
+    "initializePendingNaturalPerson(string,string,string,address)"                    => handle_initialize_pending_natural_person,
+    "claimNaturalPersonOwnership(address,bytes,bytes32,bytes,bytes,address,bytes,bytes)" => handle_claim_natural_person_ownership,
+    "initializeBodyCorporate(address,address,string,string,string,bytes,bytes32,bytes)" => handle_initialize_body_corporate,
+    "executeWithCharterAuth(address,bytes,address)"                                   => handle_execute_with_charter_auth,
+    "setCorporateOfficerKeySeal(address,bytes)"                                       => handle_set_corporate_officer_key_seal,
+    "getCorporateOfficerKeySeal(address)"                                             => handle_get_corporate_officer_key_seal,
+    "personType()"                                                                    => handle_person_type,
+    "lifecycleState()"                                                                => handle_lifecycle_state,
+    "isActive()"                                                                      => handle_is_active,
+    "takeoverVerifier()"                                                              => handle_takeover_verifier,
+    "corporateCharter()"                                                              => handle_corporate_charter,
 }
 
 fn addr_topic(addr: &[u8; 20]) -> [u8; 32] {
@@ -434,16 +471,67 @@ fn guard_and_promote_outbound_hfs(target: &[u8; 20]) -> Result<(), i32> {
     Ok(())
 }
 
+fn get_person_type_internal() -> u64 {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return 0;
+    }
+    let pt = storage::get_u64(KEY_PERSON_TYPE);
+    if pt == 0 {
+        PERSON_TYPE_NATURAL
+    } else {
+        pt
+    }
+}
+
+fn get_lifecycle_state_internal() -> u64 {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return IDENTITY_STATE_UNINITIALIZED;
+    }
+    if get_person_type_internal() == PERSON_TYPE_CORPORATE {
+        let chr = storage::get_address(KEY_CORP_CHARTER).unwrap_or([0u8; 20]);
+        if chr == [0u8; 20] {
+            return IDENTITY_STATE_PENDING_TAKEOVER;
+        }
+        let act_cd = CallEncoder::<16>::new(const { selector("isActive()") });
+        if matches!(call::static_call_bool(&chr, act_cd.as_slice()), Ok(true)) {
+            IDENTITY_STATE_ACTIVE
+        } else {
+            IDENTITY_STATE_PENDING_TAKEOVER
+        }
+    } else {
+        let st = storage::get_u64(KEY_LIFECYCLE_STATE);
+        if st == 0 {
+            IDENTITY_STATE_ACTIVE
+        } else {
+            st
+        }
+    }
+}
+
+fn is_identity_active() -> bool {
+    get_lifecycle_state_internal() == IDENTITY_STATE_ACTIVE
+}
+
+fn corp_key_seal_key(officer: &[u8; 20]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new()
+        .push(b"id:corp:kseal:")
+        .push(officer)
+}
+
 fn is_legacy_owner_eoa(actor: &[u8; 20]) -> bool {
-    if storage::get_u64(KEY_INIT) != 1 || *actor == [0u8; 20] {
+    if storage::get_u64(KEY_INIT) != 1 || !is_identity_active() || *actor == [0u8; 20] {
         return false;
     }
     storage::get_address(KEY_OWNER) == Some(*actor)
 }
 
 fn is_owner_eoa(actor: &[u8; 20]) -> bool {
-    if storage::get_u64(KEY_INIT) != 1 || *actor == [0u8; 20] {
+    if storage::get_u64(KEY_INIT) != 1 || !is_identity_active() || *actor == [0u8; 20] {
         return false;
+    }
+    if get_person_type_internal() == PERSON_TYPE_CORPORATE {
+        let chr = storage::get_address(KEY_CORP_CHARTER).unwrap_or([0u8; 20]);
+        return chr != [0u8; 20] && *actor == chr;
     }
     if *actor == context::self_address() {
         return storage::get_u64(KEY_PASSKEY_ADMIN_ACTIVE) == 1;
@@ -458,6 +546,9 @@ fn check_owner(actor: &[u8; 20]) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 1 {
         return Err(-20);
     }
+    if !is_identity_active() {
+        return Err(ERR_IDENTITY_PENDING_TAKEOVER);
+    }
     if is_owner_eoa(actor) {
         Ok(())
     } else if count_active_passkeys() > 0 {
@@ -468,17 +559,32 @@ fn check_owner(actor: &[u8; 20]) -> Result<(), i32> {
 }
 
 fn is_actor_authorized(actor: &[u8; 20]) -> bool {
-    if storage::get_u64(KEY_INIT) != 1 {
+    if storage::get_u64(KEY_INIT) != 1 || !is_identity_active() {
         return false;
     }
     if is_owner_eoa(actor) {
         return true;
     }
     let dk = delegate_key(actor);
-    storage::get_u64(dk.as_slice()) == 1
+    if storage::get_u64(dk.as_slice()) == 1 {
+        return true;
+    }
+    if get_person_type_internal() == PERSON_TYPE_CORPORATE {
+        let chr = storage::get_address(KEY_CORP_CHARTER).unwrap_or([0u8; 20]);
+        if is_active_charter_director_or_officer(&chr, actor, true) {
+            return true;
+        }
+    }
+    false
 }
 
 fn require_authorized() -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    if !is_identity_active() {
+        return Err(ERR_IDENTITY_PENDING_TAKEOVER);
+    }
     let caller = context::msg_sender();
     if is_actor_authorized(&caller) {
         Ok(())
@@ -768,6 +874,14 @@ fn handle_execute(args: &CalldataReader) -> Result<(), i32> {
     }
     if target == context::self_address() {
         return Err(ERR_SELF_CALL_FORBIDDEN);
+    }
+    if get_person_type_internal() == PERSON_TYPE_CORPORATE {
+        let chr = storage::get_address(KEY_CORP_CHARTER).unwrap_or([0u8; 20]);
+        if target == chr {
+            // Prevent a single corporate officer from masquerading as the Body Corporate itself
+            // to mutate its own CorporateCharter without a formal `executeWithCharterAuth` resolution.
+            return Err(ERR_CHARTER_BYPASS_FORBIDDEN);
+        }
     }
     guard_and_promote_outbound_hfs(&target)?;
 
@@ -2648,6 +2762,12 @@ fn execute_with_passkey_common(
     if storage::get_u64(KEY_INIT) != 1 {
         return Err(-20);
     }
+    if !is_identity_active() {
+        return Err(ERR_IDENTITY_PENDING_TAKEOVER);
+    }
+    if get_person_type_internal() != PERSON_TYPE_NATURAL {
+        return Err(ERR_NOT_NATURAL_PERSON);
+    }
     if target == [0u8; 20] || sub_cd.len() < 4 {
         return Err(-3);
     }
@@ -3516,6 +3636,373 @@ fn handle_get_master_recovery_info(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+// ============================================================================
+// Abstracted Legal-Personhood (`NATURAL_PERSON` vs `BODY_CORPORATE`) &
+// Pre-Deployed Natural-Person Pending-Takeover Lifecycle
+// ============================================================================
+
+/// Pre-deploy a Natural Person `Identity` HFS on behalf of an intended human owner:
+/// - Records `handle`, `nickname`, `fullName`, and `takeoverVerifier` (`secp256k1` verifier address
+///   derived from the intended owner's claim secret — zero plaintext secret stored on-chain).
+/// - Leaves `KEY_OWNER = [0u8; 20]`, `0` passkeys, `0` delegates, and `lifecycleState = IDENTITY_STATE_PENDING_TAKEOVER (1)`.
+/// - All outbound calls (`execute`, `approveAuth`, `transferAsset`, `setDelegate`, etc.) strictly
+///   revert with `ERR_IDENTITY_PENDING_TAKEOVER (-48)` until `claimNaturalPersonOwnership` succeeds.
+fn handle_initialize_pending_natural_person(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 0 {
+        return Err(-22);
+    }
+    let handle_str = args.dynamic_bytes(0).ok_or(-3)?;
+    let nick_str = args.dynamic_bytes(1).ok_or(-3)?;
+    let full_name = args.dynamic_bytes(2).ok_or(-3)?;
+    let takeover_verifier = args.address(3).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    if handle_str.is_empty()
+        || handle_str.len() > 64
+        || nick_str.is_empty()
+        || nick_str.len() > 32
+        || full_name.len() > MAX_PROFILE_FIELD_LEN
+        || takeover_verifier == [0u8; 20]
+        || takeover_verifier == self_addr
+    {
+        return Err(-23);
+    }
+
+    storage::set_u64(KEY_PERSON_TYPE, PERSON_TYPE_NATURAL);
+    storage::set_u64(KEY_LIFECYCLE_STATE, IDENTITY_STATE_PENDING_TAKEOVER);
+    storage::set_address(KEY_OWNER, &[0u8; 20]);
+    storage::set_address(KEY_TAKEOVER_VERIFIER, &takeover_verifier);
+    storage::set(KEY_HANDLE, handle_str);
+    storage::set(KEY_NICKNAME, nick_str);
+    if !full_name.is_empty() {
+        storage::set(KEY_FULL_NAME, full_name);
+    }
+    storage::set_u64(KEY_INIT, 1);
+
+    events::emit(
+        &[
+            EV_PROVISIONED_PENDING_TAKEOVER,
+            addr_topic(&self_addr),
+            addr_topic(&takeover_verifier),
+        ],
+        nick_str,
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+/// Claim ownership of and activate a pre-deployed `PENDING_TAKEOVER` Natural Person `Identity`:
+/// - Verifies a 65-byte `secp256k1` signature (`takeoverSig65`) against `KEY_TAKEOVER_VERIFIER`
+///   over the domain-separated takeover payload (binding `chain_id`, `self_addr`, `sessionDelegate`,
+///   `secpPub64`, `edPub32`, `hybridKemEk1600`, `passkeyDesc`, `masterAddr`, and `masterWrapped60`).
+/// - Permanently wipes `KEY_TAKEOVER_VERIFIER` (`[0u8; 20]`).
+/// - Installs WebAuthn Passkey custody (if `passkeyDesc` provided) or `sessionDelegate` owner custody,
+///   stores encryption keys (`secp256k1`, `Ed25519`, and optional `1600B` `ML-KEM-1024 + X25519`),
+///   and transitions `lifecycleState` to `IDENTITY_STATE_ACTIVE (2)`.
+fn handle_claim_natural_person_ownership(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    if get_person_type_internal() != PERSON_TYPE_NATURAL {
+        return Err(ERR_NOT_NATURAL_PERSON);
+    }
+    if storage::get_u64(KEY_LIFECYCLE_STATE) != IDENTITY_STATE_PENDING_TAKEOVER {
+        return Err(-22);
+    }
+    let verifier = storage::get_address(KEY_TAKEOVER_VERIFIER).unwrap_or([0u8; 20]);
+    if verifier == [0u8; 20] {
+        return Err(ERR_INVALID_TAKEOVER_PROOF);
+    }
+
+    let session_delegate = args.address(0).ok_or(-3)?;
+    let secp_pub64 = args.dynamic_bytes(1).ok_or(-3)?;
+    let ed_pub32 = args.bytes32(2).ok_or(-3)?;
+    let hybrid_kem_ek = args.dynamic_bytes(3).ok_or(-3)?;
+    let passkey_desc = args.dynamic_bytes(4).ok_or(-3)?;
+    let master_addr = args.address(5).ok_or(-3)?;
+    let master_wrapped60 = args.dynamic_bytes(6).ok_or(-3)?;
+    let takeover_sig = args.dynamic_bytes(7).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    if takeover_sig.len() != 65 || session_delegate == self_addr || master_addr == self_addr {
+        return Err(-23);
+    }
+    if !hybrid_kem_ek.is_empty() && hybrid_kem_ek.len() != HYBRID_KEM_EK_LEN {
+        return Err(-23);
+    }
+    if !master_wrapped60.is_empty() && master_wrapped60.len() != PRF_WRAPPED_E2EE_LEN {
+        return Err(-23);
+    }
+    if passkey_desc.is_empty() && session_delegate == [0u8; 20] {
+        return Err(-23);
+    }
+
+    let secp_hash = hps_sdk::crypto::keccak256_host(secp_pub64);
+    let kem_hash = hps_sdk::crypto::keccak256_host(hybrid_kem_ek);
+    let pk_hash = hps_sdk::crypto::keccak256_host(passkey_desc);
+    let mw_hash = hps_sdk::crypto::keccak256_host(master_wrapped60);
+
+    // Domain-separated takeover digest (23 + 16 + 20 + 20 + 32 + 32 + 32 + 32 + 20 + 32 = 259 bytes)
+    let mut pre = [0u8; 259];
+    pre[0..23].copy_from_slice(b"SLX_NATURAL_TAKEOVER_V1");
+    pre[23..39].copy_from_slice(&context::chain_id());
+    pre[39..59].copy_from_slice(&self_addr);
+    pre[59..79].copy_from_slice(&session_delegate);
+    pre[79..111].copy_from_slice(&secp_hash);
+    pre[111..143].copy_from_slice(&ed_pub32);
+    pre[143..175].copy_from_slice(&kem_hash);
+    pre[175..207].copy_from_slice(&pk_hash);
+    pre[207..227].copy_from_slice(&master_addr);
+    pre[227..259].copy_from_slice(&mw_hash);
+    let digest = hps_sdk::crypto::keccak256_host(&pre);
+
+    let mut sig65 = [0u8; 65];
+    sig65.copy_from_slice(takeover_sig);
+    if !hps_sdk::crypto::verify_secp256k1_eoa(&verifier, &digest, &sig65) {
+        return Err(ERR_INVALID_TAKEOVER_PROOF);
+    }
+
+    store_validated_encryption_keys(&self_addr, secp_pub64, &ed_pub32)?;
+    if hybrid_kem_ek.len() == HYBRID_KEM_EK_LEN {
+        storage::set(KEY_HYBRID_KEM_EK, hybrid_kem_ek);
+    }
+
+    if !passkey_desc.is_empty() {
+        let slot0 = PasskeySlotRec::parse_init_desc(passkey_desc, context::block_number())?;
+        storage::set_address(KEY_OWNER, &self_addr);
+        slot0.save(0);
+        if master_addr != [0u8; 20] {
+            store_master_key_and_wrap(&master_addr, master_wrapped60)?;
+        }
+        if session_delegate != [0u8; 20] {
+            let dk = delegate_key(&session_delegate);
+            storage::set_u64(dk.as_slice(), 1);
+            events::emit(&[DELEGATE_UPDATED, addr_topic(&session_delegate)], &[1u8]);
+        }
+        events::emit(
+            &[
+                PASSKEY_ADDED,
+                u64_topic_id(0),
+                slot0.cred_id_hash,
+                addr_topic(&session_delegate),
+            ],
+            &[],
+        );
+    } else {
+        storage::set_address(KEY_OWNER, &session_delegate);
+        if master_addr != [0u8; 20] {
+            store_master_key_and_wrap(&master_addr, master_wrapped60)?;
+        }
+    }
+
+    // Permanently wipe takeover verifier & activate Identity!
+    storage::set_address(KEY_TAKEOVER_VERIFIER, &[0u8; 20]);
+    storage::set_u64(KEY_LIFECYCLE_STATE, IDENTITY_STATE_ACTIVE);
+
+    events::emit(
+        &[
+            EV_NATURAL_IDENTITY_CLAIMED,
+            addr_topic(&self_addr),
+            addr_topic(&session_delegate),
+        ],
+        &[],
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+/// Initialize a `BODY_CORPORATE` (`personType = 2`) `Identity` HFS owned by a `CorporateCharter` HFS:
+/// - `isActive()` dynamically mirrors `CorporateCharter.isActive()` (so the Body Corporate Identity
+///   remains dormant while its `CorporateCharter` is `PENDING_RATIFICATION` and activates automatically
+///   upon the First Shareholder Resolution!).
+/// - Outbound actions can be executed either via formal `executeWithCharterAuth` resolutions OR via
+///   live `CorporateCharter` consented Directors / appointed Executive Officers (`ROLE_CEO`, `ROLE_COO`,
+///   `ROLE_CTO`, `ROLE_TREASURY_MANAGER`, `ROLE_DATA_ROOM_ADMIN`).
+fn handle_initialize_body_corporate(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 0 {
+        return Err(-22);
+    }
+    let charter = args.address(0).ok_or(-3)?;
+    let registry = args.address(1).ok_or(-3)?;
+    let handle_str = args.dynamic_bytes(2).ok_or(-3)?;
+    let nick_str = args.dynamic_bytes(3).ok_or(-3)?;
+    let entity_name = args.dynamic_bytes(4).ok_or(-3)?;
+    let secp_pub64 = args.dynamic_bytes(5).ok_or(-3)?;
+    let ed_pub32 = args.bytes32(6).ok_or(-3)?;
+    let hybrid_kem_ek = args.dynamic_bytes(7).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    if charter == [0u8; 20]
+        || charter == self_addr
+        || !has_deployed_wasm(&charter)
+        || registry == [0u8; 20]
+        || handle_str.is_empty()
+        || handle_str.len() > 64
+        || nick_str.is_empty()
+        || nick_str.len() > 32
+        || entity_name.len() > MAX_PROFILE_FIELD_LEN
+    {
+        return Err(-23);
+    }
+    if !hybrid_kem_ek.is_empty() && hybrid_kem_ek.len() != HYBRID_KEM_EK_LEN {
+        return Err(-23);
+    }
+    if !secp_pub64.is_empty() {
+        store_validated_encryption_keys(&charter, secp_pub64, &ed_pub32)?;
+    }
+    if hybrid_kem_ek.len() == HYBRID_KEM_EK_LEN {
+        storage::set(KEY_HYBRID_KEM_EK, hybrid_kem_ek);
+    }
+
+    storage::set_u64(KEY_PERSON_TYPE, PERSON_TYPE_CORPORATE);
+    storage::set_address(KEY_OWNER, &charter);
+    storage::set_address(KEY_CORP_CHARTER, &charter);
+    storage::set_address(KEY_CORP_REGISTRY, &registry);
+    storage::set(KEY_HANDLE, handle_str);
+    storage::set(KEY_NICKNAME, nick_str);
+    if !entity_name.is_empty() {
+        storage::set(KEY_FULL_NAME, entity_name);
+    }
+    storage::set_u64(KEY_INIT, 1);
+
+    events::emit(
+        &[
+            EV_BODY_CORPORATE_INITIALIZED,
+            addr_topic(&self_addr),
+            addr_topic(&charter),
+        ],
+        nick_str,
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+/// Execute an outbound call from a `BODY_CORPORATE` `Identity` authorized by a finalized, one-time-use
+/// `Authorization` HFS (`authObj`) evaluated against the owning `CorporateCharter`'s bylaw policy for
+/// `(targetHps, selector)` (defaulting to `POLICY_BOARD_RESOLUTION`).
+fn handle_execute_with_charter_auth(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    if get_person_type_internal() != PERSON_TYPE_CORPORATE {
+        return Err(ERR_NOT_BODY_CORPORATE);
+    }
+    if !is_identity_active() {
+        return Err(ERR_IDENTITY_PENDING_TAKEOVER);
+    }
+    let target = args.address(0).ok_or(-3)?;
+    let sub_cd = args.dynamic_bytes(1).ok_or(-3)?;
+    let auth_obj = args.address(2).ok_or(-3)?;
+    let self_addr = context::self_address();
+    if target == [0u8; 20] || target == self_addr || sub_cd.len() < 4 || auth_obj == [0u8; 20] {
+        return Err(-25);
+    }
+
+    let charter = storage::get_address(KEY_CORP_CHARTER).ok_or(-20)?;
+    let registry = storage::get_address(KEY_CORP_REGISTRY).ok_or(-20)?;
+    let sel = [sub_cd[0], sub_cd[1], sub_cd[2], sub_cd[3]];
+
+    // Query CorporateCharter.getFunctionAuth(target, sel), falling back to POLICY_BOARD_RESOLUTION
+    let mut policy_id = POLICY_BOARD_RESOLUTION;
+    let mut q_buf = [0u8; 68];
+    q_buf[0..4].copy_from_slice(&const { selector("getFunctionAuth(address,bytes4)") });
+    q_buf[16..36].copy_from_slice(&target);
+    q_buf[36..40].copy_from_slice(&sel);
+    if let Ok(raw) = call::static_call_raw(&charter, &q_buf) {
+        if raw.len() >= 32 && raw[0..32] != [0u8; 32] {
+            policy_id.copy_from_slice(&raw[0..32]);
+        }
+    }
+
+    let caller = context::msg_sender();
+    let action_hash = ActionHasher::<160>::new(&self_addr, &TAG_CORP_EXECUTE)
+        .push_address(&target)
+        .push_bytes_digest(sub_cd)
+        .finish();
+    verify_and_consume_auth(&registry, &auth_obj, &charter, &policy_id, &action_hash, &caller)?;
+
+    guard_and_promote_outbound_hfs(&target)?;
+    let out = call::call_raw(&target, sub_cd)?;
+    ret::write(out);
+    promote_pending_hfs_if_any(&target);
+    events::emit(&[EXECUTED_CALL, addr_topic(&target)], &sel);
+    Ok(())
+}
+
+/// Store or clear a PQ-wrapped (`ML-KEM-1024 + X25519` / `secp256k1`) corporate E2EE key envelope
+/// for an appointed Director or Executive Officer's Natural Person `Identity`.
+fn handle_set_corporate_officer_key_seal(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    if get_person_type_internal() != PERSON_TYPE_CORPORATE {
+        return Err(ERR_NOT_BODY_CORPORATE);
+    }
+    require_authorized()?;
+    let officer_id = args.address(0).ok_or(-3)?;
+    let sealed_bytes = args.dynamic_bytes(1).ok_or(-3)?;
+    if officer_id == [0u8; 20] || sealed_bytes.len() > MAX_CORP_KEY_SEAL_LEN {
+        return Err(-23);
+    }
+    let k = corp_key_seal_key(&officer_id);
+    storage::set(k.as_slice(), sealed_bytes);
+    events::emit(
+        &[
+            EV_CORP_OFFICER_KEY_SEALED,
+            addr_topic(&officer_id),
+            u64_topic_id(sealed_bytes.len() as u64),
+        ],
+        &[],
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_get_corporate_officer_key_seal(args: &CalldataReader) -> Result<(), i32> {
+    let officer_id = args.address(0).ok_or(-3)?;
+    let k = corp_key_seal_key(&officer_id);
+    let mut buf = [0u8; MAX_CORP_KEY_SEAL_LEN];
+    let n = storage::get_into(k.as_slice(), &mut buf).unwrap_or(0);
+    // ABI-encode dynamic `bytes`
+    let pad = (32 - (n % 32)) % 32;
+    let total = 64 + n + pad;
+    unsafe {
+        ID_VIEW_OUT[..total].fill(0);
+        ID_VIEW_OUT[31] = 32;
+        ID_VIEW_OUT[56..64].copy_from_slice(&(n as u64).to_be_bytes());
+        ID_VIEW_OUT[64..64 + n].copy_from_slice(&buf[..n]);
+        ret::write(&ID_VIEW_OUT[..total]);
+    }
+    Ok(())
+}
+
+fn handle_person_type(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_u64_word(get_person_type_internal());
+    Ok(())
+}
+
+fn handle_lifecycle_state(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_u64_word(get_lifecycle_state_internal());
+    Ok(())
+}
+
+fn handle_is_active(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_bool(is_identity_active());
+    Ok(())
+}
+
+fn handle_takeover_verifier(_args: &CalldataReader) -> Result<(), i32> {
+    let v = storage::get_address(KEY_TAKEOVER_VERIFIER).unwrap_or([0u8; 20]);
+    ret::write_address(&v);
+    Ok(())
+}
+
+fn handle_corporate_charter(_args: &CalldataReader) -> Result<(), i32> {
+    let c = storage::get_address(KEY_CORP_CHARTER).unwrap_or([0u8; 20]);
+    ret::write_address(&c);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3868,7 +4355,10 @@ mod tests {
         mock::transact_as(alice_eoa, alice_id, &init_cd).unwrap();
 
         let ver = mock::transact_as(alice_eoa, alice_id, &selector("identityVersion()")).unwrap();
-        assert_eq!(u64::from_be_bytes(ver[24..32].try_into().unwrap()), 8);
+        assert_eq!(
+            u64::from_be_bytes(ver[24..32].try_into().unwrap()),
+            IDENTITY_ABI_VERSION
+        );
 
         let fn_out = mock::transact_as(alice_eoa, alice_id, &selector("fullName()")).unwrap();
         let fn_len = u64::from_be_bytes(fn_out[56..64].try_into().unwrap()) as usize;
@@ -4344,5 +4834,229 @@ mod tests {
         assert_eq!(&ok_exec[12..32], &alice_id);
         let cnt_final = mock::transact_as(rec_sess, alice_id, &selector("activePasskeyCount()")).unwrap();
         assert_eq!(u64::from_be_bytes(cnt_final[24..32].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn pending_natural_person_takeover_and_body_corporate_charter_lifecycle() {
+        use hps_sdk::governance::ROLE_CEO;
+        use hps_sdk::pq::slx_crypto::sovereign::{secp_eoa20_from_priv32, secp_sign_recoverable65};
+
+        mock::reset();
+        let mano_id = [0xA1; 20];
+        let corp_id = [0xC0; 20];
+        let charter_hps = [0xC1; 20];
+        let reg_hps = [0xD1; 20];
+        let target_hps = [0xE1; 20];
+        let node_deployer = [0x11; 20];
+        let stranger = [0x99; 20];
+        let mano_sess = [0x22; 20];
+
+        let takeover_priv = [0x55u8; 32];
+        let takeover_verifier = secp_eoa20_from_priv32(&takeover_priv).unwrap();
+        let wrong_priv = [0x66u8; 32];
+
+        mock::register_hps(mano_id, dispatch_calldata);
+        mock::register_hps(corp_id, dispatch_calldata);
+        mock::register_hps_with_code_hash(target_hps, [0x77; 32], | _cd | {
+            ret::write_address(&context::msg_sender());
+            0
+        });
+
+        // Mock CorporateCharter: starts inactive (storage flag in charter_hps), becomes active when toggled,
+        // and grants ROLE_CEO to `mano_id`.
+        mock::register_hps_with_code_hash(charter_hps, [0x88; 32], |cd| {
+            let sel = [cd[0], cd[1], cd[2], cd[3]];
+            if sel == selector("isActive()") {
+                ret::write_bool(storage::get_u64(b"active") == 1);
+                return 0;
+            }
+            if sel == selector("activateMock()") {
+                storage::set_u64(b"active", 1);
+                ret::write_bool(true);
+                return 0;
+            }
+            if sel == selector("hasRole(bytes32,address)") {
+                let mut r = [0u8; 32];
+                r.copy_from_slice(&cd[4..36]);
+                let mut a = [0u8; 20];
+                a.copy_from_slice(&cd[48..68]);
+                ret::write_bool(r == ROLE_CEO && a == [0xA1; 20]);
+                return 0;
+            }
+            ret::write_bool(false);
+            0
+        });
+
+        let encode_abi_dynamic = |sel: [u8; 4], head_words: Vec<[u8; 32]>, tails: Vec<Vec<u8>>| -> Vec<u8> {
+            let mut out = Vec::from(&sel[..]);
+            let head_bytes = head_words.len() * 32;
+            let mut cur_tail_off = head_bytes;
+            let mut tail_idx = 0usize;
+            for w in &head_words {
+                if w == &[0xFF; 32] {
+                    let mut ow = [0u8; 32];
+                    ow[24..32].copy_from_slice(&(cur_tail_off as u64).to_be_bytes());
+                    out.extend_from_slice(&ow);
+                    let t_len = tails[tail_idx].len();
+                    let pad = (32 - (t_len % 32)) % 32;
+                    cur_tail_off += 32 + t_len + pad;
+                    tail_idx += 1;
+                } else {
+                    out.extend_from_slice(w);
+                }
+            }
+            for t in &tails {
+                let mut lw = [0u8; 32];
+                lw[24..32].copy_from_slice(&(t.len() as u64).to_be_bytes());
+                out.extend_from_slice(&lw);
+                out.extend_from_slice(t);
+                let pad = (32 - (t.len() % 32)) % 32;
+                out.resize(out.len() + pad, 0);
+            }
+            out
+        };
+        let addr_w = |a: [u8; 20]| -> [u8; 32] {
+            let mut w = [0u8; 32];
+            w[12..32].copy_from_slice(&a);
+            w
+        };
+
+        // 1. Node pre-deploys `mano_id` in PENDING_TAKEOVER
+        let init_pending_cd = encode_abi_dynamic(
+            selector("initializePendingNaturalPerson(string,string,string,address)"),
+            vec![[0xFF; 32], [0xFF; 32], [0xFF; 32], addr_w(takeover_verifier)],
+            vec![b"mano".to_vec(), b"mano".to_vec(), b"Manogaran Thanabalan".to_vec()],
+        );
+        mock::transact_as(node_deployer, mano_id, &init_pending_cd).unwrap();
+
+        assert_eq!(
+            mock::transact_as(node_deployer, mano_id, &selector("isActive()")).unwrap()[31],
+            0
+        );
+        assert_eq!(
+            mock::transact_as(node_deployer, mano_id, &selector("lifecycleState()")).unwrap()[31],
+            1
+        );
+        // Neither node_deployer nor stranger can execute from `mano_id` while PENDING_TAKEOVER!
+        let exec_target_cd = encode_exec(target_hps, &[1, 2, 3, 4]);
+        assert_eq!(
+            mock::transact_as(node_deployer, mano_id, &exec_target_cd),
+            Err(ERR_IDENTITY_PENDING_TAKEOVER)
+        );
+        assert_eq!(
+            mock::transact_as(stranger, mano_id, &exec_target_cd),
+            Err(ERR_IDENTITY_PENDING_TAKEOVER)
+        );
+
+        // 2. Node pre-deploys `corp_id` (`Superlexicon Pte. Ltd.`) owned by `charter_hps` (currently inactive!)
+        let secp64 = [0x42u8; 64];
+        let ed32 = ED25519_BASEPOINT_BYTES;
+        let init_corp_cd = encode_abi_dynamic(
+            selector("initializeBodyCorporate(address,address,string,string,string,bytes,bytes32,bytes)"),
+            vec![
+                addr_w(charter_hps),
+                addr_w(reg_hps),
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                ed32,
+                [0xFF; 32],
+            ],
+            vec![
+                b"superlexicon".to_vec(),
+                b"superlexicon".to_vec(),
+                b"Superlexicon Pte. Ltd.".to_vec(),
+                secp64.to_vec(),
+                Vec::new(),
+            ],
+        );
+        mock::transact_as(node_deployer, corp_id, &init_corp_cd).unwrap();
+        assert_eq!(
+            mock::transact_as(node_deployer, corp_id, &selector("personType()")).unwrap()[31],
+            2
+        );
+        // While CorporateCharter is unratified (`isActive() == false`), `corp_id` is ALSO inactive!
+        assert_eq!(
+            mock::transact_as(node_deployer, corp_id, &selector("isActive()")).unwrap()[31],
+            0
+        );
+        assert_eq!(
+            mock::transact_as(mano_id, corp_id, &exec_target_cd),
+            Err(ERR_IDENTITY_PENDING_TAKEOVER)
+        );
+
+        // 3. Stranger attempts takeover of `mano_id` with wrong secret -> REJECTED!
+        let build_claim_cd = |priv_k: &[u8; 32]| -> Vec<u8> {
+            let mut pre = [0u8; 259];
+            pre[0..23].copy_from_slice(b"SLX_NATURAL_TAKEOVER_V1");
+            pre[23..39].copy_from_slice(&[0u8; 16]); // mock chain_id = 0
+            pre[39..59].copy_from_slice(&mano_id);
+            pre[59..79].copy_from_slice(&mano_sess);
+            pre[79..111].copy_from_slice(&hps_sdk::crypto::keccak256_host(&secp64));
+            pre[111..143].copy_from_slice(&ed32);
+            pre[143..175].copy_from_slice(&hps_sdk::crypto::keccak256_host(&[]));
+            pre[175..207].copy_from_slice(&hps_sdk::crypto::keccak256_host(&[]));
+            pre[207..227].copy_from_slice(&[0u8; 20]);
+            pre[227..259].copy_from_slice(&hps_sdk::crypto::keccak256_host(&[]));
+            let digest = hps_sdk::crypto::keccak256_host(&pre);
+            let sig65 = secp_sign_recoverable65(priv_k, &digest).unwrap();
+            encode_abi_dynamic(
+                selector("claimNaturalPersonOwnership(address,bytes,bytes32,bytes,bytes,address,bytes,bytes)"),
+                vec![
+                    addr_w(mano_sess),
+                    [0xFF; 32],
+                    ed32,
+                    [0xFF; 32],
+                    [0xFF; 32],
+                    [0u8; 32],
+                    [0xFF; 32],
+                    [0xFF; 32],
+                ],
+                vec![
+                    secp64.to_vec(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    sig65.to_vec(),
+                ],
+            )
+        };
+
+        assert_eq!(
+            mock::transact_as(stranger, mano_id, &build_claim_cd(&wrong_priv)),
+            Err(ERR_INVALID_TAKEOVER_PROOF)
+        );
+
+        // 4. Intended owner (`Manogaran Thanabalan`) claims `mano_id` -> verifier wiped & `isActive() == true`!
+        mock::transact_as(mano_sess, mano_id, &build_claim_cd(&takeover_priv)).unwrap();
+        assert_eq!(
+            mock::transact_as(mano_sess, mano_id, &selector("isActive()")).unwrap()[31],
+            1
+        );
+        assert_eq!(
+            mock::transact_as(mano_sess, mano_id, &selector("takeoverVerifier()")).unwrap()[12..32],
+            [0u8; 20]
+        );
+        let res_mano = mock::transact_as(mano_sess, mano_id, &exec_target_cd).unwrap();
+        assert_eq!(&res_mano[12..32], &mano_id);
+
+        // 5. Once CorporateCharter is ratified (`activateMock()`), `corp_id` automatically becomes ACTIVE
+        //    and `mano_id` (holding ROLE_CEO) can execute through `corp_id` while `stranger` is rejected!
+        mock::transact_as(mano_id, charter_hps, &selector("activateMock()")).unwrap();
+        assert_eq!(
+            mock::transact_as(mano_sess, corp_id, &selector("isActive()")).unwrap()[31],
+            1
+        );
+        assert_eq!(mock::transact_as(stranger, corp_id, &exec_target_cd), Err(-21));
+        let exec_corp_via_mano = encode_exec(corp_id, &exec_target_cd);
+        let res_corp = mock::transact_as(mano_sess, mano_id, &exec_corp_via_mano).unwrap();
+        assert_eq!(&res_corp[12..32], &corp_id);
+        // Officer cannot use `corp_id.execute` to call `charter_hps` directly without formal Charter Auth!
+        let bypass_cd = encode_exec(charter_hps, &[1, 2, 3, 4]);
+        assert_eq!(
+            mock::transact_as(mano_id, corp_id, &bypass_cd),
+            Err(ERR_CHARTER_BYPASS_FORBIDDEN)
+        );
     }
 }

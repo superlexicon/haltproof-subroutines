@@ -27,18 +27,19 @@ use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::governance::{
     company_group_channel_hash, compute_sha_doc_hash, is_confusable_superlexicon_name,
-    query_sovereign_charter, require_approved_hfs_code_hash, require_valid_authorization_hps,
-    require_valid_identity, verify_and_consume_auth, ActionHasher, AuthorizedModuleSpec,
-    FunctionAuthRule, PolicySpec, ShareClassSpec, StageSpec, ACTION_ACTIVATE_CHARTER,
-    ACTION_ADD_DIRECTOR, ACTION_AUTHORIZE_MODULE, ACTION_DEFINE_ROLE, ACTION_GRANT_AUDITOR_KEY,
-    ACTION_GRANT_ROLE, ACTION_REGISTER_SHARE_CLASS, ACTION_REMOVE_DIRECTOR, ACTION_REVOKE_ROLE,
-    ACTION_ROTATE_AUDIT_KEY, ACTION_SET_ACCOUNTING_LEDGER, ACTION_SET_FUNCTION_AUTH,
-    ACTION_SET_TREASURY, CAP_EQUITY_SETTLEMENT, CAP_IFRS_RECORDER, CAP_MERCHANT_PAYMENT,
-    CHARTER_STATE_ACTIVE, CHARTER_STATE_PENDING_RATIFICATION, CHARTER_STATE_UNINITIALIZED,
-    ERR_CHARTER_ALREADY_ACTIVE, ERR_CHARTER_MISMATCH, ERR_CHARTER_NOT_ACTIVE,
-    ERR_DIRECTOR_CONSENT_REQUIRED, ERR_FUNCTION_AUTH_NOT_SET, ERR_GOVERNANCE_DOWNGRADE,
-    ERR_MESSAGING_NOT_CONFIGURED, ERR_NOT_ACTIVE_DIRECTOR, ERR_NOT_EXISTING_SHAREHOLDER,
-    ERR_NOT_SUBGROUP_MEMBER, ERR_NO_BIDS_IN_STAGE, ERR_POLICY_INVALID, ERR_RESERVED_ENTITY_NAME,
+    query_sovereign_charter, require_approved_hfs_code_hash, require_provisioned_or_valid_identity,
+    require_valid_authorization_hps, require_valid_identity, verify_and_consume_auth, ActionHasher,
+    AuthorizedModuleSpec, FunctionAuthRule, PolicySpec, ShareClassSpec, StageSpec,
+    ACTION_ACTIVATE_CHARTER, ACTION_ADD_DIRECTOR, ACTION_AUTHORIZE_MODULE, ACTION_DEFINE_ROLE,
+    ACTION_GRANT_AUDITOR_KEY, ACTION_GRANT_ROLE, ACTION_REGISTER_SHARE_CLASS,
+    ACTION_REMOVE_DIRECTOR, ACTION_REVOKE_ROLE, ACTION_ROTATE_AUDIT_KEY,
+    ACTION_SET_ACCOUNTING_LEDGER, ACTION_SET_FUNCTION_AUTH, ACTION_SET_TREASURY,
+    CAP_EQUITY_SETTLEMENT, CAP_IFRS_RECORDER, CAP_MERCHANT_PAYMENT, CHARTER_STATE_ACTIVE,
+    CHARTER_STATE_PENDING_RATIFICATION, CHARTER_STATE_UNINITIALIZED, ERR_CHARTER_ALREADY_ACTIVE,
+    ERR_CHARTER_MISMATCH, ERR_CHARTER_NOT_ACTIVE, ERR_DIRECTOR_CONSENT_REQUIRED,
+    ERR_FUNCTION_AUTH_NOT_SET, ERR_GOVERNANCE_DOWNGRADE, ERR_MESSAGING_NOT_CONFIGURED,
+    ERR_NOT_ACTIVE_DIRECTOR, ERR_NOT_EXISTING_SHAREHOLDER, ERR_NOT_SUBGROUP_MEMBER,
+    ERR_NO_BIDS_IN_STAGE, ERR_POLICY_INVALID, ERR_RESERVED_ENTITY_NAME,
     ERR_RESERVED_GOVERNANCE_ROLE, ERR_ROLE_NOT_DEFINED, ERR_SHA_SIGNATURE_REQUIRED,
     ERR_STALE_CAPITAL_SNAPSHOT, ERR_SUBGROUP_ALREADY_EXISTS, ERR_SUBGROUP_NOT_FOUND,
     ERR_UNAUTHORIZED_MODULE, HFS_TYPE_CORPORATE_SOCIAL_GROUP, HFS_TYPE_IFRS_LEDGER,
@@ -46,9 +47,9 @@ use hps_sdk::governance::{
     MAX_ENCODED_POLICY_BYTES, MAX_MEMBERS_PER_STAGE, MAX_SHARE_CLASSES, POLICY_BANK_ORACLE,
     POLICY_BOARD_RESOLUTION, POLICY_FIRST_SHAREHOLDER_RESOLUTION, POLICY_PRODUCT_MANAGEMENT,
     POLICY_SHAREHOLDER_SUPERMAJORITY, POLICY_SHARE_ISSUANCE_AUCTION,
-    POLICY_SHARE_TRANSFER_AUCTION, POLICY_SUPER_GOVERNANCE, ROLE_BANK_ORACLE,
-    ROLE_CHIEF_ACCOUNTANT, ROLE_DIRECTOR, ROLE_PRODUCT_MANAGER, ROLE_SHAREHOLDER,
-    ROLE_TREASURY_MANAGER, SUBGROUP_ALL_MEMBERS,
+    POLICY_SHARE_TRANSFER_AUCTION, POLICY_SUPER_GOVERNANCE, ROLE_BANK_ORACLE, ROLE_CEO,
+    ROLE_CHIEF_ACCOUNTANT, ROLE_COO, ROLE_CTO, ROLE_DIRECTOR, ROLE_PRODUCT_MANAGER,
+    ROLE_SHAREHOLDER, ROLE_TREASURY_MANAGER, SUBGROUP_ALL_MEMBERS,
 };
 use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
@@ -94,9 +95,7 @@ const COMPANY_SUBGROUP_MEMBER_REMOVED: [u8; 32] =
 const COMPANY_GROUP_MESSAGE_POSTED: [u8; 32] =
     event_topic("CompanyGroupMessagePosted(bytes32,bytes32,address)");
 
-const ROLE_CEO: [u8; 32] = keccak256(b"ROLE_CEO");
-const ROLE_COO: [u8; 32] = keccak256(b"ROLE_COO");
-const ROLE_CTO: [u8; 32] = keccak256(b"ROLE_CTO");
+const KEY_CORP_IDENTITY: &[u8] = b"chr:corp_id";
 
 const TAG_SET_POLICY: [u8; 32] = keccak256(b"CHARTER_SET_POLICY");
 const TAG_DEACTIVATE_POLICY: [u8; 32] = keccak256(b"CHARTER_DEACTIVATE_POLICY");
@@ -218,6 +217,8 @@ hps_entry! {
     "hasSignedShareholdersAgreement(address)"                                   => handle_has_signed_sha,
     "shaDocumentHash()"                                                         => handle_sha_document_hash,
     "treasuryAccount()"                                                         => handle_treasury_account,
+    "bindCorporateIdentity(address)"                                            => handle_bind_corporate_identity,
+    "corporateIdentity()"                                                       => handle_corporate_identity,
     "setTreasuryAccount(address,address)"                                       => handle_set_treasury_account,
     "hashSetTreasuryAccount(address)"                                           => handle_hash_set_treasury_account,
     "accountingLedger()"                                                        => handle_accounting_ledger,
@@ -407,7 +408,11 @@ fn validate_and_verify_spec_cached(
                 k += 1;
             }
             if !seen {
-                require_valid_identity(registry, id)?;
+                if storage::get_u64(KEY_INIT) == 0 {
+                    require_provisioned_or_valid_identity(registry, id)?;
+                } else {
+                    require_valid_identity(registry, id)?;
+                }
                 if *verified_len < MAX_MEMBERS_PER_STAGE {
                     verified[*verified_len] = *id;
                     *verified_len += 1;
@@ -1245,7 +1250,7 @@ fn execute_initialize_with_governance(
                 k += 1;
             }
             if !seen {
-                require_valid_identity(registry, &acct)?;
+                require_provisioned_or_valid_identity(registry, &acct)?;
                 if verified_len < MAX_MEMBERS_PER_STAGE {
                     verified[verified_len] = acct;
                     verified_len += 1;
@@ -2530,6 +2535,52 @@ fn handle_treasury_account(_args: &CalldataReader) -> Result<(), i32> {
         .or_else(|| storage::get_address(KEY_INITIALIZER))
         .unwrap_or([0u8; 20]);
     ret::write_address(&tr);
+    Ok(())
+}
+
+/// Bind this `CorporateCharter`'s own `BODY_CORPORATE` `Identity` HFS (`personType == 2`,
+/// `corporateCharter() == self_address()`) once during pending ratification, setting it as
+/// both `corporateIdentity()` and initial `treasuryAccount()`.
+fn handle_bind_corporate_identity(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-57);
+    }
+    if storage::get_u64(KEY_STATE) != CHARTER_STATE_PENDING_RATIFICATION {
+        return Err(ERR_CHARTER_ALREADY_ACTIVE);
+    }
+    if storage::get_address(KEY_CORP_IDENTITY).unwrap_or([0u8; 20]) != [0u8; 20] {
+        return Err(-61);
+    }
+    let init_by = storage::get_address(KEY_INITIALIZER).unwrap_or([0u8; 20]);
+    if context::msg_sender() != init_by {
+        return Err(-61);
+    }
+    let corp_id = args.address(0).ok_or(-3)?;
+    let registry = storage::get_address(KEY_REGISTRY).ok_or(-57)?;
+    require_provisioned_or_valid_identity(&registry, &corp_id)?;
+
+    let chr_q = CallEncoder::<16>::new(const { selector("corporateCharter()") });
+    let Ok(raw) = call::static_call_raw(&corp_id, chr_q.as_slice()) else {
+        return Err(ERR_CHARTER_MISMATCH);
+    };
+    if raw.len() < 32 || &raw[12..32] != &context::self_address() {
+        return Err(ERR_CHARTER_MISMATCH);
+    }
+
+    let old_treas = storage::get_address(KEY_TREASURY).unwrap_or([0u8; 20]);
+    storage::set_address(KEY_CORP_IDENTITY, &corp_id);
+    storage::set_address(KEY_TREASURY, &corp_id);
+    events::emit(
+        &[TREASURY_UPDATED, addr_topic(&old_treas), addr_topic(&corp_id)],
+        &[],
+    );
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_corporate_identity(_args: &CalldataReader) -> Result<(), i32> {
+    let cid = storage::get_address(KEY_CORP_IDENTITY).unwrap_or([0u8; 20]);
+    ret::write_address(&cid);
     Ok(())
 }
 

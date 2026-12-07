@@ -16,9 +16,11 @@
 #![cfg_attr(target_arch = "wasm32", no_main)]
 
 use hps_sdk::abi::CalldataReader;
+use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::crypto::{keccak256_host, verify_secp256k1_eoa};
+use hps_sdk::governance::is_active_charter_director_or_officer;
 use hps_sdk::storage::KeyBuilder;
-use hps_sdk::{context, event_topic, events, hps_entry, ret, storage};
+use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
 
 pub const STATUS_NONE: u8 = 0;
 pub const STATUS_PENDING: u8 = 1;
@@ -33,11 +35,13 @@ const MAX_REQ_CT_LEN: usize = 2304;
 const MAX_BOOT_CT_LEN: usize = 256;
 const MAX_LIST_LIMIT: u64 = 16;
 
-const META_OUT_CAP: usize = 64 + MAX_INBOX_PUB_LEN + MAX_SEAL_LEN + MAX_SEAL_LEN + MAX_BOOT_CT_LEN;
+const META_OUT_CAP: usize =
+    84 + MAX_INBOX_PUB_LEN + MAX_SEAL_LEN + MAX_SEAL_LEN + MAX_BOOT_CT_LEN;
 const LIST_ITEM_MAX: usize = 55 + MAX_REQ_CT_LEN;
 const LIST_OUT_CAP: usize = 16 + (MAX_LIST_LIMIT as usize) * LIST_ITEM_MAX;
 
 const KEY_INIT: &[u8] = b"dv:init";
+const KEY_SOVEREIGN_CHARTER: &[u8] = b"dv:sov_chr";
 const KEY_CEK_EPOCH: &[u8] = b"dv:epoch";
 const KEY_INBOX_PUB: &[u8] = b"dv:inbox_pub";
 const KEY_ADMIN_LIST: &[u8] = b"dv:admins";
@@ -55,17 +59,20 @@ const EV_ACCESS_GRANTED: [u8; 32] =
 const EV_ACCESS_REVOKED: [u8; 32] = event_topic("DiligenceAccessRevoked(address,address,uint64)");
 
 hps_entry! {
-    "initialize(address,bytes,bytes,address,bytes)"    => handle_initialize,
-    "claimBootstrapAdmin(bytes,bytes)"                 => handle_claim_bootstrap_admin,
-    "addAdmin(address,bytes)"                          => handle_add_admin,
-    "removeAdmin(address)"                             => handle_remove_admin,
-    "requestAccess(bytes)"                             => handle_request_access,
-    "grantAccess(address,bytes,uint64)"                => handle_grant_access,
-    "revokeAccess(address)"                            => handle_revoke_access,
-    "rejectRequest(address)"                           => handle_reject_request,
-    "rotateVaultConfig(uint64,bytes,address,bytes)"    => handle_rotate_vault_config,
-    "getVaultMeta(address)"                            => handle_get_vault_meta,
-    "listRequests(uint64,uint64)"                      => handle_list_requests,
+    "initialize(address,bytes,bytes,address,bytes)"            => handle_initialize,
+    "initializeWithCharter(address,bytes,address,bytes)"       => handle_initialize_with_charter,
+    "claimBootstrapAdmin(bytes,bytes)"                         => handle_claim_bootstrap_admin,
+    "sealKeysForCharterAdmin(address,bytes)"                   => handle_seal_keys_for_charter_admin,
+    "addAdmin(address,bytes)"                                  => handle_add_admin,
+    "removeAdmin(address)"                                     => handle_remove_admin,
+    "requestAccess(bytes)"                                     => handle_request_access,
+    "grantAccess(address,bytes,uint64)"                        => handle_grant_access,
+    "revokeAccess(address)"                                    => handle_revoke_access,
+    "rejectRequest(address)"                                   => handle_reject_request,
+    "rotateVaultConfig(uint64,bytes,address,bytes)"            => handle_rotate_vault_config,
+    "sovereignCharter()"                                       => handle_sovereign_charter,
+    "getVaultMeta(address)"                                    => handle_get_vault_meta,
+    "listRequests(uint64,uint64)"                              => handle_list_requests,
 }
 
 fn addr_topic(addr: &[u8; 20]) -> [u8; 32] {
@@ -186,9 +193,35 @@ fn save_admins(admins: &[[u8; 20]; MAX_ADMINS], count: usize) {
     storage::set(KEY_ADMIN_LIST, &raw[..1 + cnt * 20]);
 }
 
+fn is_charter_associated_admin(addr: &[u8; 20]) -> bool {
+    if *addr == [0u8; 20] {
+        return false;
+    }
+    let sov_chr = storage::get_address(KEY_SOVEREIGN_CHARTER).unwrap_or([0u8; 20]);
+    if sov_chr == [0u8; 20] {
+        return false;
+    }
+    let act_cd = CallEncoder::<16>::new(const { selector("isActive()") });
+    if !matches!(call::static_call_bool(&sov_chr, act_cd.as_slice()), Ok(true)) {
+        return false;
+    }
+    // Check if `addr` is the CorporateCharter's own `BODY_CORPORATE` `Identity` (`corporateIdentity()`)
+    let cid_cd = CallEncoder::<16>::new(const { selector("corporateIdentity()") });
+    if let Ok(raw) = call::static_call_raw(&sov_chr, cid_cd.as_slice()) {
+        if raw.len() >= 32 && &raw[12..32] == addr {
+            return true;
+        }
+    }
+    // Or an active consented Director / appointed Executive Officer (`ROLE_CEO`, `ROLE_COO`, `ROLE_CTO`, `ROLE_DATA_ROOM_ADMIN`)
+    is_active_charter_director_or_officer(&sov_chr, addr, false)
+}
+
 fn is_admin(addr: &[u8; 20]) -> bool {
     if *addr == [0u8; 20] {
         return false;
+    }
+    if is_charter_associated_admin(addr) {
+        return true;
     }
     let mut admins = [[0u8; 20]; MAX_ADMINS];
     let cnt = load_admins(&mut admins);
@@ -294,6 +327,42 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+/// Constitutional initializer binding Admin authority directly to `sovereignCharter`
+/// (`Superlexicon Pte. Ltd.` `CorporateCharter` — its active Directors, `ROLE_CEO`, `ROLE_COO`,
+/// `ROLE_CTO`, `ROLE_DATA_ROOM_ADMIN`, and `corporateIdentity()`), with zero temporary custodian EOA.
+fn handle_initialize_with_charter(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 1 {
+        return Err(-13);
+    }
+    let sov_charter = args.address(0).ok_or(-1)?;
+    let inbox_pub = args.dynamic_bytes(1).ok_or(-1)?;
+    let boot_verifier = args.address(2).ok_or(-1)?;
+    let boot_ct = args.dynamic_bytes(3).ok_or(-1)?;
+
+    require_deployed_identity(&sov_charter)?;
+    if inbox_pub.len() < 64 || inbox_pub.len() > MAX_INBOX_PUB_LEN {
+        return Err(-16);
+    }
+    if boot_verifier == [0u8; 20] || boot_ct.is_empty() || boot_ct.len() > MAX_BOOT_CT_LEN {
+        return Err(-17);
+    }
+
+    storage::set_u64(KEY_INIT, 1);
+    storage::set_address(KEY_SOVEREIGN_CHARTER, &sov_charter);
+    storage::set_u64(KEY_CEK_EPOCH, 1);
+    storage::set(KEY_INBOX_PUB, inbox_pub);
+    storage::set(KEY_BOOT_VERIFIER, &boot_verifier);
+    storage::set(KEY_BOOT_CT, boot_ct);
+    storage::set_u64(KEY_BOOT_CLAIMED, 0);
+
+    events::emit(
+        &[EV_INITIALIZED, addr_topic(&sov_charter)],
+        &1u64.to_be_bytes(),
+    );
+    ret::write_u64_word(1);
+    Ok(())
+}
+
 fn handle_claim_bootstrap_admin(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 1 {
         return Err(-11);
@@ -303,6 +372,14 @@ fn handle_claim_bootstrap_admin(args: &CalldataReader) -> Result<(), i32> {
     }
     let caller = context::msg_sender();
     require_deployed_identity(&caller)?;
+
+    // When bound to a Sovereign CorporateCharter (`Superlexicon Pte. Ltd.`), the Charter MUST
+    // already be ratified (`isActive() == true`) and `caller` MUST be an active Charter Director,
+    // C-suite Officer (`CEO`, `COO`, `CTO`, `DATA_ROOM_ADMIN`), or `corporateIdentity()`!
+    let sov_chr = storage::get_address(KEY_SOVEREIGN_CHARTER).unwrap_or([0u8; 20]);
+    if sov_chr != [0u8; 20] && !is_charter_associated_admin(&caller) {
+        return Err(-26);
+    }
 
     let sig_slice = args.dynamic_bytes(0).ok_or(-1)?;
     let new_seal = args.dynamic_bytes(1).ok_or(-1)?;
@@ -335,13 +412,49 @@ fn handle_claim_bootstrap_admin(args: &CalldataReader) -> Result<(), i32> {
         return Err(-23);
     }
 
-    upsert_admin_entry(&caller, new_seal)?;
+    if sov_chr != [0u8; 20] {
+        let sk = admin_seal_key(&caller);
+        storage::set(sk.as_slice(), new_seal);
+    } else {
+        upsert_admin_entry(&caller, new_seal)?;
+    }
     storage::set_u64(KEY_BOOT_CLAIMED, 1);
     storage::set(KEY_BOOT_CT, &[]);
     storage::set(KEY_BOOT_VERIFIER, &[]);
 
     events::emit(&[EV_ADMIN_ADDED, addr_topic(&caller), addr_topic(&caller)], &[]);
     ret::write_u64_word(1);
+    Ok(())
+}
+
+/// Store or refresh the PQ-wrapped `{ slidesCek32, inboxSeed32 }` key seal for an active
+/// `sovereignCharter` Director, appointed Executive Officer (`CEO`, `COO`, `CTO`, `DATA_ROOM_ADMIN`),
+/// or `corporateIdentity()`. Does not add them to the standalone `KEY_ADMIN_LIST`, so removing
+/// their role/directorship on `CorporateCharter` automatically revokes their Admin authority!
+fn handle_seal_keys_for_charter_admin(args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_admin_caller()?;
+    let officer_id = args.address(0).ok_or(-1)?;
+    let new_seal = args.dynamic_bytes(1).ok_or(-1)?;
+    require_deployed_identity(&officer_id)?;
+    if !is_charter_associated_admin(&officer_id) {
+        return Err(-26);
+    }
+    if new_seal.is_empty() || new_seal.len() > MAX_SEAL_LEN {
+        return Err(-14);
+    }
+    let sk = admin_seal_key(&officer_id);
+    storage::set(sk.as_slice(), new_seal);
+    events::emit(
+        &[EV_ADMIN_ADDED, addr_topic(&officer_id), addr_topic(&caller)],
+        &[],
+    );
+    ret::write_u64_word(1);
+    Ok(())
+}
+
+fn handle_sovereign_charter(_args: &CalldataReader) -> Result<(), i32> {
+    let sov = storage::get_address(KEY_SOVEREIGN_CHARTER).unwrap_or([0u8; 20]);
+    ret::write_address(&sov);
     Ok(())
 }
 
@@ -592,6 +705,9 @@ fn handle_get_vault_meta(args: &CalldataReader) -> Result<(), i32> {
     pos += grant_seal_len;
     out[pos..pos + boot_ct_len].copy_from_slice(&boot_ct_buf[..boot_ct_len]);
     pos += boot_ct_len;
+    let sov_chr = storage::get_address(KEY_SOVEREIGN_CHARTER).unwrap_or([0u8; 20]);
+    out[pos..pos + 20].copy_from_slice(&sov_chr);
+    pos += 20;
 
     ret::write(&out[..pos]);
     Ok(())
@@ -792,5 +908,177 @@ mod tests {
         let meta_after = mock::transact_as([0u8; 20], vault_addr, meta_cd.as_slice()).unwrap();
         assert_eq!(meta_after[19], STATUS_REVOKED);
         assert_eq!(u16::from_be_bytes([meta_after[56], meta_after[57]]), 0);
+    }
+
+    #[test]
+    fn charter_bound_admins_require_ratification_and_auto_revoke_on_role_removal() {
+        use hps_sdk::governance::{ROLE_CEO, ROLE_CTO};
+        use hps_sdk::pq::slx_crypto::sovereign::{secp_eoa20_from_priv32, secp_sign_recoverable65};
+
+        mock::reset();
+        let vault_addr = [0xAA; 20];
+        let charter_addr = [0xC1; 20];
+        let mano_id = [0xA1; 20];
+        let cto_id = [0xA2; 20];
+        let viewer_id = [0xB1; 20];
+        let stranger_id = [0xEE; 20];
+
+        let boot_priv = [0x77u8; 32];
+        let boot_verifier = secp_eoa20_from_priv32(&boot_priv).unwrap();
+
+        mock::register_hps(vault_addr, dispatch_calldata);
+        for id in [mano_id, cto_id, viewer_id, stranger_id] {
+            mock::register_hps_with_code_hash(id, [0x11; 32], |_| 0);
+        }
+        mock::register_hps_with_code_hash(charter_addr, [0x88; 32], |cd| {
+            let sel = [cd[0], cd[1], cd[2], cd[3]];
+            if sel == selector("isActive()") {
+                ret::write_bool(storage::get_u64(b"act") == 1);
+                return 0;
+            }
+            if sel == selector("ratifyMock()") {
+                storage::set_u64(b"act", 1);
+                return 0;
+            }
+            if sel == selector("setCtoMock(bool)") {
+                storage::set_u64(b"cto", u64::from(cd[35] == 1));
+                return 0;
+            }
+            if sel == selector("hasRole(bytes32,address)") {
+                let mut r = [0u8; 32];
+                r.copy_from_slice(&cd[4..36]);
+                let mut a = [0u8; 20];
+                a.copy_from_slice(&cd[48..68]);
+                let ok = (r == ROLE_CEO && a == [0xA1; 20])
+                    || (r == ROLE_CTO && a == [0xA2; 20] && storage::get_u64(b"cto") == 1);
+                ret::write_bool(ok);
+                return 0;
+            }
+            ret::write_bool(false);
+            0
+        });
+
+        // Initialize DiligenceVault bound to `charter_addr` (no temporary custodian EOA!)
+        let inbox_pub = [0x22u8; 64];
+        let boot_ct = [0x33u8; 92];
+        let mut init_cd = Vec::from(&selector("initializeWithCharter(address,bytes,address,bytes)")[..]);
+        let mut w_chr = [0u8; 32];
+        w_chr[12..32].copy_from_slice(&charter_addr);
+        let mut w_off1 = [0u8; 32];
+        w_off1[31] = 128;
+        let mut w_bv = [0u8; 32];
+        w_bv[12..32].copy_from_slice(&boot_verifier);
+        let mut w_off2 = [0u8; 32];
+        w_off2[31] = 224;
+        init_cd.extend_from_slice(&w_chr);
+        init_cd.extend_from_slice(&w_off1);
+        init_cd.extend_from_slice(&w_bv);
+        init_cd.extend_from_slice(&w_off2);
+        let mut l1 = [0u8; 32];
+        l1[31] = 64;
+        init_cd.extend_from_slice(&l1);
+        init_cd.extend_from_slice(&inbox_pub);
+        let mut l2 = [0u8; 32];
+        l2[31] = 92;
+        init_cd.extend_from_slice(&l2);
+        init_cd.extend_from_slice(&boot_ct);
+        init_cd.resize(init_cd.len() + 4, 0);
+
+        mock::transact_as(mano_id, vault_addr, &init_cd).unwrap();
+
+        let build_claim = |caller: [u8; 20], seal: &[u8]| -> Vec<u8> {
+            let seal_hash = keccak256_host(seal);
+            let mut pre = [0u8; 23 + 20 + 20 + 32];
+            pre[0..23].copy_from_slice(b"SLX_DILIGENCE_CLAIM_V1:");
+            pre[23..43].copy_from_slice(&vault_addr);
+            pre[43..63].copy_from_slice(&caller);
+            pre[63..95].copy_from_slice(&seal_hash);
+            let sig65 = secp_sign_recoverable65(&boot_priv, &keccak256_host(&pre)).unwrap();
+            let mut cd = Vec::from(&selector("claimBootstrapAdmin(bytes,bytes)")[..]);
+            let mut o0 = [0u8; 32];
+            o0[31] = 64;
+            let mut o1 = [0u8; 32];
+            o1[31] = 192;
+            cd.extend_from_slice(&o0);
+            cd.extend_from_slice(&o1);
+            let mut ls = [0u8; 32];
+            ls[31] = 65;
+            cd.extend_from_slice(&ls);
+            cd.extend_from_slice(&sig65);
+            cd.resize(cd.len() + 31, 0);
+            let mut ln = [0u8; 32];
+            ln[24..32].copy_from_slice(&(seal.len() as u64).to_be_bytes());
+            cd.extend_from_slice(&ln);
+            cd.extend_from_slice(seal);
+            cd.resize(cd.len() + (32 - (seal.len() % 32)) % 32, 0);
+            cd
+        };
+
+        let mano_seal = [0x99u8; 96];
+        // 1. Before Charter ratification, even `mano_id` with valid bootstrap secret CANNOT claim!
+        assert_eq!(
+            mock::transact_as(mano_id, vault_addr, &build_claim(mano_id, &mano_seal)),
+            Err(-26)
+        );
+
+        // 2. Ratify Superlexicon CorporateCharter -> stranger still rejected, `mano_id` (ROLE_CEO) succeeds!
+        mock::transact_as(mano_id, charter_addr, &selector("ratifyMock()")).unwrap();
+        assert_eq!(
+            mock::transact_as(stranger_id, vault_addr, &build_claim(stranger_id, &mano_seal)),
+            Err(-26)
+        );
+        mock::transact_as(mano_id, vault_addr, &build_claim(mano_id, &mano_seal)).unwrap();
+
+        // 3. Appoint CTO on CorporateCharter -> CTO is immediately `isViewerAdmin == true`, and Mano seals keys for CTO!
+        let set_cto_on = CallEncoder::<64>::new(selector("setCtoMock(bool)")).push_bool(true);
+        mock::transact_as(mano_id, charter_addr, set_cto_on.as_slice()).unwrap();
+
+        let cto_seal = [0xAAu8; 96];
+        let mut seal_cto_cd = Vec::from(&selector("sealKeysForCharterAdmin(address,bytes)")[..]);
+        let mut wc = [0u8; 32];
+        wc[12..32].copy_from_slice(&cto_id);
+        let mut wo = [0u8; 32];
+        wo[31] = 64;
+        seal_cto_cd.extend_from_slice(&wc);
+        seal_cto_cd.extend_from_slice(&wo);
+        let mut lc = [0u8; 32];
+        lc[31] = 96;
+        seal_cto_cd.extend_from_slice(&lc);
+        seal_cto_cd.extend_from_slice(&cto_seal);
+        mock::transact_as(mano_id, vault_addr, &seal_cto_cd).unwrap();
+
+        // CTO grants access to `viewer_id`!
+        let mut grant_cd = Vec::from(&selector("grantAccess(address,bytes,uint64)")[..]);
+        let mut wv = [0u8; 32];
+        wv[12..32].copy_from_slice(&viewer_id);
+        let mut wg = [0u8; 32];
+        wg[31] = 96;
+        let mut we = [0u8; 32];
+        we[24..32].copy_from_slice(&1_950_000_000u64.to_be_bytes());
+        grant_cd.extend_from_slice(&wv);
+        grant_cd.extend_from_slice(&wg);
+        grant_cd.extend_from_slice(&we);
+        let mut lg = [0u8; 32];
+        lg[31] = 64;
+        grant_cd.extend_from_slice(&lg);
+        grant_cd.extend_from_slice(&[0x55u8; 64]);
+        mock::transact_as(cto_id, vault_addr, &grant_cd).unwrap();
+
+        // 4. Remove CTO from CorporateCharter -> CTO immediately loses `isViewerAdmin`, `adminSealLen == 0`, and cannot revoke!
+        let set_cto_off = CallEncoder::<64>::new(selector("setCtoMock(bool)")).push_bool(false);
+        mock::transact_as(mano_id, charter_addr, set_cto_off.as_slice()).unwrap();
+
+        let meta_cto = mock::transact_as(
+            cto_id,
+            vault_addr,
+            CallEncoder::<64>::new(selector("getVaultMeta(address)"))
+                .push_address(&cto_id)
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(meta_cto[17], 0); // isViewerAdmin == false
+        assert_eq!(u16::from_be_bytes([meta_cto[54], meta_cto[55]]), 0); // adminSeal hidden!
+        let rev_cd = CallEncoder::<64>::new(selector("revokeAccess(address)")).push_address(&viewer_id);
+        assert_eq!(mock::transact_as(cto_id, vault_addr, rev_cd.as_slice()), Err(-12));
     }
 }

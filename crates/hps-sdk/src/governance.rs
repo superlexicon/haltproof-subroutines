@@ -33,6 +33,19 @@ pub const CONSTITUTION_STATE_UNINITIALIZED: u64 = CHARTER_STATE_UNINITIALIZED;
 pub const CONSTITUTION_STATE_PENDING_RATIFICATION: u64 = CHARTER_STATE_PENDING_RATIFICATION;
 pub const CONSTITUTION_STATE_ACTIVE: u64 = CHARTER_STATE_ACTIVE;
 
+/// Legal personhood classification of an abstracted `Identity` Haltproof Subroutine.
+pub const PERSON_TYPE_NATURAL: u64 = 1;
+pub const PERSON_TYPE_CORPORATE: u64 = 2;
+
+/// Lifecycle states of an `Identity` Haltproof Subroutine:
+/// - `IDENTITY_STATE_PENDING_TAKEOVER (1)`: Pre-deployed on behalf of an intended natural person
+///   (or a body corporate whose `CorporateCharter` is still `PENDING_RATIFICATION`). Cannot execute
+///   any outbound calls or sign `Authorization`s until claimed/ratified.
+/// - `IDENTITY_STATE_ACTIVE (2)`: Claimed by the intended owner (or backed by an active `CorporateCharter`).
+pub const IDENTITY_STATE_UNINITIALIZED: u64 = 0;
+pub const IDENTITY_STATE_PENDING_TAKEOVER: u64 = 1;
+pub const IDENTITY_STATE_ACTIVE: u64 = 2;
+
 /// Special `required_weight` sentinel on a role-backed `StageSpec` requiring unanimous approval
 /// from all currently assigned members of the stage's role(s) (with `>= 1` active member).
 pub const ROLE_ALL_MEMBERS_WEIGHT: u64 = u64::MAX;
@@ -118,6 +131,7 @@ pub const HFS_TYPE_LEXI_WORLD_CUP: [u8; 32] = hfs_type_id(b"LEXI_WORLD_CUP");
 pub const HFS_TYPE_WORLD_CUP_PUSD_POOL: [u8; 32] = hfs_type_id(b"WORLD_CUP_PUSD_POOL");
 pub const HFS_TYPE_WEATHER_ORACLE: [u8; 32] = hfs_type_id(b"WEATHER_ORACLE");
 pub const HFS_TYPE_WEATHER_INSURANCE: [u8; 32] = hfs_type_id(b"WEATHER_INSURANCE");
+pub const HFS_TYPE_DILIGENCE_VAULT: [u8; 32] = hfs_type_id(b"DILIGENCE_VAULT");
 
 /// Canonical company-wide and developer subgroup slugs on `CorporateCharter`.
 pub const SUBGROUP_ALL_MEMBERS: [u8; 32] = keccak256(b"ALL_MEMBERS");
@@ -126,6 +140,10 @@ pub const SUBGROUP_DEVELOPERS: [u8; 32] = keccak256(b"developers");
 /// Canonical governance & administrative Role IDs defined in `CorporateCharter`.
 pub const ROLE_SHAREHOLDER: [u8; 32] = keccak256(b"ROLE_SHAREHOLDER");
 pub const ROLE_DIRECTOR: [u8; 32] = keccak256(b"ROLE_DIRECTOR");
+pub const ROLE_CEO: [u8; 32] = keccak256(b"ROLE_CEO");
+pub const ROLE_COO: [u8; 32] = keccak256(b"ROLE_COO");
+pub const ROLE_CTO: [u8; 32] = keccak256(b"ROLE_CTO");
+pub const ROLE_DATA_ROOM_ADMIN: [u8; 32] = keccak256(b"ROLE_DATA_ROOM_ADMIN");
 pub const ROLE_PRODUCT_MANAGER: [u8; 32] = keccak256(b"ROLE_PRODUCT_MANAGER");
 pub const ROLE_TREASURY_MANAGER: [u8; 32] = keccak256(b"ROLE_TREASURY_MANAGER");
 pub const ROLE_CHIEF_ACCOUNTANT: [u8; 32] = keccak256(b"ROLE_CHIEF_ACCOUNTANT");
@@ -831,6 +849,112 @@ pub fn require_valid_identity(registry: &[u8; 20], identity: &[u8; 20]) -> Resul
         Ok(true) => Ok(()),
         _ => Err(ERR_INVALID_IDENTITY),
     }
+}
+
+/// Verify via read-only `static_call` into `IdentityRegistry` that `identity` is either:
+/// - already active (`isValidIdentity(address) == true`), OR
+/// - pre-deployed / provisioned pending intended-owner takeover (`isProvisionedOrValidIdentity(address) == true`).
+///
+/// Used ONLY for passive initial beneficiary / nominee slots at construction (`AssetLedger` initial
+/// share allocations and `CorporateCharter` initial pending-ratification roles); never used to
+/// authorize an active transaction caller.
+pub fn require_provisioned_or_valid_identity(
+    registry: &[u8; 20],
+    identity: &[u8; 20],
+) -> Result<(), i32> {
+    if *registry == [0u8; 20] || *identity == [0u8; 20] {
+        return Err(ERR_INVALID_IDENTITY);
+    }
+    let cd_prov =
+        CallEncoder::<64>::new(const { selector("isProvisionedOrValidIdentity(address)") })
+            .push_address(identity);
+    if let Ok(true) = call::static_call_bool(registry, cd_prov.as_slice()) {
+        return Ok(());
+    }
+    require_valid_identity(registry, identity)
+}
+
+/// Normalize a raw UTF-8 nickname into a canonical case-insensitive trimmed key (`1..=32` bytes).
+/// Trims leading/trailing ASCII whitespace and maps ASCII `'A'..='Z'` -> `'a'..='z'`.
+/// Returns `None` if empty after trimming, longer than `32` bytes, or contains ASCII control chars.
+pub fn normalize_nickname_key(raw: &[u8], out: &mut [u8; 32]) -> Option<usize> {
+    let mut start = 0usize;
+    let mut end = raw.len();
+    while start < end && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && raw[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let trimmed = &raw[start..end];
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i < trimmed.len() {
+        let b = trimmed[i];
+        if b < 0x20 || b == 0x7f {
+            return None;
+        }
+        out[len] = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+        len += 1;
+        i += 1;
+    }
+    Some(len)
+}
+
+/// Returns `true` iff `charter` is `ACTIVE` (`isActive() == true`) and `actor_identity` is an active
+/// consented Director (`ROLE_DIRECTOR` + `hasDirectorConsented`) OR holds an executive/admin role
+/// (`ROLE_CEO`, `ROLE_COO`, `ROLE_CTO`, `ROLE_TREASURY_MANAGER`, or `ROLE_DATA_ROOM_ADMIN`) on `charter`.
+pub fn is_active_charter_director_or_officer(
+    charter: &[u8; 20],
+    actor_identity: &[u8; 20],
+    include_treasury_mgr: bool,
+) -> bool {
+    if *charter == [0u8; 20] || *actor_identity == [0u8; 20] {
+        return false;
+    }
+    let act_cd = CallEncoder::<16>::new(const { selector("isActive()") });
+    if !matches!(call::static_call_bool(charter, act_cd.as_slice()), Ok(true)) {
+        return false;
+    }
+    // Check active consented Director (`hasRole` on CorporateCharter also verifies `isValidIdentity`!)
+    let dir_role_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
+        .push_bytes32(&ROLE_DIRECTOR)
+        .push_address(actor_identity);
+    if matches!(call::static_call_bool(charter, dir_role_cd.as_slice()), Ok(true)) {
+        let con_cd = CallEncoder::<64>::new(const { selector("hasDirectorConsented(address)") })
+            .push_address(actor_identity);
+        if matches!(call::static_call_bool(charter, con_cd.as_slice()), Ok(true)) {
+            return true;
+        }
+    }
+    let roles: [&[u8; 32]; 4] = [
+        &ROLE_CEO,
+        &ROLE_COO,
+        &ROLE_CTO,
+        &ROLE_DATA_ROOM_ADMIN,
+    ];
+    let mut i = 0usize;
+    while i < roles.len() {
+        let r_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
+            .push_bytes32(roles[i])
+            .push_address(actor_identity);
+        if matches!(call::static_call_bool(charter, r_cd.as_slice()), Ok(true)) {
+            return true;
+        }
+        i += 1;
+    }
+    if include_treasury_mgr {
+        let tm_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
+            .push_bytes32(&ROLE_TREASURY_MANAGER)
+            .push_address(actor_identity);
+        if matches!(call::static_call_bool(charter, tm_cd.as_slice()), Ok(true)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Verify via read-only `static_call` into `IdentityRegistry` (`isValidAuthorizationHps(address)`) that

@@ -24,7 +24,8 @@ use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::governance::{
     compute_sha_doc_hash, is_authorized_charter_module, oracle_policy_id,
-    query_charter_equity_module, require_approved_hfs_code_hash, require_valid_identity,
+    query_charter_equity_module, require_approved_hfs_code_hash,
+    require_provisioned_or_valid_identity, require_valid_identity,
     validate_charter_capital_auth, verify_and_consume_auction_auth, verify_and_consume_auth,
     verify_and_consume_issuance_auction_auth, ActionHasher, AuctionOrder, ACTION_APPROVE,
     ACTION_CANCEL, ACTION_ISSUE, ACTION_SET_ATTACHED_DEX, ACTION_SUPER, ACTION_TRANSFER,
@@ -487,7 +488,7 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
         let bal = u64::from_be_bytes(bb);
         a_off += 28;
 
-        require_valid_identity(&registry, &id)?;
+        require_provisioned_or_valid_identity(&registry, &id)?;
         if bal > 0 {
             internal_credit(&id, bal)?;
             total_supply = total_supply.checked_add(bal).ok_or(-15)?;

@@ -16,18 +16,31 @@
 #![cfg_attr(target_arch = "wasm32", no_main)]
 
 use hps_sdk::abi::CalldataReader;
+use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::governance::{
-    oracle_policy_id, verify_and_consume_auth, ActionHasher, ERR_INVALID_IDENTITY,
+    is_confusable_superlexicon_name, normalize_nickname_key, oracle_policy_id,
+    query_sovereign_charter, verify_and_consume_auth, ActionHasher, ERR_INVALID_IDENTITY,
     ERR_UNAPPROVED_CODE_HASH,
 };
 use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
-use hps_sdk::{context, event_topic, events, hps_entry, ret, storage};
+use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
 
 pub const STATUS_UNREGISTERED: u64 = 0;
 pub const STATUS_ACTIVE: u64 = 1;
 pub const STATUS_SUSPENDED: u64 = 2;
 pub const STATUS_REVOKED: u64 = 3;
+pub const STATUS_PENDING_TAKEOVER: u64 = 4;
+
+pub const NICK_STATUS_AVAILABLE: u64 = 0;
+pub const NICK_STATUS_ACTIVE_TAKEN: u64 = 1;
+pub const NICK_STATUS_PENDING_TAKEOVER: u64 = 2;
+pub const NICK_STATUS_RESERVED: u64 = 3;
+
+pub const ERR_NICKNAME_TAKEN: i32 = -57;
+pub const ERR_NICKNAME_RESERVED: i32 = -58;
+pub const ERR_NICKNAME_INVALID: i32 = -59;
+pub const ERR_IDENTITY_STILL_DORMANT: i32 = -60;
 
 const REGISTRY_INITIALIZED: [u8; 32] =
     event_topic("RegistryInitialized(address,bytes32,bytes32,uint64)");
@@ -36,8 +49,12 @@ const IDENTITY_STATUS_CHANGED: [u8; 32] =
 const GOVERNANCE_UPDATED: [u8; 32] = event_topic("RegistryGovernanceUpdated(address,bytes32)");
 const CODE_HASH_ALLOWLIST_UPDATED: [u8; 32] =
     event_topic("CodeHashAllowlistUpdated(bytes32,uint64,bool)");
+const NICKNAME_CLAIMED: [u8; 32] = event_topic("NicknameClaimed(bytes32,address)");
+const NICKNAME_RESERVED: [u8; 32] = event_topic("NicknameReserved(bytes32,address)");
 
 const TAG_REGISTER: [u8; 32] = keccak256(b"REGISTRY_REGISTER_IDENTITY");
+const TAG_REGISTER_PROVISIONED: [u8; 32] = keccak256(b"REGISTRY_REGISTER_PROVISIONED");
+const TAG_RESERVE_NICKNAME: [u8; 32] = keccak256(b"REGISTRY_RESERVE_NICKNAME");
 const TAG_SUSPEND: [u8; 32] = keccak256(b"REGISTRY_SUSPEND_IDENTITY");
 const TAG_REINSTATE: [u8; 32] = keccak256(b"REGISTRY_REINSTATE_IDENTITY");
 const TAG_REVOKE: [u8; 32] = keccak256(b"REGISTRY_REVOKE_IDENTITY");
@@ -51,10 +68,17 @@ const KEY_ADMIN: &[u8] = b"reg:admin";
 const KEY_GOV_CONSTITUTION: &[u8] = b"reg:gov_const";
 const KEY_GOV_POLICY: &[u8] = b"reg:gov_pol";
 const KEY_ACTIVE_COUNT: &[u8] = b"reg:active_cnt";
+const KEY_HFS_REGISTRY: &[u8] = b"reg:hfs_reg";
 
 hps_entry! {
     "initialize(address,bytes32,bytes32,bytes)"                 => handle_initialize,
+    "initHfsRegistry(address)"                                  => handle_init_hfs_registry,
     "registerIdentity(address,address)"                         => handle_register_identity,
+    "registerProvisionedIdentity(address,address)"              => handle_register_provisioned_identity,
+    "selfRegisterIdentity(bytes)"                               => handle_self_register_identity,
+    "activateClaimedIdentity(address)"                          => handle_activate_claimed_identity,
+    "syncMyNickname(bytes)"                                     => handle_sync_my_nickname,
+    "reserveNickname(string,address,address)"                   => handle_reserve_nickname,
     "suspendIdentity(address,address)"                          => handle_suspend_identity,
     "reinstateIdentity(address,address)"                        => handle_reinstate_identity,
     "revokeIdentity(address,address)"                           => handle_revoke_identity,
@@ -63,6 +87,9 @@ hps_entry! {
     "setAllowedIdentityCodeHash(bytes32,bool,address)"          => handle_set_allowed_id_code_hash,
     "setAllowedAuthCodeHash(bytes32,bool,address)"              => handle_set_allowed_auth_code_hash,
     "isValidIdentity(address)"                                  => handle_is_valid_identity,
+    "isProvisionedOrValidIdentity(address)"                     => handle_is_provisioned_or_valid_identity,
+    "resolveNickname(string)"                                   => handle_resolve_nickname,
+    "checkNicknameStatus(string)"                               => handle_check_nickname_status,
     "isValidAuthorizationHps(address)"                          => handle_is_valid_auth_hps,
     "isAllowedIdentityCodeHash(bytes32)"                        => handle_is_allowed_id_code_hash,
     "isAllowedAuthCodeHash(bytes32)"                            => handle_is_allowed_auth_code_hash,
@@ -71,6 +98,8 @@ hps_entry! {
     "governancePolicy()"                                        => handle_governance_policy,
     "activeCount()"                                             => handle_active_count,
     "hashRegisterIdentity(address)"                             => handle_hash_register,
+    "hashRegisterProvisionedIdentity(address)"                  => handle_hash_register_provisioned,
+    "hashReserveNickname(string,address)"                       => handle_hash_reserve_nickname,
     "hashSuspendIdentity(address)"                              => handle_hash_suspend,
     "hashReinstateIdentity(address)"                            => handle_hash_reinstate,
     "hashRevokeIdentity(address)"                               => handle_hash_revoke,
@@ -96,6 +125,173 @@ fn allowed_id_code_key(code_hash: &[u8; 32]) -> KeyBuilder<48> {
 
 fn allowed_auth_code_key(code_hash: &[u8; 32]) -> KeyBuilder<48> {
     KeyBuilder::<48>::new().push(b"allow:au:").push(code_hash)
+}
+
+fn nick_owner_key(norm_hash: &[u8; 32]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new().push(b"nick:own:").push(norm_hash)
+}
+
+fn id_nick_hash_key(identity: &[u8; 20]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new().push(b"id:nhash:").push(identity)
+}
+
+fn nick_res_verifier_key(norm_hash: &[u8; 32]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new().push(b"nick:rsv:").push(norm_hash)
+}
+
+fn query_identity_is_active(subject: &[u8; 20]) -> bool {
+    let cd = CallEncoder::<16>::new(const { selector("isActive()") });
+    match call::static_call_raw(subject, cd.as_slice()) {
+        Ok(raw) if raw.len() >= 32 => raw[31] == 1,
+        // Backward compatibility with legacy v1-v8 Identity contracts & minimal unit-test stubs
+        // that do not expose `isActive()` (return 0 bytes or unknown-selector error).
+        _ => true,
+    }
+}
+
+fn query_identity_corporate_charter(subject: &[u8; 20]) -> [u8; 20] {
+    let cd = CallEncoder::<16>::new(const { selector("corporateCharter()") });
+    match call::static_call_raw(subject, cd.as_slice()) {
+        Ok(raw) if raw.len() >= 32 => {
+            let mut a = [0u8; 20];
+            a.copy_from_slice(&raw[12..32]);
+            a
+        }
+        _ => [0u8; 20],
+    }
+}
+
+/// Read `subject.nickname()` via `static_call` and normalize into `out_norm`.
+/// Returns `Ok(None)` ONLY if `subject` returned `0` bytes / unknown selector (unit-test stub);
+/// returns `Err(ERR_NICKNAME_INVALID)` if `subject` returned an invalid/empty/overlong nickname.
+fn query_subject_normalized_nickname(
+    subject: &[u8; 20],
+    out_norm: &mut [u8; 32],
+) -> Result<Option<usize>, i32> {
+    let cd = CallEncoder::<16>::new(const { selector("nickname()") });
+    let Ok(raw) = call::static_call_raw(subject, cd.as_slice()) else {
+        return Ok(None);
+    };
+    if raw.len() < 64 {
+        return Ok(None);
+    }
+    let str_len = u64::from_be_bytes([
+        raw[56], raw[57], raw[58], raw[59], raw[60], raw[61], raw[62], raw[63],
+    ]) as usize;
+    if 64 + str_len > raw.len() {
+        return Err(ERR_NICKNAME_INVALID);
+    }
+    match normalize_nickname_key(&raw[64..64 + str_len], out_norm) {
+        Some(n) => Ok(Some(n)),
+        None => Err(ERR_NICKNAME_INVALID),
+    }
+}
+
+fn is_sovereign_corporate_identity(subject: &[u8; 20], norm_slice: &[u8]) -> bool {
+    if norm_slice != b"superlexicon" {
+        return false;
+    }
+    let hfs_reg = storage::get_address(KEY_HFS_REGISTRY).unwrap_or([0u8; 20]);
+    if hfs_reg == [0u8; 20] {
+        return false;
+    }
+    let Some(sov_chr) = query_sovereign_charter(&hfs_reg) else {
+        return false;
+    };
+    sov_chr != [0u8; 20] && query_identity_corporate_charter(subject) == sov_chr
+}
+
+fn verify_nickname_reservation_sig(
+    verifier: &[u8; 20],
+    norm_hash: &[u8; 32],
+    subject: &[u8; 20],
+    sig: &[u8],
+) -> bool {
+    if *verifier == [0u8; 20] || sig.len() != 65 {
+        return false;
+    }
+    // 24 + 16 + 20 + 32 + 20 = 112 bytes
+    let mut pre = [0u8; 112];
+    pre[0..24].copy_from_slice(b"SLX_RESERVE_NICK_CLAIM_1");
+    pre[24..40].copy_from_slice(&context::chain_id());
+    pre[40..60].copy_from_slice(&context::self_address());
+    pre[60..92].copy_from_slice(norm_hash);
+    pre[92..112].copy_from_slice(subject);
+    let digest = hps_sdk::crypto::keccak256_host(&pre);
+    let mut sig65 = [0u8; 65];
+    sig65.copy_from_slice(sig);
+    hps_sdk::crypto::verify_secp256k1_eoa(verifier, &digest, &sig65)
+}
+
+/// Enforce global unique normalized nickname across all registered Identities (`NATURAL_PERSON`
+/// and `BODY_CORPORATE`), releasing any previous nickname held by `subject`.
+fn claim_or_rotate_nickname_internal(
+    subject: &[u8; 20],
+    reservation_sig: Option<&[u8]>,
+    governance_authorized: bool,
+) -> Result<(), i32> {
+    let mut norm_buf = [0u8; 32];
+    let Some(norm_len) = query_subject_normalized_nickname(subject, &mut norm_buf)? else {
+        return Ok(());
+    };
+    let norm_slice = &norm_buf[..norm_len];
+    let norm_hash = hps_sdk::crypto::keccak256_host(norm_slice);
+
+    let rsv_k = nick_res_verifier_key(&norm_hash);
+    let rsv_verifier = storage::get_address(rsv_k.as_slice()).unwrap_or([0u8; 20]);
+
+    // Check existing nickname owner first (idempotent if already owned by `subject`)
+    let own_k = nick_owner_key(&norm_hash);
+    let existing = storage::get_address(own_k.as_slice()).unwrap_or([0u8; 20]);
+    if existing != [0u8; 20] && existing != *subject && get_status(&existing) != STATUS_REVOKED {
+        return Err(ERR_NICKNAME_TAKEN);
+    }
+
+    // Check explicit reservation lock (`nick:rsv:<hash>`)
+    if rsv_verifier != [0u8; 20] && existing != *subject {
+        if !governance_authorized {
+            let sig = reservation_sig.unwrap_or(&[]);
+            if !verify_nickname_reservation_sig(&rsv_verifier, &norm_hash, subject, sig) {
+                return Err(ERR_NICKNAME_RESERVED);
+            }
+        }
+        storage::set_address(rsv_k.as_slice(), &[0u8; 20]);
+    } else if is_confusable_superlexicon_name(norm_slice)
+        && existing != *subject
+        && !governance_authorized
+        && !is_sovereign_corporate_identity(subject, norm_slice)
+    {
+        return Err(ERR_NICKNAME_RESERVED);
+    }
+
+    // Release previous nickname owned by `subject` if renaming
+    let id_nk = id_nick_hash_key(subject);
+    if let Some(prev_hash) = storage::get_bytes32(id_nk.as_slice()) {
+        if prev_hash != [0u8; 32] && prev_hash != norm_hash {
+            let prev_own_k = nick_owner_key(&prev_hash);
+            if storage::get_address(prev_own_k.as_slice()).unwrap_or([0u8; 20]) == *subject {
+                storage::set_address(prev_own_k.as_slice(), &[0u8; 20]);
+            }
+        }
+    }
+
+    storage::set_address(own_k.as_slice(), subject);
+    storage::set(id_nk.as_slice(), &norm_hash);
+    events::emit(&[NICKNAME_CLAIMED, norm_hash, addr_topic(subject)], norm_slice);
+    Ok(())
+}
+
+fn release_nickname_if_revoked(subject: &[u8; 20]) {
+    let id_nk = id_nick_hash_key(subject);
+    if let Some(prev_hash) = storage::get_bytes32(id_nk.as_slice()) {
+        if prev_hash != [0u8; 32] {
+            let prev_own_k = nick_owner_key(&prev_hash);
+            if storage::get_address(prev_own_k.as_slice()).unwrap_or([0u8; 20]) == *subject {
+                storage::set_address(prev_own_k.as_slice(), &[0u8; 20]);
+            }
+            storage::set(id_nk.as_slice(), &[0u8; 32]);
+        }
+    }
 }
 
 fn is_allowed_id_code(code_hash: &[u8; 32]) -> bool {
@@ -151,7 +347,14 @@ fn get_status(identity: &[u8; 20]) -> u64 {
 }
 
 fn is_valid_identity_internal(identity: &[u8; 20]) -> bool {
-    get_status(identity) == STATUS_ACTIVE && has_allowed_identity_code(identity)
+    get_status(identity) == STATUS_ACTIVE
+        && has_allowed_identity_code(identity)
+        && query_identity_is_active(identity)
+}
+
+fn is_provisioned_or_valid_internal(identity: &[u8; 20]) -> bool {
+    let st = get_status(identity);
+    (st == STATUS_ACTIVE || st == STATUS_PENDING_TAKEOVER) && has_allowed_identity_code(identity)
 }
 
 fn set_status_internal(identity: &[u8; 20], new_status: u64, auth_obj: &[u8; 20]) {
@@ -257,7 +460,12 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     storage::set_address(KEY_GOV_CONSTITUTION, &[0u8; 20]);
     storage::set(KEY_GOV_POLICY, &oracle_pol);
 
-    // Activate adminIdentity + any packed initial valid identities.
+    // Activate adminIdentity + any packed initial identities (setting STATUS_PENDING_TAKEOVER for
+    // dormant pre-deployed natural/corporate Identities, while enforcing unique nicknames on all!).
+    if !query_identity_is_active(&admin_id) {
+        return Err(ERR_IDENTITY_STILL_DORMANT);
+    }
+    claim_or_rotate_nickname_internal(&admin_id, None, true)?;
     set_status_internal(&admin_id, STATUS_ACTIVE, &[0u8; 20]);
     let mut offset = 0usize;
     while offset < initial_packed.len() {
@@ -267,7 +475,13 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
             return Err(-52);
         }
         require_allowed_identity_code(&id)?;
-        set_status_internal(&id, STATUS_ACTIVE, &[0u8; 20]);
+        claim_or_rotate_nickname_internal(&id, None, true)?;
+        let init_st = if query_identity_is_active(&id) {
+            STATUS_ACTIVE
+        } else {
+            STATUS_PENDING_TAKEOVER
+        };
+        set_status_internal(&id, init_st, &[0u8; 20]);
         offset += 20;
     }
 
@@ -285,6 +499,27 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_init_hfs_registry(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-50);
+    }
+    if storage::get_address(KEY_HFS_REGISTRY).unwrap_or([0u8; 20]) != [0u8; 20] {
+        return Err(-51);
+    }
+    let caller = context::msg_sender();
+    let admin = storage::get_address(KEY_ADMIN).unwrap_or([0u8; 20]);
+    if caller != admin {
+        return Err(ERR_INVALID_IDENTITY);
+    }
+    let hfs_reg = args.address(0).ok_or(-3)?;
+    if hfs_reg == [0u8; 20] {
+        return Err(-52);
+    }
+    storage::set_address(KEY_HFS_REGISTRY, &hfs_reg);
+    ret::write_bool(true);
+    Ok(())
+}
+
 fn handle_register_identity(args: &CalldataReader) -> Result<(), i32> {
     let caller = ensure_initialized_and_valid_caller()?;
     let subject = args.address(0).ok_or(-3)?;
@@ -294,6 +529,9 @@ fn handle_register_identity(args: &CalldataReader) -> Result<(), i32> {
     }
     // Reject EOAs and malicious/cloned Identity subroutines whose WASM code_hash is not allowed!
     require_allowed_identity_code(&subject)?;
+    if !query_identity_is_active(&subject) {
+        return Err(ERR_IDENTITY_STILL_DORMANT);
+    }
 
     let cur = get_status(&subject);
     if cur == STATUS_ACTIVE || cur == STATUS_REVOKED {
@@ -303,7 +541,129 @@ fn handle_register_identity(args: &CalldataReader) -> Result<(), i32> {
     let action_hash = compute_subject_hash(&TAG_REGISTER, &subject);
     consume_registry_auth(&auth_obj, &action_hash, &caller)?;
 
+    claim_or_rotate_nickname_internal(&subject, None, true)?;
     set_status_internal(&subject, STATUS_ACTIVE, &auth_obj);
+    ret::write_bool(true);
+    Ok(())
+}
+
+/// Register a pre-deployed dormant `Identity` (`PENDING_TAKEOVER` Natural Person or un-ratified
+/// `BODY_CORPORATE`) in `STATUS_PENDING_TAKEOVER (4)`, locking its unique nickname immediately
+/// while keeping `isValidIdentity(subject) == false` until claimed/ratified.
+fn handle_register_provisioned_identity(args: &CalldataReader) -> Result<(), i32> {
+    let caller = ensure_initialized_and_valid_caller()?;
+    let subject = args.address(0).ok_or(-3)?;
+    let auth_obj = args.address(1).ok_or(-3)?;
+    if subject == [0u8; 20] {
+        return Err(-52);
+    }
+    require_allowed_identity_code(&subject)?;
+    let cur = get_status(&subject);
+    if cur != STATUS_UNREGISTERED {
+        return Err(-53);
+    }
+
+    let action_hash = compute_subject_hash(&TAG_REGISTER_PROVISIONED, &subject);
+    consume_registry_auth(&auth_obj, &action_hash, &caller)?;
+
+    claim_or_rotate_nickname_internal(&subject, None, true)?;
+    let next_st = if query_identity_is_active(&subject) {
+        STATUS_ACTIVE
+    } else {
+        STATUS_PENDING_TAKEOVER
+    };
+    set_status_internal(&subject, next_st, &auth_obj);
+    ret::write_bool(true);
+    Ok(())
+}
+
+/// Permissionless 1-block self-registration called directly by a newly deployed, active `Identity`
+/// HFS (`msg_sender == subject`) whose WASM `code_hash` is in this Registry's approved allowlist:
+/// verifies `code_hash`, enforces unique & non-reserved `nickname()`, and activates the Identity.
+fn handle_self_register_identity(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-50);
+    }
+    let reservation_sig = args.dynamic_bytes(0).ok_or(-3)?;
+    let caller = context::msg_sender();
+    require_allowed_identity_code(&caller)?;
+    if !query_identity_is_active(&caller) {
+        return Err(ERR_IDENTITY_STILL_DORMANT);
+    }
+    let cur = get_status(&caller);
+    if cur != STATUS_UNREGISTERED && cur != STATUS_PENDING_TAKEOVER {
+        return Err(-53);
+    }
+    claim_or_rotate_nickname_internal(&caller, Some(reservation_sig), false)?;
+    set_status_internal(&caller, STATUS_ACTIVE, &[0u8; 20]);
+    ret::write_bool(true);
+    Ok(())
+}
+
+/// Promote a `STATUS_PENDING_TAKEOVER (4)` Identity to `STATUS_ACTIVE (1)` once the intended
+/// natural person has completed `claimNaturalPersonOwnership` (or once the Body Corporate's
+/// `CorporateCharter` has passed `activateCharter`).
+fn handle_activate_claimed_identity(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-50);
+    }
+    let subject = args.address(0).ok_or(-3)?;
+    require_allowed_identity_code(&subject)?;
+    if get_status(&subject) != STATUS_PENDING_TAKEOVER {
+        return Err(-53);
+    }
+    if !query_identity_is_active(&subject) {
+        return Err(ERR_IDENTITY_STILL_DORMANT);
+    }
+    claim_or_rotate_nickname_internal(&subject, None, true)?;
+    set_status_internal(&subject, STATUS_ACTIVE, &[0u8; 20]);
+    ret::write_bool(true);
+    Ok(())
+}
+
+/// Called by an active `Identity` (`msg_sender`) via `Identity.execute` after updating its
+/// local `nickname` (`setNickname` / `setProfile`) to atomically release its old nickname and
+/// claim the new unique nickname (reverting with `ERR_NICKNAME_TAKEN` if already owned).
+fn handle_sync_my_nickname(args: &CalldataReader) -> Result<(), i32> {
+    let caller = ensure_initialized_and_valid_caller()?;
+    let reservation_sig = args.dynamic_bytes(0).ok_or(-3)?;
+    claim_or_rotate_nickname_internal(&caller, Some(reservation_sig), false)?;
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn compute_reserve_nick_hash(norm_hash: &[u8; 32], verifier: &[u8; 20]) -> [u8; 32] {
+    ActionHasher::<160>::new(&context::self_address(), &TAG_RESERVE_NICKNAME)
+        .push_bytes32(norm_hash)
+        .push_address(verifier)
+        .finish()
+}
+
+fn handle_reserve_nickname(args: &CalldataReader) -> Result<(), i32> {
+    let caller = ensure_initialized_and_valid_caller()?;
+    let raw_nick = args.dynamic_bytes(0).ok_or(-3)?;
+    let claim_verifier = args.address(1).ok_or(-3)?;
+    let auth_obj = args.address(2).ok_or(-3)?;
+
+    let mut norm_buf = [0u8; 32];
+    let norm_len = normalize_nickname_key(raw_nick, &mut norm_buf).ok_or(ERR_NICKNAME_INVALID)?;
+    let norm_hash = hps_sdk::crypto::keccak256_host(&norm_buf[..norm_len]);
+
+    let own_k = nick_owner_key(&norm_hash);
+    let existing = storage::get_address(own_k.as_slice()).unwrap_or([0u8; 20]);
+    if existing != [0u8; 20] && get_status(&existing) != STATUS_REVOKED {
+        return Err(ERR_NICKNAME_TAKEN);
+    }
+
+    let action_hash = compute_reserve_nick_hash(&norm_hash, &claim_verifier);
+    consume_registry_auth(&auth_obj, &action_hash, &caller)?;
+
+    let rsv_k = nick_res_verifier_key(&norm_hash);
+    storage::set_address(rsv_k.as_slice(), &claim_verifier);
+    events::emit(
+        &[NICKNAME_RESERVED, norm_hash, addr_topic(&claim_verifier)],
+        &norm_buf[..norm_len],
+    );
     ret::write_bool(true);
     Ok(())
 }
@@ -353,6 +713,7 @@ fn handle_revoke_identity(args: &CalldataReader) -> Result<(), i32> {
     let action_hash = compute_subject_hash(&TAG_REVOKE, &subject);
     consume_registry_auth(&auth_obj, &action_hash, &caller)?;
 
+    release_nickname_if_revoked(&subject);
     set_status_internal(&subject, STATUS_REVOKED, &auth_obj);
     ret::write_bool(true);
     Ok(())
@@ -452,6 +813,69 @@ fn handle_is_valid_identity(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_is_provisioned_or_valid_identity(args: &CalldataReader) -> Result<(), i32> {
+    let id = args.address(0).ok_or(-3)?;
+    ret::write_bool(is_provisioned_or_valid_internal(&id));
+    Ok(())
+}
+
+fn handle_resolve_nickname(args: &CalldataReader) -> Result<(), i32> {
+    let raw_nick = args.dynamic_bytes(0).ok_or(-3)?;
+    let mut norm_buf = [0u8; 32];
+    let Some(norm_len) = normalize_nickname_key(raw_nick, &mut norm_buf) else {
+        ret::write_address(&[0u8; 20]);
+        return Ok(());
+    };
+    let norm_hash = hps_sdk::crypto::keccak256_host(&norm_buf[..norm_len]);
+    let owner = storage::get_address(nick_owner_key(&norm_hash).as_slice()).unwrap_or([0u8; 20]);
+    if owner != [0u8; 20] && get_status(&owner) != STATUS_REVOKED {
+        ret::write_address(&owner);
+    } else {
+        ret::write_address(&[0u8; 20]);
+    }
+    Ok(())
+}
+
+fn handle_check_nickname_status(args: &CalldataReader) -> Result<(), i32> {
+    let raw_nick = args.dynamic_bytes(0).ok_or(-3)?;
+    let mut norm_buf = [0u8; 32];
+    let Some(norm_len) = normalize_nickname_key(raw_nick, &mut norm_buf) else {
+        return Err(ERR_NICKNAME_INVALID);
+    };
+    let norm_slice = &norm_buf[..norm_len];
+    let norm_hash = hps_sdk::crypto::keccak256_host(norm_slice);
+
+    let owner = storage::get_address(nick_owner_key(&norm_hash).as_slice()).unwrap_or([0u8; 20]);
+    let rsv_verifier =
+        storage::get_address(nick_res_verifier_key(&norm_hash).as_slice()).unwrap_or([0u8; 20]);
+
+    let mut status = NICK_STATUS_AVAILABLE;
+    let mut eff_owner = [0u8; 20];
+    if owner != [0u8; 20] {
+        let st = get_status(&owner);
+        if st == STATUS_PENDING_TAKEOVER || (st == STATUS_ACTIVE && !query_identity_is_active(&owner))
+        {
+            status = NICK_STATUS_PENDING_TAKEOVER;
+            eff_owner = owner;
+        } else if st != STATUS_REVOKED && st != STATUS_UNREGISTERED {
+            status = NICK_STATUS_ACTIVE_TAKEN;
+            eff_owner = owner;
+        }
+    }
+    if status == NICK_STATUS_AVAILABLE
+        && (rsv_verifier != [0u8; 20] || is_confusable_superlexicon_name(norm_slice))
+    {
+        status = NICK_STATUS_RESERVED;
+    }
+
+    let mut out = [0u8; 96];
+    out[24..32].copy_from_slice(&status.to_be_bytes());
+    out[44..64].copy_from_slice(&eff_owner);
+    out[76..96].copy_from_slice(&rsv_verifier);
+    ret::write(&out);
+    Ok(())
+}
+
 fn handle_is_valid_auth_hps(args: &CalldataReader) -> Result<(), i32> {
     let auth_obj = args.address(0).ok_or(-3)?;
     ret::write_bool(has_allowed_auth_code(&auth_obj));
@@ -500,6 +924,22 @@ fn handle_active_count(_args: &CalldataReader) -> Result<(), i32> {
 fn handle_hash_register(args: &CalldataReader) -> Result<(), i32> {
     let subject = args.address(0).ok_or(-3)?;
     ret::write_word(&compute_subject_hash(&TAG_REGISTER, &subject));
+    Ok(())
+}
+
+fn handle_hash_register_provisioned(args: &CalldataReader) -> Result<(), i32> {
+    let subject = args.address(0).ok_or(-3)?;
+    ret::write_word(&compute_subject_hash(&TAG_REGISTER_PROVISIONED, &subject));
+    Ok(())
+}
+
+fn handle_hash_reserve_nickname(args: &CalldataReader) -> Result<(), i32> {
+    let raw_nick = args.dynamic_bytes(0).ok_or(-3)?;
+    let verifier = args.address(1).ok_or(-3)?;
+    let mut norm_buf = [0u8; 32];
+    let norm_len = normalize_nickname_key(raw_nick, &mut norm_buf).ok_or(ERR_NICKNAME_INVALID)?;
+    let norm_hash = hps_sdk::crypto::keccak256_host(&norm_buf[..norm_len]);
+    ret::write_word(&compute_reserve_nick_hash(&norm_hash, &verifier));
     Ok(())
 }
 
@@ -875,5 +1315,189 @@ mod tests {
         )
         .unwrap();
         assert!(is_valid(bob_id));
+    }
+
+    #[test]
+    fn enforces_unique_nicknames_pending_takeover_activation_and_blocks_imposters() {
+        mock::reset();
+        let reg = [0x10; 20];
+        let admin_id = [0xA0; 20];
+        let mano_id = [0xA1; 20];
+        let slx_corp_id = [0xC0; 20];
+        let dup_mano_id = [0xD1; 20];
+        let imposter_slx_id = [0xD2; 20];
+        let alice_id = [0xA2; 20];
+        let bob_id = [0xB2; 20];
+
+        mock::register_hps(reg, dispatch_calldata);
+
+        let stateful_identity_dispatch = |raw: &[u8]| -> i32 {
+            let sel = [raw[0], raw[1], raw[2], raw[3]];
+            if sel == selector("setupMock(bool,string)") {
+                let (_, args) = CalldataReader::parse(raw).unwrap();
+                storage::set_u64(b"act", u64::from(args.bool(0).unwrap()));
+                storage::set(b"nick", args.dynamic_bytes(1).unwrap());
+                return 0;
+            }
+            if sel == selector("isActive()") {
+                ret::write_bool(storage::get_u64(b"act") == 1);
+                return 0;
+            }
+            if sel == selector("nickname()") {
+                let mut buf = [0u8; 64];
+                let n = storage::get_into(b"nick", &mut buf).unwrap_or(0);
+                let pad = (32 - (n % 32)) % 32;
+                let mut out = [0u8; 128];
+                out[31] = 32;
+                out[56..64].copy_from_slice(&(n as u64).to_be_bytes());
+                out[64..64 + n].copy_from_slice(&buf[..n]);
+                ret::write(&out[..64 + n + pad]);
+                return 0;
+            }
+            0
+        };
+
+        for id in [
+            admin_id,
+            mano_id,
+            slx_corp_id,
+            dup_mano_id,
+            imposter_slx_id,
+            alice_id,
+            bob_id,
+        ] {
+            mock::register_hps_with_code_hash(id, CANONICAL_ID_HASH, stateful_identity_dispatch);
+        }
+
+        let encode_setup = |active: bool, nick: &[u8]| -> Vec<u8> {
+            let mut cd = Vec::from(&selector("setupMock(bool,string)")[..]);
+            let mut w0 = [0u8; 32];
+            w0[31] = u8::from(active);
+            cd.extend_from_slice(&w0);
+            let mut w1 = [0u8; 32];
+            w1[31] = 64;
+            cd.extend_from_slice(&w1);
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(nick.len() as u64).to_be_bytes());
+            cd.extend_from_slice(&lw);
+            cd.extend_from_slice(nick);
+            cd.resize(cd.len() + (32 - nick.len() % 32) % 32, 0);
+            cd
+        };
+
+        let encode_str_arg = |sel: [u8; 4], s: &[u8]| -> Vec<u8> {
+            let mut cd = Vec::from(&sel[..]);
+            let mut w0 = [0u8; 32];
+            w0[31] = 32;
+            cd.extend_from_slice(&w0);
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(s.len() as u64).to_be_bytes());
+            cd.extend_from_slice(&lw);
+            cd.extend_from_slice(s);
+            cd.resize(cd.len() + (32 - s.len() % 32) % 32, 0);
+            cd
+        };
+
+        mock::transact_as(admin_id, admin_id, &encode_setup(true, b"genesis.keeper")).unwrap();
+        mock::transact_as(admin_id, mano_id, &encode_setup(false, b"mano")).unwrap();
+        mock::transact_as(admin_id, slx_corp_id, &encode_setup(false, b"superlexicon")).unwrap();
+        mock::transact_as(admin_id, dup_mano_id, &encode_setup(true, b"  MANO ")).unwrap();
+        mock::transact_as(admin_id, imposter_slx_id, &encode_setup(true, b"Super1exic0n")).unwrap();
+        mock::transact_as(admin_id, alice_id, &encode_setup(true, b"Alice")).unwrap();
+        mock::transact_as(admin_id, bob_id, &encode_setup(true, b"Bob")).unwrap();
+
+        // 1. Initialize Registry with active `admin_id` + dormant `mano_id` & `slx_corp_id`
+        mock::transact_as(
+            admin_id,
+            reg,
+            &encode_init(
+                admin_id,
+                CANONICAL_ID_HASH,
+                CANONICAL_AUTH_HASH,
+                &[mano_id, slx_corp_id],
+            ),
+        )
+        .unwrap();
+
+        let is_valid = |who: [u8; 20]| -> bool {
+            let q = CallEncoder::<64>::new(const { selector("isValidIdentity(address)") })
+                .push_address(&who);
+            mock::transact_as(admin_id, reg, q.as_slice()).unwrap()[31] == 1
+        };
+        let is_prov = |who: [u8; 20]| -> bool {
+            let q = CallEncoder::<64>::new(const { selector("isProvisionedOrValidIdentity(address)") })
+                .push_address(&who);
+            mock::transact_as(admin_id, reg, q.as_slice()).unwrap()[31] == 1
+        };
+
+        assert!(is_valid(admin_id));
+        assert!(!is_valid(mano_id)); // Dormant until takeover!
+        assert!(is_prov(mano_id));   // Provisioned for initial shares / Charter role!
+        assert!(!is_valid(slx_corp_id));
+        assert!(is_prov(slx_corp_id));
+
+        let st_mano = mock::transact_as(
+            admin_id,
+            reg,
+            &encode_str_arg(selector("checkNicknameStatus(string)"), b"Mano"),
+        )
+        .unwrap();
+        assert_eq!(st_mano[31], NICK_STATUS_PENDING_TAKEOVER as u8);
+        assert_eq!(&st_mano[44..64], &mano_id);
+
+        // 2. Duplicate "MANO" and imposter "Super1exic0n" MUST be rejected!
+        let self_reg_empty = encode_str_arg(selector("selfRegisterIdentity(bytes)"), &[]);
+        assert_eq!(
+            mock::transact_as(dup_mano_id, reg, &self_reg_empty),
+            Err(ERR_NICKNAME_TAKEN)
+        );
+        assert_eq!(
+            mock::transact_as(imposter_slx_id, reg, &self_reg_empty),
+            Err(ERR_NICKNAME_RESERVED)
+        );
+
+        // 3. `activateClaimedIdentity` rejects while `mano_id` is still dormant, then succeeds once claimed!
+        let act_mano_cd = CallEncoder::<64>::new(const { selector("activateClaimedIdentity(address)") })
+            .push_address(&mano_id);
+        assert_eq!(
+            mock::transact_as(mano_id, reg, act_mano_cd.as_slice()),
+            Err(ERR_IDENTITY_STILL_DORMANT)
+        );
+        mock::transact_as(mano_id, mano_id, &encode_setup(true, b"mano")).unwrap();
+        mock::transact_as(mano_id, reg, act_mano_cd.as_slice()).unwrap();
+        assert!(is_valid(mano_id));
+
+        // 4. Alice & Bob 1-block `selfRegisterIdentity` + atomic rename uniqueness enforcement
+        mock::transact_as(alice_id, reg, &self_reg_empty).unwrap();
+        mock::transact_as(bob_id, reg, &self_reg_empty).unwrap();
+        assert!(is_valid(alice_id));
+        assert!(is_valid(bob_id));
+
+        // Bob tries renaming to "alice" -> reverts with ERR_NICKNAME_TAKEN!
+        let sync_empty = encode_str_arg(selector("syncMyNickname(bytes)"), &[]);
+        mock::transact_as(bob_id, bob_id, &encode_setup(true, b"alice")).unwrap();
+        assert_eq!(
+            mock::transact_as(bob_id, reg, &sync_empty),
+            Err(ERR_NICKNAME_TAKEN)
+        );
+
+        // Alice renames to "alice.vc" -> releases "alice" so Bob can now claim "alice"!
+        mock::transact_as(alice_id, alice_id, &encode_setup(true, b"alice.vc")).unwrap();
+        mock::transact_as(alice_id, reg, &sync_empty).unwrap();
+        mock::transact_as(bob_id, reg, &sync_empty).unwrap();
+        let res_alice = mock::transact_as(
+            admin_id,
+            reg,
+            &encode_str_arg(selector("resolveNickname(string)"), b"alice"),
+        )
+        .unwrap();
+        assert_eq!(&res_alice[12..32], &bob_id);
+        let res_alice_vc = mock::transact_as(
+            admin_id,
+            reg,
+            &encode_str_arg(selector("resolveNickname(string)"), b"ALICE.VC"),
+        )
+        .unwrap();
+        assert_eq!(&res_alice_vc[12..32], &alice_id);
     }
 }
