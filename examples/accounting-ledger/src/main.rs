@@ -1862,6 +1862,21 @@ fn handle_initialize(args: &CalldataReader) -> Result<(), i32> {
         return Err(ERR_IFRS_CUSTODY_OWNER_MISMATCH);
     }
 
+    // Best-effort `treasuryIdentity.execute(registry, selfRegisterIdentity(b""))` so virgin
+    // HFS-owned corporate treasuries activate automatically on v9 `uniqueIdentityRegistry` without an oracle key!
+    {
+        let mut self_reg_inner = [0u8; 68];
+        self_reg_inner[0..4].copy_from_slice(&const { selector("selfRegisterIdentity(bytes)") });
+        self_reg_inner[28..36].copy_from_slice(&32u64.to_be_bytes());
+        let mut exec_outer = [0u8; 196];
+        exec_outer[0..4].copy_from_slice(&const { selector("execute(address,bytes)") });
+        exec_outer[16..36].copy_from_slice(&registry);
+        exec_outer[60..68].copy_from_slice(&64u64.to_be_bytes());
+        exec_outer[92..100].copy_from_slice(&68u64.to_be_bytes());
+        exec_outer[100..168].copy_from_slice(&self_reg_inner);
+        let _ = call::call_raw(&treasury_id, &exec_outer);
+    }
+
     // Verify `operatingBankLedger` responds to `balanceOf(treasuryIdentity)`
     let init_bank_bal = {
         let b_cd = CallEncoder::<64>::new(const { selector("balanceOf(address)") })

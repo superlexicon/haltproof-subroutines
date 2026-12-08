@@ -65,6 +65,11 @@ pub const STATE_PENDING_BOARD_RESOLUTION: u8 = 1;
 pub const STATE_LIVE: u8 = 2;
 pub const STATE_SETTLED_SUCCEEDED: u8 = 3;
 pub const STATE_FAILED_REFUNDABLE: u8 = 4;
+pub const STATE_DRAFT: u8 = 5;
+
+pub const MAX_MEDIA_CHUNK_BYTES: usize = 16_384;
+pub const MAX_MEDIA_CHUNKS: u64 = 16;
+pub const MAX_MEDIA_BLOB_BYTES: usize = MAX_MEDIA_CHUNK_BYTES * (MAX_MEDIA_CHUNKS as usize);
 
 pub const PLEDGE_NONE: u8 = 0;
 pub const PLEDGE_ESCROWED_ONCHAIN: u8 = 1;
@@ -103,11 +108,15 @@ pub const ERR_CAMPAIGN_NOT_SUCCEEDED: i32 = -24;
 pub const ERR_AWAITING_BOARD_ACTIVATION: i32 = -26;
 pub const ERR_ALREADY_ACTIVATED: i32 = -27;
 pub const ERR_BOARD_AUTH_MISMATCH: i32 = -28;
+pub const ERR_NOT_IN_DRAFT: i32 = -29;
 pub const ERR_TARGET_CAP_EXCEEDED: i32 = -31;
 pub const ERR_SKU_SOLD_OUT: i32 = -32;
 pub const ERR_DUPLICATE_PAYMENT_REF: i32 = -33;
 pub const ERR_PLEDGE_NOT_ELIGIBLE: i32 = -34;
 pub const ERR_ESCROW_SHORTFALL: i32 = -35;
+pub const ERR_MEDIA_CHUNK_INVALID: i32 = -36;
+pub const ERR_MEDIA_HASH_MISMATCH: i32 = -37;
+pub const ERR_MEDIA_NOT_FOUND: i32 = -38;
 pub const ERR_BUDGET_TIER_LOCKED: i32 = -40;
 pub const ERR_BUDGET_LINE_EXCEEDED: i32 = -41;
 pub const ERR_INSUFFICIENT_REALIZED_CASH: i32 = -42;
@@ -130,6 +139,9 @@ const KEY_DEADLINE_BLK: &[u8] = b"cf:deadline";
 const KEY_TITLE: &[u8] = b"cf:title";
 const KEY_SPEC_HASH: &[u8] = b"cf:spec_h";
 const KEY_ACT_HASH: &[u8] = b"cf:act_h";
+const KEY_SKUS_HASH: &[u8] = b"cf:skus_h";
+const KEY_TIERS_HASH: &[u8] = b"cf:tiers_h";
+const KEY_DOSSIER_HASH: &[u8] = b"cf:dossier";
 
 const KEY_PROPOSER: &[u8] = b"cf:proposer";
 const KEY_REGISTRY: &[u8] = b"cf:reg";
@@ -168,6 +180,12 @@ const SEL_ISSUE_PAID_VOUCHER: [u8; 4] =
 
 const EV_PROPOSED: [u8; 32] =
     event_topic("CrowdfundingProposed(address,address,address,uint64,uint64,uint64,bytes32)");
+const EV_DRAFT_CREATED: [u8; 32] =
+    event_topic("CrowdfundingDraftCreated(address,address,address,uint64,uint64,uint64)");
+const EV_DRAFT_UPDATED: [u8; 32] =
+    event_topic("CrowdfundingDraftUpdated(address,uint64,uint64,uint64,bytes32)");
+const EV_MEDIA_STORED: [u8; 32] =
+    event_topic("CrowdfundingMediaStored(bytes32,uint64)");
 const EV_BOARD_RES_BOUND: [u8; 32] =
     event_topic("CrowdfundingBoardResolutionTriggered(address,address,bytes32)");
 const EV_ACTIVATED_LIVE: [u8; 32] =
@@ -189,6 +207,16 @@ hps_entry! {
     "hfsType()"                                                                                           => handle_hfs_type,
     "proposeCampaign(address,address,address,address,uint64,uint64,uint64,bytes,bytes,bytes)"             => handle_propose_campaign,
     "initialize(address,address,address,address,uint64,uint64,uint64,bytes,bytes,bytes)"                  => handle_propose_campaign,
+    "createDraft(address,address,address,address,uint64,uint64,uint64,bytes,bytes,bytes)"                 => handle_create_draft,
+    "updateDraftSpec(uint64,uint64,uint64,bytes,bytes,bytes)"                                             => handle_update_draft_spec,
+    "storeMediaChunk(bytes32,uint64,uint64,bytes)"                                                        => handle_store_media_chunk,
+    "hasMediaBlob(bytes32)"                                                                               => handle_has_media_blob,
+    "getMediaBlob(bytes32)"                                                                               => handle_get_media_blob,
+    "setDossierHash(bytes32)"                                                                             => handle_set_dossier_hash,
+    "dossierHash()"                                                                                       => handle_get_dossier_hash,
+    "lockDraftForBoard()"                                                                                 => handle_lock_draft_for_board,
+    "proposer()"                                                                                          => handle_proposer,
+    "claimSandboxPusd(address)"                                                                           => handle_claim_sandbox_pusd,
     "bindBoardResolution(address)"                                                                        => handle_bind_board_resolution,
     "activateCampaign(address)"                                                                           => handle_activate_campaign,
     "onBoardResolutionActivated(address,address)"                                                         => handle_on_board_resolution_activated,
@@ -307,6 +335,23 @@ fn require_oracle_or_officer() -> Result<[u8; 20], i32> {
     Err(ERR_UNAUTHORIZED)
 }
 
+fn require_charter_proposer_or_officer() -> Result<[u8; 20], i32> {
+    require_init()?;
+    let registry = storage::get_address(KEY_REGISTRY).ok_or(ERR_NOT_INITIALIZED)?;
+    let charter = storage::get_address(KEY_CHARTER).ok_or(ERR_NOT_INITIALIZED)?;
+    require_active_charter(&charter)?;
+    let caller = context::msg_sender();
+    if caller == [0u8; 20] {
+        return Err(ERR_UNAUTHORIZED);
+    }
+    require_valid_identity(&registry, &caller)?;
+    let proposer = storage::get_address(KEY_PROPOSER).unwrap_or([0u8; 20]);
+    if caller != proposer && !is_charter_officer_or_director(&charter, &caller) {
+        return Err(ERR_MISSING_ROLE);
+    }
+    Ok(caller)
+}
+
 fn sku_key(idx: u64) -> KeyBuilder<24> {
     KeyBuilder::<24>::new().push(b"cf:sku:").push_u64_be(idx)
 }
@@ -323,6 +368,21 @@ fn pledge_key(pledge_id: u64) -> KeyBuilder<24> {
 
 fn ref_used_key(ref_hash: &[u8; 32]) -> KeyBuilder<48> {
     KeyBuilder::<48>::new().push(b"cf:ref:").push(ref_hash)
+}
+
+fn media_chunk_key(blob_hash: &[u8; 32], chunk_idx: u64) -> KeyBuilder<56> {
+    KeyBuilder::<56>::new()
+        .push(b"cf:mb:")
+        .push(blob_hash)
+        .push_u64_be(chunk_idx)
+}
+
+fn media_count_key(blob_hash: &[u8; 32]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new().push(b"cf:mc:").push(blob_hash)
+}
+
+fn media_size_key(blob_hash: &[u8; 32]) -> KeyBuilder<48> {
+    KeyBuilder::<48>::new().push(b"cf:ms:").push(blob_hash)
 }
 
 fn load_sku(idx: u64) -> Result<[u8; SKU_WIRE_LEN], i32> {
@@ -398,6 +458,51 @@ fn handle_escrow_identity(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+fn handle_proposer(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_address(&storage::get_address(KEY_PROPOSER).unwrap_or([0u8; 20]));
+    Ok(())
+}
+
+/// Bounded demo faucet helper for `uniqueIdentityRegistry`-backed sandbox PUSD ledgers whose
+/// pinned `ACTION_SUPER` constitution is this subroutine instance (`associatedConstitution() == self_address()`).
+/// Mints `+$2,500` (`2_500 * 10^decimals`) per click up to a `$250,000` wallet cap.
+fn handle_claim_sandbox_pusd(args: &CalldataReader) -> Result<(), i32> {
+    let bank_led = args.address(0).ok_or(ERR_INVALID_PARAMS)?;
+    if bank_led == [0u8; 20] {
+        return Err(ERR_INVALID_PARAMS);
+    }
+    let caller = context::msg_sender();
+    let reg_cd = CallEncoder::<16>::new(const { selector("identityRegistry()") });
+    let registry = call_addr(&bank_led, reg_cd.as_slice()).map_err(|_| ERR_INVALID_PARAMS)?;
+    require_valid_identity(&registry, &caller)?;
+
+    let scale = {
+        let dec_cd = CallEncoder::<16>::new(const { selector("decimals()") });
+        let d = call::static_call_u64(&bank_led, dec_cd.as_slice()).unwrap_or(0);
+        if d == 0 || d > 9 { 1u64 } else { 10u64.pow(d as u32) }
+    };
+    let bal_cd =
+        CallEncoder::<64>::new(const { selector("balanceOf(address)") }).push_address(&caller);
+    let cur_bal = call::static_call_u64(&bank_led, bal_cd.as_slice()).unwrap_or(0);
+    let cap_units = 250_000u64.saturating_mul(scale);
+    let grant_units = 2_500u64.saturating_mul(scale);
+    if cur_bal < cap_units {
+        let mint_amt = grant_units.min(cap_units - cur_bal);
+        let iss_cd =
+            CallEncoder::<96>::new(const { selector("constitutionIssue(address,uint64)") })
+                .push_address(&caller)
+                .push_u64(mint_amt);
+        let _ = call::call_raw(&bank_led, iss_cd.as_slice())?;
+    }
+    ret::write_bool(true);
+    Ok(())
+}
+
+fn handle_get_dossier_hash(_args: &CalldataReader) -> Result<(), i32> {
+    ret::write_word(&storage::get_bytes32(KEY_DOSSIER_HASH).unwrap_or([0u8; 32]));
+    Ok(())
+}
+
 fn handle_state(_args: &CalldataReader) -> Result<(), i32> {
     ret::write_u64_word(storage::get_u64(KEY_STATE));
     Ok(())
@@ -415,42 +520,47 @@ fn handle_hash_activate_campaign(_args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
-/// Step 1 of Multi-Step Crowdfunding Launch:
-/// Links to `accountingLedger` -> resolves & validates `corporateCharter` (`CHARTER_STATE_ACTIVE`),
-/// validates Proposer standing on the Charter, locks campaign & IFRS stretch-goal budget terms,
-/// and sets `STATE_PENDING_BOARD_RESOLUTION (1)` awaiting Board Resolution enactment.
-///
-/// `proposeCampaign(
-///    address accountingLedger,
-///    address escrowIdentity,
-///    address rewardVoucherHfs,
-///    address bankingOracle,
-///    uint64  campaignMode,
-///    uint64  baseTargetAmount,
-///    uint64  durationBlocks,
-///    bytes   title,
-///    bytes   packedRewardSkus,
-///    bytes   packedBudgetTiers
-/// )`
-fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
-    if storage::get_u64(KEY_INIT) == 1 {
-        return Err(ERR_ALREADY_INITIALIZED);
-    }
+fn recompute_and_store_hashes() -> ([u8; 32], [u8; 32]) {
+    let accounting_led = storage::get_address(KEY_ACCOUNTING).unwrap_or([0u8; 20]);
+    let charter = storage::get_address(KEY_CHARTER).unwrap_or([0u8; 20]);
+    let mode = storage::get_u64(KEY_MODE);
+    let base_target = storage::get_u64(KEY_BASE_TARGET);
+    let duration_blocks = storage::get_u64(KEY_DURATION_BLKS);
+    let skus_hash = storage::get_bytes32(KEY_SKUS_HASH).unwrap_or([0u8; 32]);
+    let tiers_hash = storage::get_bytes32(KEY_TIERS_HASH).unwrap_or([0u8; 32]);
+    let dossier_hash = storage::get_bytes32(KEY_DOSSIER_HASH).unwrap_or([0u8; 32]);
 
-    let accounting_led = args.address(0).ok_or(ERR_INVALID_PARAMS)?;
-    let escrow_id = args.address(1).ok_or(ERR_INVALID_PARAMS)?;
-    let rv_hfs = args.address(2).ok_or(ERR_INVALID_PARAMS)?;
-    let oracle = args.address(3).ok_or(ERR_INVALID_PARAMS)?;
-    let mode = args.u64(4).ok_or(ERR_INVALID_PARAMS)?;
-    let base_target = args.u64(5).ok_or(ERR_INVALID_PARAMS)?;
-    let duration_blocks = args.u64(6).ok_or(ERR_INVALID_PARAMS)?;
-    let title_bytes = args.dynamic_bytes(7).ok_or(ERR_INVALID_PARAMS)?;
-    let skus_bytes = args.dynamic_bytes(8).ok_or(ERR_INVALID_PARAMS)?;
-    let tiers_bytes = args.dynamic_bytes(9).ok_or(ERR_INVALID_PARAMS)?;
-
-    if accounting_led == [0u8; 20] {
-        return Err(ERR_CHARTER_MISMATCH);
+    let mut hasher = ActionHasher::<320>::new(&accounting_led, &ACTION_LAUNCH_CROWDFUNDING)
+        .push_address(&charter)
+        .push_u64(mode)
+        .push_u64(base_target)
+        .push_u64(duration_blocks)
+        .push_bytes32(&skus_hash)
+        .push_bytes32(&tiers_hash);
+    if dossier_hash != [0u8; 32] {
+        hasher = hasher.push_bytes32(&dossier_hash);
     }
+    let spec_hash = hasher.finish();
+    let me = context::self_address();
+    let act_hash = ActionHasher::<160>::new(&me, &ACTION_LAUNCH_CROWDFUNDING)
+        .push_address(&accounting_led)
+        .push_bytes32(&spec_hash)
+        .finish();
+
+    storage::set(KEY_SPEC_HASH, &spec_hash);
+    storage::set(KEY_ACT_HASH, &act_hash);
+    (spec_hash, act_hash)
+}
+
+fn validate_and_persist_spec(
+    mode: u64,
+    base_target: u64,
+    duration_blocks: u64,
+    title_bytes: &[u8],
+    skus_bytes: &[u8],
+    tiers_bytes: &[u8],
+    allow_draft_empty_tiers: bool,
+) -> Result<([u8; 32], [u8; 32]), i32> {
     if !(mode == MODE_SINGLE_HARD_CAP
         || mode == MODE_SINGLE_ALL_OR_NOTHING
         || mode == MODE_MULTI_TIER_GROWTH_BUDGET)
@@ -461,64 +571,7 @@ fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
         return Err(ERR_INVALID_PARAMS);
     }
 
-    // 1. Resolve Constitutional Graph directly from `accountingLedger`:
-    let chr_cd = CallEncoder::<16>::new(const { selector("associatedCharter()") });
-    let charter =
-        call_addr(&accounting_led, chr_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
-    if charter == [0u8; 20] {
-        return Err(ERR_CHARTER_MISMATCH);
-    }
-    require_active_charter(&charter)?;
-
-    let reg_cd = CallEncoder::<16>::new(const { selector("identityRegistry()") });
-    let registry =
-        call_addr(&accounting_led, reg_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
-    if registry == [0u8; 20] {
-        return Err(ERR_CHARTER_MISMATCH);
-    }
-
-    let hfs_cd = CallEncoder::<16>::new(const { selector("hfsRegistry()") });
-    let hfs_reg = call_addr(&accounting_led, hfs_cd.as_slice()).unwrap_or([0u8; 20]);
-
-    let bank_cd = CallEncoder::<16>::new(const { selector("operatingBankLedger()") });
-    let bank_led = call_addr(&accounting_led, bank_cd.as_slice()).unwrap_or([0u8; 20]);
-
-    let treas_cd = CallEncoder::<16>::new(const { selector("treasuryIdentity()") });
-    let treas_id = call_addr(&accounting_led, treas_cd.as_slice()).unwrap_or([0u8; 20]);
-
-    // 2. Verify Proposer is a valid Identity and an active Director / Officer of `charter`:
-    let caller = context::msg_sender();
-    require_valid_identity(&registry, &caller)?;
-    if !is_charter_officer_or_director(&charter, &caller) {
-        return Err(ERR_MISSING_ROLE);
-    }
-
-    // 3. Optionally claim exclusive custody of virgin `escrowIdentity` if provided (`KEY_INIT == 0`):
-    let me = context::self_address();
-    if escrow_id != [0u8; 20] {
-        let own_cd = CallEncoder::<16>::new(const { selector("owner()") });
-        let already_ours = match call::static_call_raw(&escrow_id, own_cd.as_slice()) {
-            Ok(raw) if raw.len() >= 32 && raw[12..32] == me => true,
-            _ => false,
-        };
-        if !already_ours {
-            let hdl = b"cf_escrow";
-            let nck = b"Crowdfund Escrow";
-            let mut init_cd = [0u8; 260];
-            init_cd[0..4]
-                .copy_from_slice(&const { selector("initializeWithNickname(address,string,string)") });
-            init_cd[16..36].copy_from_slice(&me);
-            init_cd[60..68].copy_from_slice(&96u64.to_be_bytes());
-            init_cd[92..100].copy_from_slice(&160u64.to_be_bytes());
-            init_cd[124..132].copy_from_slice(&(hdl.len() as u64).to_be_bytes());
-            init_cd[132..132 + hdl.len()].copy_from_slice(hdl);
-            init_cd[188..196].copy_from_slice(&(nck.len() as u64).to_be_bytes());
-            init_cd[196..196 + nck.len()].copy_from_slice(nck);
-            let _ = call::call_raw(&escrow_id, &init_cd[..228]);
-        }
-    }
-
-    // 4. Validate & persist Hardware Pre-Order SKUs (`64B` packed each):
+    // Validate & persist Hardware Pre-Order SKUs (`64B` packed each):
     if skus_bytes.is_empty() || skus_bytes.len() % SKU_PACK_IN_LEN != 0 {
         return Err(ERR_INVALID_PARAMS);
     }
@@ -547,7 +600,7 @@ fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
         s += 1;
     }
 
-    // 5. Validate & persist Stretch-Goal IFRS Growth Budget Tiers (`88B` packed each):
+    // Validate & persist Stretch-Goal IFRS Growth Budget Tiers (`88B` packed each):
     let tier_cnt = if tiers_bytes.is_empty() {
         0
     } else {
@@ -559,7 +612,7 @@ fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
     if tier_cnt > MAX_BUDGET_TIERS {
         return Err(ERR_INVALID_PARAMS);
     }
-    if mode == MODE_MULTI_TIER_GROWTH_BUDGET && tier_cnt == 0 {
+    if mode == MODE_MULTI_TIER_GROWTH_BUDGET && tier_cnt == 0 && !allow_draft_empty_tiers {
         return Err(ERR_INVALID_PARAMS);
     }
 
@@ -602,39 +655,127 @@ fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
     }
 
     let mut clean_title = [0u8; 32];
-    let n_title = if title_bytes.len() < 32 {
-        title_bytes.len()
-    } else {
-        32
-    };
+    let n_title = title_bytes.len().min(32);
     clean_title[..n_title].copy_from_slice(&title_bytes[..n_title]);
 
     let skus_hash = hps_sdk::crypto::keccak256_host(skus_bytes);
     let tiers_hash = hps_sdk::crypto::keccak256_host(tiers_bytes);
-    let spec_hash = ActionHasher::<256>::new(&accounting_led, &ACTION_LAUNCH_CROWDFUNDING)
-        .push_address(&charter)
-        .push_u64(mode)
-        .push_u64(base_target)
-        .push_u64(duration_blocks)
-        .push_bytes32(&skus_hash)
-        .push_bytes32(&tiers_hash)
-        .finish();
-    let act_hash = ActionHasher::<160>::new(&me, &ACTION_LAUNCH_CROWDFUNDING)
-        .push_address(&accounting_led)
-        .push_bytes32(&spec_hash)
-        .finish();
 
-    storage::set_u64(KEY_INIT, 1);
-    storage::set_u64(KEY_STATE, STATE_PENDING_BOARD_RESOLUTION as u64);
     storage::set_u64(KEY_MODE, mode);
     storage::set_u64(KEY_BASE_TARGET, base_target);
     storage::set_u64(KEY_DURATION_BLKS, duration_blocks);
     storage::set_u64(KEY_DELIVERY_BLKS, duration_blocks.max(120));
-    storage::set_u64(KEY_ACTIVATED_BLK, 0);
-    storage::set_u64(KEY_DEADLINE_BLK, 0);
     storage::set(KEY_TITLE, &clean_title);
-    storage::set(KEY_SPEC_HASH, &spec_hash);
-    storage::set(KEY_ACT_HASH, &act_hash);
+    storage::set(KEY_SKUS_HASH, &skus_hash);
+    storage::set(KEY_TIERS_HASH, &tiers_hash);
+    storage::set_u64(KEY_SKU_CNT, sku_cnt as u64);
+    storage::set_u64(KEY_TIER_CNT, tier_cnt as u64);
+
+    Ok(recompute_and_store_hashes())
+}
+
+fn init_campaign_common(args: &CalldataReader, initial_state: u8) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) == 1 {
+        return Err(ERR_ALREADY_INITIALIZED);
+    }
+
+    let accounting_led = args.address(0).ok_or(ERR_INVALID_PARAMS)?;
+    let escrow_id = args.address(1).ok_or(ERR_INVALID_PARAMS)?;
+    let rv_hfs = args.address(2).ok_or(ERR_INVALID_PARAMS)?;
+    let oracle = args.address(3).ok_or(ERR_INVALID_PARAMS)?;
+    let mode = args.u64(4).ok_or(ERR_INVALID_PARAMS)?;
+    let base_target = args.u64(5).ok_or(ERR_INVALID_PARAMS)?;
+    let duration_blocks = args.u64(6).ok_or(ERR_INVALID_PARAMS)?;
+    let title_bytes = args.dynamic_bytes(7).ok_or(ERR_INVALID_PARAMS)?;
+    let skus_bytes = args.dynamic_bytes(8).ok_or(ERR_INVALID_PARAMS)?;
+    let tiers_bytes = args.dynamic_bytes(9).ok_or(ERR_INVALID_PARAMS)?;
+
+    if accounting_led == [0u8; 20] {
+        return Err(ERR_CHARTER_MISMATCH);
+    }
+
+    // 1. Resolve Constitutional Graph directly from `accountingLedger`:
+    let chr_cd = CallEncoder::<16>::new(const { selector("associatedCharter()") });
+    let charter =
+        call_addr(&accounting_led, chr_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
+    if charter == [0u8; 20] {
+        return Err(ERR_CHARTER_MISMATCH);
+    }
+    require_active_charter(&charter)?;
+
+    let reg_cd = CallEncoder::<16>::new(const { selector("identityRegistry()") });
+    let registry =
+        call_addr(&accounting_led, reg_cd.as_slice()).map_err(|_| ERR_CHARTER_MISMATCH)?;
+    if registry == [0u8; 20] {
+        return Err(ERR_CHARTER_MISMATCH);
+    }
+
+    let hfs_cd = CallEncoder::<16>::new(const { selector("hfsRegistry()") });
+    let hfs_reg = call_addr(&accounting_led, hfs_cd.as_slice()).unwrap_or([0u8; 20]);
+
+    let bank_cd = CallEncoder::<16>::new(const { selector("operatingBankLedger()") });
+    let bank_led = call_addr(&accounting_led, bank_cd.as_slice()).unwrap_or([0u8; 20]);
+
+    let treas_cd = CallEncoder::<16>::new(const { selector("treasuryIdentity()") });
+    let treas_id = call_addr(&accounting_led, treas_cd.as_slice()).unwrap_or([0u8; 20]);
+
+    // 2. Verify Proposer is a valid Identity and an active Director / Officer of `charter`:
+    let caller = context::msg_sender();
+    require_valid_identity(&registry, &caller)?;
+    if !is_charter_officer_or_director(&charter, &caller) {
+        return Err(ERR_MISSING_ROLE);
+    }
+
+    // 3. Optionally claim exclusive custody of virgin `escrowIdentity` if provided,
+    //    and permissionlessly self-register it in `IdentityRegistry` when supported (`uniqueIdentityRegistry`):
+    let me = context::self_address();
+    if escrow_id != [0u8; 20] {
+        let own_cd = CallEncoder::<16>::new(const { selector("owner()") });
+        let already_ours = match call::static_call_raw(&escrow_id, own_cd.as_slice()) {
+            Ok(raw) if raw.len() >= 32 && raw[12..32] == me => true,
+            _ => false,
+        };
+        if !already_ours {
+            const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+            let mut hex8 = [0u8; 8];
+            let mut hi = 0usize;
+            while hi < 4 {
+                hex8[hi * 2] = HEX_CHARS[(escrow_id[hi] >> 4) as usize];
+                hex8[hi * 2 + 1] = HEX_CHARS[(escrow_id[hi] & 0x0f) as usize];
+                hi += 1;
+            }
+            let mut hdl = [0u8; 15];
+            hdl[0..7].copy_from_slice(b"cf_esc_");
+            hdl[7..15].copy_from_slice(&hex8);
+            let mut nck = [0u8; 15];
+            nck[0..7].copy_from_slice(b"Escrow ");
+            nck[7..15].copy_from_slice(&hex8);
+
+            let mut init_cd = [0u8; 260];
+            init_cd[0..4]
+                .copy_from_slice(&const { selector("initializeWithNickname(address,string,string)") });
+            init_cd[16..36].copy_from_slice(&me);
+            init_cd[60..68].copy_from_slice(&96u64.to_be_bytes());
+            init_cd[92..100].copy_from_slice(&160u64.to_be_bytes());
+            init_cd[124..132].copy_from_slice(&(hdl.len() as u64).to_be_bytes());
+            init_cd[132..132 + hdl.len()].copy_from_slice(&hdl);
+            init_cd[188..196].copy_from_slice(&(nck.len() as u64).to_be_bytes());
+            init_cd[196..196 + nck.len()].copy_from_slice(&nck);
+            let _ = call::call_raw(&escrow_id, &init_cd[..228]);
+
+            // Best-effort `escrow_id.execute(registry, selfRegisterIdentity(b""))` for v9 `uniqueIdentityRegistry`
+            let mut self_reg_inner = [0u8; 68];
+            self_reg_inner[0..4].copy_from_slice(&const { selector("selfRegisterIdentity(bytes)") });
+            self_reg_inner[28..36].copy_from_slice(&32u64.to_be_bytes());
+            let mut exec_outer = [0u8; 196];
+            exec_outer[0..4].copy_from_slice(&const { selector("execute(address,bytes)") });
+            exec_outer[16..36].copy_from_slice(&registry);
+            exec_outer[60..68].copy_from_slice(&64u64.to_be_bytes());
+            exec_outer[92..100].copy_from_slice(&68u64.to_be_bytes());
+            exec_outer[100..168].copy_from_slice(&self_reg_inner);
+            let _ = call::call_raw(&escrow_id, &exec_outer);
+        }
+    }
 
     storage::set_address(KEY_PROPOSER, &caller);
     storage::set_address(KEY_REGISTRY, &registry);
@@ -646,10 +787,336 @@ fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
     storage::set_address(KEY_ESCROW_ID, &escrow_id);
     storage::set_address(KEY_REWARD_VOUCHER, &rv_hfs);
     storage::set_address(KEY_ORACLE, &oracle);
+    storage::set_u64(KEY_ACTIVATED_BLK, 0);
+    storage::set_u64(KEY_DEADLINE_BLK, 0);
 
-    storage::set_u64(KEY_SKU_CNT, sku_cnt as u64);
-    storage::set_u64(KEY_TIER_CNT, tier_cnt as u64);
+    let is_draft = initial_state == STATE_DRAFT;
+    let (_spec_hash, act_hash) = validate_and_persist_spec(
+        mode,
+        base_target,
+        duration_blocks,
+        title_bytes,
+        skus_bytes,
+        tiers_bytes,
+        is_draft,
+    )?;
 
+    storage::set_u64(KEY_INIT, 1);
+    storage::set_u64(KEY_STATE, initial_state as u64);
+
+    if is_draft {
+        let mut ev = [0u8; 24];
+        put_u64(&mut ev, 0, mode);
+        put_u64(&mut ev, 8, base_target);
+        put_u64(&mut ev, 16, duration_blocks);
+        events::emit(
+            &[
+                EV_DRAFT_CREATED,
+                addr_topic(&accounting_led),
+                addr_topic(&charter),
+                addr_topic(&caller),
+            ],
+            &ev,
+        );
+    } else {
+        let mut ev = [0u8; 56];
+        put_u64(&mut ev, 0, mode);
+        put_u64(&mut ev, 8, base_target);
+        put_u64(&mut ev, 16, duration_blocks);
+        ev[24..56].copy_from_slice(&act_hash);
+        events::emit(
+            &[
+                EV_PROPOSED,
+                addr_topic(&accounting_led),
+                addr_topic(&charter),
+                addr_topic(&caller),
+            ],
+            &ev,
+        );
+    }
+
+    ret::write_word(&act_hash);
+    Ok(())
+}
+
+/// Step 1 of Multi-Step Crowdfunding Launch (Direct Proposal):
+/// Links to `accountingLedger` -> resolves & validates `corporateCharter` (`CHARTER_STATE_ACTIVE`),
+/// validates Proposer standing on the Charter, locks campaign & IFRS stretch-goal budget terms,
+/// and sets `STATE_PENDING_BOARD_RESOLUTION (1)` awaiting Board Resolution enactment.
+fn handle_propose_campaign(args: &CalldataReader) -> Result<(), i32> {
+    init_campaign_common(args, STATE_PENDING_BOARD_RESOLUTION)
+}
+
+/// Stage 1 of Two-Stage Campaign Studio Flow:
+/// Deploys and binds the campaign to `accountingLedger` & `corporateCharter` in on-chain mutable
+/// `STATE_DRAFT (5)`, allowing founders/directors to upload verified on-chain photos, complete
+/// story/specs/risks (`dossierHash`), and refine reward tiers/milestones before locking for Board vote.
+fn handle_create_draft(args: &CalldataReader) -> Result<(), i32> {
+    init_campaign_common(args, STATE_DRAFT)
+}
+
+/// Updates core campaign settings, reward SKUs, and stretch milestones while in `STATE_DRAFT (5)`.
+/// `updateDraftSpec(uint64 mode, uint64 baseTarget, uint64 durationBlocks, bytes title, bytes skus, bytes tiers)`
+fn handle_update_draft_spec(args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_charter_proposer_or_officer()?;
+    if get_state() != STATE_DRAFT {
+        return Err(ERR_NOT_IN_DRAFT);
+    }
+    let mode = args.u64(0).ok_or(ERR_INVALID_PARAMS)?;
+    let base_target = args.u64(1).ok_or(ERR_INVALID_PARAMS)?;
+    let duration_blocks = args.u64(2).ok_or(ERR_INVALID_PARAMS)?;
+    let title_bytes = args.dynamic_bytes(3).ok_or(ERR_INVALID_PARAMS)?;
+    let skus_bytes = args.dynamic_bytes(4).ok_or(ERR_INVALID_PARAMS)?;
+    let tiers_bytes = args.dynamic_bytes(5).ok_or(ERR_INVALID_PARAMS)?;
+
+    let (spec_hash, act_hash) = validate_and_persist_spec(
+        mode,
+        base_target,
+        duration_blocks,
+        title_bytes,
+        skus_bytes,
+        tiers_bytes,
+        true,
+    )?;
+
+    let mut ev = [0u8; 56];
+    put_u64(&mut ev, 0, mode);
+    put_u64(&mut ev, 8, base_target);
+    put_u64(&mut ev, 16, duration_blocks);
+    ev[24..56].copy_from_slice(&spec_hash);
+    events::emit(&[EV_DRAFT_UPDATED, addr_topic(&caller)], &ev);
+
+    ret::write_word(&act_hash);
+    Ok(())
+}
+
+/// Stores a `<= 16 KiB` chunk of a content-addressed photo or JSON dossier blob directly in this
+/// `Crowdfunding` HFS's contract state (`100%` on-chain, zero developer-group gate, Sub-GHz RF safe).
+/// On the final chunk (`chunkIdx + 1 == totalChunks`), assembles all chunks and verifies
+/// `keccak256(assembled) == blobHash` (reverting with `ERR_MEDIA_HASH_MISMATCH = -37` on mismatch).
+fn handle_store_media_chunk(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = require_charter_proposer_or_officer()?;
+    if get_state() != STATE_DRAFT {
+        return Err(ERR_NOT_IN_DRAFT);
+    }
+    let blob_hash = args.bytes32(0).ok_or(ERR_INVALID_PARAMS)?;
+    let chunk_idx = args.u64(1).ok_or(ERR_INVALID_PARAMS)?;
+    let total_chunks = args.u64(2).ok_or(ERR_INVALID_PARAMS)?;
+    let chunk_bytes = args.dynamic_bytes(3).ok_or(ERR_INVALID_PARAMS)?;
+
+    if blob_hash == [0u8; 32]
+        || total_chunks == 0
+        || total_chunks > MAX_MEDIA_CHUNKS
+        || chunk_idx >= total_chunks
+        || chunk_bytes.is_empty()
+        || chunk_bytes.len() > MAX_MEDIA_CHUNK_BYTES
+    {
+        return Err(ERR_MEDIA_CHUNK_INVALID);
+    }
+
+    let sk = media_size_key(&blob_hash);
+    let existing_size = storage::get_u64(sk.as_slice());
+    if existing_size > 0 {
+        ret::write_u64_word(existing_size);
+        return Ok(());
+    }
+
+    let ck = media_chunk_key(&blob_hash, chunk_idx);
+    storage::set(ck.as_slice(), chunk_bytes);
+    let mk = media_count_key(&blob_hash);
+    storage::set_u64(mk.as_slice(), total_chunks);
+
+    if chunk_idx + 1 < total_chunks {
+        ret::write_u64_word(chunk_bytes.len() as u64);
+        return Ok(());
+    }
+
+    // Final chunk received: assemble `0..total_chunks` & verify `keccak256 == blob_hash`
+    #[cfg(target_arch = "wasm32")]
+    let total_len: usize = unsafe {
+        let base_ptr = (hps_sdk::layout::RETURN_BUF + 4) as *mut u8;
+        let mut offset = 0usize;
+        let mut i = 0u64;
+        while i < total_chunks {
+            if offset + MAX_MEDIA_CHUNK_BYTES > MAX_MEDIA_BLOB_BYTES {
+                return Err(ERR_MEDIA_CHUNK_INVALID);
+            }
+            let slice = core::slice::from_raw_parts_mut(base_ptr.add(offset), MAX_MEDIA_CHUNK_BYTES);
+            let ik = media_chunk_key(&blob_hash, i);
+            let Some(stored_len) = storage::get_into(ik.as_slice(), slice) else {
+                return Err(ERR_MEDIA_CHUNK_INVALID);
+            };
+            if stored_len == 0 || stored_len > MAX_MEDIA_CHUNK_BYTES {
+                return Err(ERR_MEDIA_CHUNK_INVALID);
+            }
+            offset += stored_len;
+            i += 1;
+        }
+        let assembled = core::slice::from_raw_parts(base_ptr, offset);
+        let actual_hash = hps_sdk::crypto::keccak256_host(assembled);
+        if actual_hash != blob_hash {
+            return Err(ERR_MEDIA_HASH_MISMATCH);
+        }
+        offset
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let total_len: usize = {
+        let mut assembled = Vec::with_capacity((total_chunks as usize) * MAX_MEDIA_CHUNK_BYTES);
+        let mut tmp = [0u8; MAX_MEDIA_CHUNK_BYTES];
+        let mut i = 0u64;
+        while i < total_chunks {
+            let ik = media_chunk_key(&blob_hash, i);
+            let Some(stored_len) = storage::get_into(ik.as_slice(), &mut tmp) else {
+                return Err(ERR_MEDIA_CHUNK_INVALID);
+            };
+            if stored_len == 0 || stored_len > MAX_MEDIA_CHUNK_BYTES {
+                return Err(ERR_MEDIA_CHUNK_INVALID);
+            }
+            assembled.extend_from_slice(&tmp[..stored_len]);
+            i += 1;
+        }
+        let actual_hash = hps_sdk::crypto::keccak256_host(&assembled);
+        if actual_hash != blob_hash {
+            return Err(ERR_MEDIA_HASH_MISMATCH);
+        }
+        assembled.len()
+    };
+
+    storage::set_u64(sk.as_slice(), total_len as u64);
+    events::emit(&[EV_MEDIA_STORED, blob_hash], &(total_len as u64).to_be_bytes());
+    ret::write_u64_word(total_len as u64);
+    Ok(())
+}
+
+/// Returns the verified byte length (`> 0`) of a stored photo / dossier blob (`0` if absent).
+fn handle_has_media_blob(args: &CalldataReader) -> Result<(), i32> {
+    let blob_hash = args.bytes32(0).ok_or(ERR_INVALID_PARAMS)?;
+    if blob_hash == [0u8; 32] {
+        ret::write_u64_word(0);
+        return Ok(());
+    }
+    let sk = media_size_key(&blob_hash);
+    ret::write_u64_word(storage::get_u64(sk.as_slice()));
+    Ok(())
+}
+
+/// Assembles and returns the raw verified bytes of `blobHash` (`<= 256 KiB`) in a single `eth_call`.
+fn handle_get_media_blob(args: &CalldataReader) -> Result<(), i32> {
+    let blob_hash = args.bytes32(0).ok_or(ERR_INVALID_PARAMS)?;
+    let sk = media_size_key(&blob_hash);
+    let verified_size = storage::get_u64(sk.as_slice());
+    if verified_size == 0 {
+        return Err(ERR_MEDIA_NOT_FOUND);
+    }
+    let mk = media_count_key(&blob_hash);
+    let total_chunks = storage::get_u64(mk.as_slice());
+    if total_chunks == 0 || total_chunks > MAX_MEDIA_CHUNKS {
+        return Err(ERR_MEDIA_NOT_FOUND);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    unsafe {
+        let base_ptr = (hps_sdk::layout::RETURN_BUF + 4) as *mut u8;
+        let mut offset = 0usize;
+        let mut i = 0u64;
+        while i < total_chunks {
+            if offset + MAX_MEDIA_CHUNK_BYTES > MAX_MEDIA_BLOB_BYTES {
+                return Err(ERR_MEDIA_CHUNK_INVALID);
+            }
+            let slice = core::slice::from_raw_parts_mut(base_ptr.add(offset), MAX_MEDIA_CHUNK_BYTES);
+            let ik = media_chunk_key(&blob_hash, i);
+            let Some(stored_len) = storage::get_into(ik.as_slice(), slice) else {
+                return Err(ERR_MEDIA_NOT_FOUND);
+            };
+            if stored_len == 0 || stored_len > MAX_MEDIA_CHUNK_BYTES {
+                return Err(ERR_MEDIA_CHUNK_INVALID);
+            }
+            offset += stored_len;
+            i += 1;
+        }
+        let len_bytes = (offset as u32).to_le_bytes();
+        core::ptr::copy_nonoverlapping(
+            len_bytes.as_ptr(),
+            hps_sdk::layout::RETURN_BUF as *mut u8,
+            4,
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut assembled = Vec::with_capacity(verified_size as usize);
+        let mut tmp = [0u8; MAX_MEDIA_CHUNK_BYTES];
+        let mut i = 0u64;
+        while i < total_chunks {
+            let ik = media_chunk_key(&blob_hash, i);
+            let Some(stored_len) = storage::get_into(ik.as_slice(), &mut tmp) else {
+                return Err(ERR_MEDIA_NOT_FOUND);
+            };
+            if stored_len == 0 || stored_len > MAX_MEDIA_CHUNK_BYTES {
+                return Err(ERR_MEDIA_CHUNK_INVALID);
+            }
+            assembled.extend_from_slice(&tmp[..stored_len]);
+            i += 1;
+        }
+        ret::write(&assembled);
+    }
+
+    Ok(())
+}
+
+/// Pins the verified JSON campaign dossier (`cover`, `gallery[]`, `story`, `specs[]`, `timeline[]`,
+/// `risks`, `skuDetails[]`) onto the draft and folds `dossierHash` into `specHash` & `actHash`.
+fn handle_set_dossier_hash(args: &CalldataReader) -> Result<(), i32> {
+    let _caller = require_charter_proposer_or_officer()?;
+    if get_state() != STATE_DRAFT {
+        return Err(ERR_NOT_IN_DRAFT);
+    }
+    let dossier_hash = args.bytes32(0).ok_or(ERR_INVALID_PARAMS)?;
+    if dossier_hash != [0u8; 32] {
+        let sk = media_size_key(&dossier_hash);
+        if storage::get_u64(sk.as_slice()) == 0 {
+            return Err(ERR_MEDIA_NOT_FOUND);
+        }
+    }
+    storage::set(KEY_DOSSIER_HASH, &dossier_hash);
+    let (_spec_hash, act_hash) = recompute_and_store_hashes();
+    ret::write_word(&act_hash);
+    Ok(())
+}
+
+/// Transitions a completed Campaign Studio draft from `STATE_DRAFT (5)` ->
+/// `STATE_PENDING_BOARD_RESOLUTION (1)`, freezing all photos, dossier disclosures, SKUs, and
+/// IFRS milestones under `specHash()` / `hashActivateCampaign()` for Board Resolution ratification.
+fn handle_lock_draft_for_board(_args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_charter_proposer_or_officer()?;
+    if get_state() != STATE_DRAFT {
+        return Err(ERR_NOT_IN_DRAFT);
+    }
+    let mode = storage::get_u64(KEY_MODE);
+    let base_target = storage::get_u64(KEY_BASE_TARGET);
+    let duration_blocks = storage::get_u64(KEY_DURATION_BLKS);
+    let sku_cnt = storage::get_u64(KEY_SKU_CNT);
+    let tier_cnt = storage::get_u64(KEY_TIER_CNT);
+
+    if base_target == 0 || duration_blocks == 0 || sku_cnt == 0 {
+        return Err(ERR_INVALID_PARAMS);
+    }
+    if mode == MODE_MULTI_TIER_GROWTH_BUDGET && tier_cnt == 0 {
+        return Err(ERR_INVALID_PARAMS);
+    }
+    if tier_cnt > 0 {
+        let first_tier = load_tier(0)?;
+        if get_u64_be(&first_tier, 0) != base_target {
+            return Err(ERR_INVALID_PARAMS);
+        }
+    }
+
+    let (_spec_hash, act_hash) = recompute_and_store_hashes();
+    storage::set_u64(KEY_STATE, STATE_PENDING_BOARD_RESOLUTION as u64);
+
+    let accounting_led = storage::get_address(KEY_ACCOUNTING).unwrap_or([0u8; 20]);
+    let charter = storage::get_address(KEY_CHARTER).unwrap_or([0u8; 20]);
     let mut ev = [0u8; 56];
     put_u64(&mut ev, 0, mode);
     put_u64(&mut ev, 8, base_target);
@@ -2174,5 +2641,225 @@ mod tests {
 
         // 4. Company Officer / Oracle grants discretionary refund on Pledge #2 -> SUCCEEDS!
         assert_eq!(tx(DIRECTOR_1, 24, disc2.as_slice()), 0);
+    }
+
+    fn encode_create_draft_calldata(
+        mode: u64,
+        base_target: u64,
+        duration_blocks: u64,
+        title: &[u8],
+        skus: &[u8],
+        tiers: &[u8],
+    ) -> Vec<u8> {
+        let mut cd = encode_propose_calldata(mode, base_target, duration_blocks, title, skus, tiers);
+        cd[0..4].copy_from_slice(&selector(
+            "createDraft(address,address,address,address,uint64,uint64,uint64,bytes,bytes,bytes)",
+        ));
+        cd
+    }
+
+    fn encode_update_draft_spec_calldata(
+        mode: u64,
+        base_target: u64,
+        duration_blocks: u64,
+        title: &[u8],
+        skus: &[u8],
+        tiers: &[u8],
+    ) -> Vec<u8> {
+        let sel = selector("updateDraftSpec(uint64,uint64,uint64,bytes,bytes,bytes)");
+        let mut out = Vec::new();
+        out.extend_from_slice(&sel);
+        let push_u64 = |buf: &mut Vec<u8>, v: u64| {
+            let mut w = [0u8; 32];
+            w[24..32].copy_from_slice(&v.to_be_bytes());
+            buf.extend_from_slice(&w);
+        };
+        let pad_len = |n: usize| (n + 31) & !31;
+
+        push_u64(&mut out, mode);
+        push_u64(&mut out, base_target);
+        push_u64(&mut out, duration_blocks);
+
+        let off_title = 6 * 32;
+        let off_skus = off_title + 32 + pad_len(title.len());
+        let off_tiers = off_skus + 32 + pad_len(skus.len());
+        push_u64(&mut out, off_title as u64);
+        push_u64(&mut out, off_skus as u64);
+        push_u64(&mut out, off_tiers as u64);
+
+        for blob in [title, skus, tiers] {
+            push_u64(&mut out, blob.len() as u64);
+            out.extend_from_slice(blob);
+            let rem = pad_len(blob.len()) - blob.len();
+            out.extend(std::iter::repeat_n(0u8, rem));
+        }
+        out
+    }
+
+    fn encode_store_media_chunk_calldata(
+        blob_hash: &[u8; 32],
+        chunk_idx: u64,
+        total_chunks: u64,
+        chunk: &[u8],
+    ) -> Vec<u8> {
+        let sel = selector("storeMediaChunk(bytes32,uint64,uint64,bytes)");
+        let mut out = Vec::new();
+        out.extend_from_slice(&sel);
+        out.extend_from_slice(blob_hash);
+        let push_u64 = |buf: &mut Vec<u8>, v: u64| {
+            let mut w = [0u8; 32];
+            w[24..32].copy_from_slice(&v.to_be_bytes());
+            buf.extend_from_slice(&w);
+        };
+        push_u64(&mut out, chunk_idx);
+        push_u64(&mut out, total_chunks);
+        push_u64(&mut out, 4 * 32);
+        push_u64(&mut out, chunk.len() as u64);
+        out.extend_from_slice(chunk);
+        let pad = ((chunk.len() + 31) & !31) - chunk.len();
+        out.extend(std::iter::repeat_n(0u8, pad));
+        out
+    }
+
+    #[test]
+    fn two_stage_draft_studio_uploads_media_folds_dossier_hash_and_locks_for_board() {
+        mock::reset();
+        install_charter_and_accounting_mocks();
+
+        // Stage 1: Deploy in STATE_DRAFT (5) even with Mode 3 before stretch tiers are entered
+        let sku_initial = pack_sku(1, 249, 300, 1_500, b"Proto Early Bird");
+        let draft_cd = encode_create_draft_calldata(
+            MODE_MULTI_TIER_GROWTH_BUDGET,
+            25_000,
+            1_000,
+            b"Draft Hardware v1",
+            &sku_initial,
+            &[],
+        );
+        assert_eq!(tx(DIRECTOR_1, 10, &draft_cd), 0);
+
+        let sum0 = mock::transact_as(
+            DIRECTOR_1,
+            SELF_CF,
+            CallEncoder::<16>::new(selector("getCampaignSummary()")).as_slice(),
+        )
+        .unwrap();
+        assert_eq!(get_u64_be(&sum0, 0), STATE_DRAFT as u64);
+        let spec_before_dossier = &sum0[248..280];
+
+        // Pledging during STATE_DRAFT must revert with ERR_CAMPAIGN_NOT_LIVE (-20)
+        let early_plg = CallEncoder::<132>::new(selector("pledgeOnChain(uint64,uint64,bytes32)"))
+            .push_u64(0)
+            .push_u64(1)
+            .push_bytes32(&[0x11; 32]);
+        assert_eq!(tx(BACKER_A, 11, early_plg.as_slice()), ERR_CAMPAIGN_NOT_LIVE);
+
+        // Unauthorized caller cannot upload media chunks
+        let fake_cd = encode_store_media_chunk_calldata(&[0x99; 32], 0, 1, b"nope");
+        assert_eq!(tx(BACKER_A, 12, &fake_cd), ERR_MISSING_ROLE);
+
+        // Stage 2A: Upload a 24,500-byte cover photo across 2 chunks (`16,384` + `8,116`)
+        let mut photo_bytes = vec![0u8; 24_500];
+        for (idx, b) in photo_bytes.iter_mut().enumerate() {
+            *b = ((idx * 37 + 13) & 0xFF) as u8;
+        }
+        let photo_hash = hps_sdk::crypto::keccak256_host(&photo_bytes);
+
+        let c0 = encode_store_media_chunk_calldata(&photo_hash, 0, 2, &photo_bytes[..16_384]);
+        assert_eq!(tx(DIRECTOR_1, 13, &c0), 0);
+
+        // Tampered final chunk must revert with ERR_MEDIA_HASH_MISMATCH (-37)
+        let mut bad_tail = photo_bytes[16_384..].to_vec();
+        bad_tail[0] ^= 0xFF;
+        let c1_bad = encode_store_media_chunk_calldata(&photo_hash, 1, 2, &bad_tail);
+        assert_eq!(tx(DIRECTOR_1, 14, &c1_bad), ERR_MEDIA_HASH_MISMATCH);
+
+        // Valid final chunk verifies Keccak-256 and marks blob available!
+        let c1_ok = encode_store_media_chunk_calldata(&photo_hash, 1, 2, &photo_bytes[16_384..]);
+        assert_eq!(tx(DIRECTOR_1, 15, &c1_ok), 0);
+
+        let has_cd =
+            CallEncoder::<48>::new(selector("hasMediaBlob(bytes32)")).push_bytes32(&photo_hash);
+        let has_ret = mock::transact_as(DIRECTOR_1, SELF_CF, has_cd.as_slice()).unwrap();
+        assert_eq!(get_u64_be(&has_ret, 24), 24_500);
+
+        let get_cd =
+            CallEncoder::<48>::new(selector("getMediaBlob(bytes32)")).push_bytes32(&photo_hash);
+        let fetched_photo = mock::transact_as(BACKER_A, SELF_CF, get_cd.as_slice()).unwrap();
+        assert_eq!(fetched_photo, photo_bytes);
+
+        // Stage 2B: Upload campaign dossier JSON & pin `setDossierHash`
+        let dossier_json = br#"{"v":1,"story":"Full robotics spec","risks":"Component lead times"}"#;
+        let dossier_hash = hps_sdk::crypto::keccak256_host(dossier_json);
+        let d_cd = encode_store_media_chunk_calldata(&dossier_hash, 0, 1, dossier_json);
+        assert_eq!(tx(DIRECTOR_1, 16, &d_cd), 0);
+
+        let set_d_cd =
+            CallEncoder::<48>::new(selector("setDossierHash(bytes32)")).push_bytes32(&dossier_hash);
+        assert_eq!(tx(DIRECTOR_1, 17, set_d_cd.as_slice()), 0);
+
+        // Locking Mode 3 while tier_cnt == 0 must revert with ERR_INVALID_PARAMS (-13)
+        let lock_cd = CallEncoder::<16>::new(selector("lockDraftForBoard()"));
+        assert_eq!(tx(DIRECTOR_1, 18, lock_cd.as_slice()), ERR_INVALID_PARAMS);
+
+        // Stage 2C: Refine SKUs + add IFRS Stretch Tiers via `updateDraftSpec`
+        let sku_a = pack_sku(1, 249, 300, 1_500, b"Founder Edition");
+        let sku_b = pack_sku(2, 699, 150, 2_000, b"3-Unit Subnet Pack");
+        let mut skus2 = Vec::new();
+        skus2.extend_from_slice(&sku_a);
+        skus2.extend_from_slice(&sku_b);
+
+        let tier0 = pack_tier(30_000, 20_000, 1, b"1200-MOQ", b"Base 300-Unit Tooling");
+        let tier1 = pack_tier(60_000, 18_000, 4, b"6400-CERT", b"FCC & CE Lab Certs");
+        let mut tiers2 = Vec::new();
+        tiers2.extend_from_slice(&tier0);
+        tiers2.extend_from_slice(&tier1);
+
+        let upd_cd = encode_update_draft_spec_calldata(
+            MODE_MULTI_TIER_GROWTH_BUDGET,
+            30_000,
+            1_200,
+            b"Nordic Wind Mesh v2",
+            &skus2,
+            &tiers2,
+        );
+        assert_eq!(tx(DIRECTOR_1, 19, &upd_cd), 0);
+
+        // Stage 2D: Lock draft for Board Resolution (`STATE_DRAFT (5)` -> `STATE_PENDING_BOARD_RESOLUTION (1)`)
+        assert_eq!(tx(DIRECTOR_1, 20, lock_cd.as_slice()), 0);
+
+        let sum_locked = mock::transact_as(
+            DIRECTOR_1,
+            SELF_CF,
+            CallEncoder::<16>::new(selector("getCampaignSummary()")).as_slice(),
+        )
+        .unwrap();
+        assert_eq!(get_u64_be(&sum_locked, 0), STATE_PENDING_BOARD_RESOLUTION as u64);
+        assert_eq!(get_u64_be(&sum_locked, 16), 30_000);
+        assert_eq!(get_u64_be(&sum_locked, 112), 2); // 2 SKUs
+        assert_eq!(get_u64_be(&sum_locked, 120), 2); // 2 Stretch Tiers
+        assert_ne!(&sum_locked[248..280], spec_before_dossier);
+
+        // Any post-lock draft mutation MUST revert with ERR_NOT_IN_DRAFT (-29)!
+        assert_eq!(tx(DIRECTOR_1, 21, &upd_cd), ERR_NOT_IN_DRAFT);
+        assert_eq!(tx(DIRECTOR_1, 21, set_d_cd.as_slice()), ERR_NOT_IN_DRAFT);
+        assert_eq!(tx(DIRECTOR_1, 21, &d_cd), ERR_NOT_IN_DRAFT);
+
+        // Bind & enact Board Resolution -> STATE_LIVE (2)!
+        let bind_cd = CallEncoder::<64>::new(selector("bindBoardResolution(address)"))
+            .push_address(&BOARD_AUTH);
+        assert_eq!(tx(DIRECTOR_1, 22, bind_cd.as_slice()), 0);
+        let act_cd =
+            CallEncoder::<64>::new(selector("activateCampaign(address)")).push_address(&BOARD_AUTH);
+        assert_eq!(tx(DIRECTOR_1, 25, act_cd.as_slice()), 0);
+
+        let sum_live = mock::transact_as(
+            DIRECTOR_1,
+            SELF_CF,
+            CallEncoder::<16>::new(selector("getCampaignSummary()")).as_slice(),
+        )
+        .unwrap();
+        assert_eq!(get_u64_be(&sum_live, 0), STATE_LIVE as u64);
+        assert_eq!(get_u64_be(&sum_live, 40), 1_225);
     }
 }
