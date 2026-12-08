@@ -21,6 +21,7 @@ pub mod governance;
 pub mod ifrs;
 pub mod keccak;
 pub mod ml;
+pub mod replica;
 pub mod social;
 pub mod spatial;
 pub mod vrf;

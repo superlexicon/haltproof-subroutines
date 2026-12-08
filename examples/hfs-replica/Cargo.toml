@@ -1,0 +1,13 @@
+[package]
+name = "hfs-replica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-Subnet HFS Replica, Copy/Mirror Flag & Single-Active-Subnet Migration Registry"
+
+[[bin]]
+name = "hfs_replica"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }
