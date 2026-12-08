@@ -1,14 +1,11 @@
-//! Cross-Subnet HFS Replica, Copy/Mirror Flag & Single-Active-Subnet Migration Registry (`hfs-replica`).
+//! Single-Subnet HFS Anchor & Cross-Subnet Redirect Registry (`hfs-replica`).
 //!
-//! Tracks cross-subnet provenance, explicit Copy/Mirror flags, and single-active-subnet migrations
-//! for any Haltproof Subroutine (`HFS`) deployed on this subnet (`context::chain_id()`):
-//!  - `REPLICA_PRIMARY_ACTIVE (1)`: The single active deployment for a `lineage_id`.
-//!  - `REPLICA_MIRROR_COPY (2)`: Flagged read-only/standby mirror copy (`is_copy = 1`) pointing to
-//!    the active `(active_chain_uuid, active_addr)` and attested by `controller_eoa`'s signature.
-//!  - `REPLICA_MIGRATED_OUT (3)`: Tombstoned source deployment after migrating active execution to
-//!    another subnet at `migration_epoch + 1`.
-//!  - `REPLICA_CLONE_COPY (4)`: Flagged independent clone/template copy (`is_copy = 1`) recording
-//!    its `(origin_chain_uuid, origin_addr)` provenance.
+//! Anchors each Haltproof Subroutine (`HFS`) to its chosen subnet (`context::chain_id()`) with
+//! **zero cross-subnet copies or forks**:
+//!  - `REPLICA_PRIMARY_ACTIVE (1)`: The single active deployment for a `lineage_id`. Clients on
+//!    other subnets route requests directly to `(active_chain_uuid, active_addr)`.
+//!  - `REPLICA_MIGRATED_OUT (3)`: Retired / redirected tombstone forwarding clients to the active
+//!    `(active_chain_uuid, active_addr)` after a one-time subnet cutover or duplicate retirement.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 #![cfg_attr(target_arch = "wasm32", no_main)]
@@ -17,8 +14,7 @@ use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::replica::{
     chain_uuid16_from_word, compute_genesis_lineage_id, verify_replica_attestation_sig,
-    word_from_chain_uuid16, REPLICA_CLONE_COPY, REPLICA_MIGRATED_OUT, REPLICA_MIRROR_COPY,
-    REPLICA_PRIMARY_ACTIVE,
+    word_from_chain_uuid16, REPLICA_MIGRATED_OUT, REPLICA_PRIMARY_ACTIVE,
 };
 use hps_sdk::storage::KeyBuilder;
 use hps_sdk::{context, event_topic, events, hps_entry, ret, selector, storage};
@@ -49,10 +45,8 @@ hps_entry! {
     "hfsRegistry()"                                                                                                => handle_hfs_registry,
     "localChainUuid()"                                                                                             => handle_local_chain_uuid,
     "registerPrimary(address,bytes32,address)"                                                                     => handle_register_primary,
-    "registerCopy(address,bytes32,uint64,bytes32,bytes32,address,bytes32,address,uint64,address,address,bytes)"    => handle_register_copy,
     "migrateOut(address,bytes32,bytes32,address)"                                                                  => handle_migrate_out,
     "activateMigrationTarget(address,bytes32,bytes32,bytes32,address,bytes32,address,uint64,address,address,bytes)" => handle_activate_migration_target,
-    "syncMirrorActivePointer(address,bytes32,address,uint64)"                                                      => handle_sync_mirror_active_pointer,
     "getReplica(address)"                                                                                          => handle_get_replica,
     "getReplicasBatch(bytes)"                                                                                      => handle_get_replicas_batch,
     "getLineageLocalContract(bytes32)"                                                                             => handle_get_lineage_local_contract,
@@ -224,8 +218,6 @@ fn save_stored_replica(addr: &[u8; 20], rec: &StoredReplica) {
     }
 }
 
-/// Scans up to 4 pages (128 entries) of `HfsRegistry.getInstancesByType(type_id)` to discover the
-/// on-chain `(creator_eoa, creator_identity)` of an already-registered HFS contract.
 fn lookup_hfs_registry_creator(
     type_id: &[u8; 32],
     target_addr: &[u8; 20],
@@ -259,7 +251,7 @@ fn lookup_hfs_registry_creator(
         let mut pos = 16usize;
         let mut i = 0u64;
         while i < returned && pos + 8 + 109 <= raw.len() {
-            pos += 8; // skip entry_idx
+            pos += 8;
             let rec = &raw[pos..];
             let lbl_len = u16::from_be_bytes([rec[105], rec[106]]) as usize;
             let meta_len = u16::from_be_bytes([rec[107], rec[108]]) as usize;
@@ -318,8 +310,6 @@ fn caller_matches_controller(
     false
 }
 
-/// Verifies that `(claimed_eoa, claimed_id)` is the genuine controller of `contract_addr` when no
-/// explicit `StoredReplica` exists yet.
 fn verify_initial_controller_authority(
     type_id: &[u8; 32],
     contract_addr: &[u8; 20],
@@ -345,7 +335,6 @@ fn verify_initial_controller_authority(
         return Ok((eff_eoa, eff_id));
     }
 
-    // Not yet in `HfsRegistry` (e.g. atomic deploy + replica registration in the same wave):
     if *caller == admin {
         let eff_eoa = if *claimed_eoa != [0u8; 20] {
             *claimed_eoa
@@ -355,7 +344,6 @@ fn verify_initial_controller_authority(
         return Ok((eff_eoa, *claimed_id));
     }
 
-    // Require `claimed_eoa == caller` (or `caller == claimed_id` owned by `claimed_eoa`)
     let eff_eoa = if *claimed_eoa != [0u8; 20] {
         *claimed_eoa
     } else {
@@ -374,11 +362,9 @@ fn encode_wire_record(
     out: &mut [u8],
 ) {
     let local_cid = context::chain_id();
-    let is_copy =
-        rec.replica_flag == REPLICA_MIRROR_COPY || rec.replica_flag == REPLICA_CLONE_COPY;
     out[0] = u8::from(explicit);
     out[1] = rec.replica_flag;
-    out[2] = u8::from(is_copy);
+    out[2] = 0; // No cross-subnet copies
     out[3] = 0;
     out[4..24].copy_from_slice(contract_addr);
     out[24..40].copy_from_slice(&local_cid);
@@ -493,7 +479,7 @@ fn handle_register_primary(args: &CalldataReader) -> Result<(), i32> {
     require_deployed_contract(&contract_addr)?;
 
     if load_stored_replica(&contract_addr).is_some() {
-        return Err(-30); // Already registered
+        return Err(-30);
     }
 
     let caller = context::msg_sender();
@@ -541,121 +527,8 @@ fn handle_register_primary(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
-/// Registers a deployed contract on this subnet with an explicit Copy flag:
-/// `copy_flag == REPLICA_MIRROR_COPY (2)` or `REPLICA_CLONE_COPY (4)`.
-fn handle_register_copy(args: &CalldataReader) -> Result<(), i32> {
-    require_init()?;
-    let contract_addr = args.address(0).ok_or(-1)?;
-    let type_id = args.bytes32(1).ok_or(-1)?;
-    let copy_flag_u64 = args.u64(2).ok_or(-1)?;
-    let lineage_in = args.bytes32(3).ok_or(-1)?;
-    let origin_cid = chain_uuid16_from_word(&args.bytes32(4).ok_or(-1)?);
-    let origin_addr = args.address(5).ok_or(-1)?;
-    let active_cid = chain_uuid16_from_word(&args.bytes32(6).ok_or(-1)?);
-    let active_addr = args.address(7).ok_or(-1)?;
-    let migration_epoch = args.u64(8).ok_or(-1)?;
-    let controller_eoa = args.address(9).ok_or(-1)?;
-    let controller_id = args.address(10).unwrap_or([0u8; 20]);
-    let sig_bytes = args.dynamic_bytes(11).ok_or(-1)?;
-
-    if copy_flag_u64 != (REPLICA_MIRROR_COPY as u64) && copy_flag_u64 != (REPLICA_CLONE_COPY as u64)
-    {
-        return Err(-32); // Must carry a special Copy flag!
-    }
-    let copy_flag = copy_flag_u64 as u8;
-    require_deployed_contract(&contract_addr)?;
-    if origin_cid == [0u8; 16] || origin_addr == [0u8; 20] {
-        return Err(-33);
-    }
-
-    let caller = context::msg_sender();
-    let admin = get_admin();
-    if let Some(existing) = load_stored_replica(&contract_addr) {
-        if !caller_matches_controller(&caller, &existing.controller_eoa, &existing.controller_identity)
-        {
-            return Err(-12);
-        }
-    } else {
-        let _ = verify_initial_controller_authority(
-            &type_id,
-            &contract_addr,
-            &caller,
-            &controller_eoa,
-            &controller_id,
-        )?;
-    }
-
-    let local_cid = context::chain_id();
-    // Verify controller signature unless called directly by the subnet's trusted HfsReplicaRegistry admin
-    if caller != admin {
-        if !verify_replica_attestation_sig(
-            &controller_eoa,
-            copy_flag,
-            &lineage_in,
-            &origin_cid,
-            &origin_addr,
-            &active_cid,
-            &active_addr,
-            &local_cid,
-            &contract_addr,
-            migration_epoch,
-            sig_bytes,
-        ) {
-            return Err(-34);
-        }
-    }
-
-    let eff_lineage = if copy_flag == REPLICA_CLONE_COPY {
-        compute_genesis_lineage_id(&local_cid, &contract_addr)
-    } else if lineage_in != [0u8; 32] {
-        lineage_in
-    } else {
-        compute_genesis_lineage_id(&origin_cid, &origin_addr)
-    };
-
-    let (eff_active_cid, eff_active_addr) = if copy_flag == REPLICA_CLONE_COPY {
-        (local_cid, contract_addr)
-    } else {
-        if active_cid == [0u8; 16] || active_addr == [0u8; 20] {
-            return Err(-35);
-        }
-        // A MIRROR_COPY cannot point to itself as the active primary!
-        if active_cid == local_cid && active_addr == contract_addr {
-            return Err(-35);
-        }
-        (active_cid, active_addr)
-    };
-
-    let rec = StoredReplica {
-        replica_flag: copy_flag,
-        lineage_id: eff_lineage,
-        type_id,
-        migration_epoch,
-        updated_block: context::block_number(),
-        controller_eoa,
-        controller_identity: controller_id,
-        origin_chain_uuid: origin_cid,
-        origin_addr,
-        active_chain_uuid: eff_active_cid,
-        active_addr: eff_active_addr,
-        prev_chain_uuid: origin_cid,
-        prev_addr: origin_addr,
-    };
-    save_stored_replica(&contract_addr, &rec);
-
-    let mut ev = [0u8; 16];
-    ev[0..8].copy_from_slice(&(copy_flag as u64).to_be_bytes());
-    ev[8..16].copy_from_slice(&migration_epoch.to_be_bytes());
-    events::emit(
-        &[EV_REPLICA_UPDATED, eff_lineage, addr_topic(&contract_addr)],
-        &ev,
-    );
-    ret::write_word(&eff_lineage);
-    Ok(())
-}
-
-/// Atomically tombstones `contract_addr` on the currently active subnet (`REPLICA_MIGRATED_OUT = 3`)
-/// and increments `migration_epoch`, forwarding active authority to `(target_chain_uuid, target_addr)`.
+/// Retires `contract_addr` on this subnet (`REPLICA_MIGRATED_OUT = 3`) and records a permanent
+/// redirect pointer to `(target_chain_uuid, target_addr)` so clients route all requests there.
 fn handle_migrate_out(args: &CalldataReader) -> Result<(), i32> {
     require_init()?;
     let contract_addr = args.address(0).ok_or(-1)?;
@@ -706,7 +579,7 @@ fn handle_migrate_out(args: &CalldataReader) -> Result<(), i32> {
     };
 
     if rec.replica_flag != REPLICA_PRIMARY_ACTIVE {
-        return Err(-37); // Only the currently active instance can migrate out!
+        return Err(-37);
     }
 
     let next_epoch = rec.migration_epoch.saturating_add(1);
@@ -733,8 +606,8 @@ fn handle_migrate_out(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
-/// Activates (or promotes a `MIRROR_COPY` on) the target subnet as `REPLICA_PRIMARY_ACTIVE (1)`
-/// at `migration_epoch >= 1` using the controller's signed migration certificate.
+/// Activates a fresh migration target on this subnet as `REPLICA_PRIMARY_ACTIVE (1)` at
+/// `migration_epoch >= 1` using the controller's signed migration certificate.
 fn handle_activate_migration_target(args: &CalldataReader) -> Result<(), i32> {
     require_init()?;
     let contract_addr = args.address(0).ok_or(-1)?;
@@ -793,7 +666,6 @@ fn handle_activate_migration_target(args: &CalldataReader) -> Result<(), i32> {
         }
     }
 
-    // Enforce single active instance per `lineage_id` on this subnet
     let ak = active_lineage_key(&lineage_id);
     if let Some(other_active) = storage::get_address(ak.as_slice()) {
         if other_active != [0u8; 20] && other_active != contract_addr {
@@ -814,7 +686,7 @@ fn handle_activate_migration_target(args: &CalldataReader) -> Result<(), i32> {
         active_chain_uuid: local_cid,
         active_addr: contract_addr,
         prev_chain_uuid: prev_cid,
-        prev_addr: prev_addr,
+        prev_addr,
     };
     save_stored_replica(&contract_addr, &rec);
 
@@ -826,30 +698,6 @@ fn handle_activate_migration_target(args: &CalldataReader) -> Result<(), i32> {
         &ev,
     );
     ret::write_u64_word(migration_epoch);
-    Ok(())
-}
-
-fn handle_sync_mirror_active_pointer(args: &CalldataReader) -> Result<(), i32> {
-    require_init()?;
-    let contract_addr = args.address(0).ok_or(-1)?;
-    let next_active_cid = chain_uuid16_from_word(&args.bytes32(1).ok_or(-1)?);
-    let next_active_addr = args.address(2).ok_or(-1)?;
-    let next_epoch = args.u64(3).ok_or(-1)?;
-
-    let mut rec = load_stored_replica(&contract_addr).ok_or(-40)?;
-    let caller = context::msg_sender();
-    if !caller_matches_controller(&caller, &rec.controller_eoa, &rec.controller_identity) {
-        return Err(-12);
-    }
-    if rec.replica_flag != REPLICA_MIRROR_COPY && rec.replica_flag != REPLICA_MIGRATED_OUT {
-        return Err(-41);
-    }
-    rec.active_chain_uuid = next_active_cid;
-    rec.active_addr = next_active_addr;
-    rec.migration_epoch = next_epoch;
-    rec.updated_block = context::block_number();
-    save_stored_replica(&contract_addr, &rec);
-    ret::write_u64_word(1);
     Ok(())
 }
 
@@ -940,7 +788,7 @@ mod tests {
     use hps_sdk::{mock, selector};
 
     #[test]
-    fn mirror_copy_flag_and_single_active_subnet_migration_lifecycle() {
+    fn single_subnet_anchor_and_redirect_migration_lifecycle() {
         mock::reset();
         let chain_s1 = [0x11u8; 16];
         let chain_s2 = [0x22u8; 16];
@@ -952,12 +800,12 @@ mod tests {
         let stranger_eoa = [0xEEu8; 20];
 
         let s1_hfs = [0x71u8; 20];
-        let s2_mirror_hfs = [0x72u8; 20];
+        let s2_hfs = [0x72u8; 20];
         let type_id = keccak256_host(b"DILIGENCE_VAULT");
 
         mock::register_hps(rep_reg, dispatch_calldata);
         mock::register_hps_with_code_hash(s1_hfs, [0x99; 32], |_| 0);
-        mock::register_hps_with_code_hash(s2_mirror_hfs, [0x99; 32], |_| 0);
+        mock::register_hps_with_code_hash(s2_hfs, [0x99; 32], |_| 0);
 
         // --- SUBNET 1: Initialize & register primary HFS ---
         mock::set_chain_id(chain_s1);
@@ -976,7 +824,6 @@ mod tests {
         lineage_id.copy_from_slice(&lin_ret);
         assert_eq!(lineage_id, compute_genesis_lineage_id(&chain_s1, &s1_hfs));
 
-        // Verify `getReplica(s1_hfs)` reports PRIMARY_ACTIVE (1), is_copy == 0
         let get_s1 = mock::transact_static_as(
             [0; 20],
             rep_reg,
@@ -985,113 +832,23 @@ mod tests {
                 .as_slice(),
         )
         .unwrap();
-        assert_eq!(get_s1[0], 1); // explicit
+        assert_eq!(get_s1[0], 1);
         assert_eq!(get_s1[1], REPLICA_PRIMARY_ACTIVE);
-        assert_eq!(get_s1[2], 0); // not a copy
+        assert_eq!(get_s1[2], 0);
 
-        // --- SUBNET 2: Register Mirror Copy (`REPLICA_MIRROR_COPY = 2`) signed by SAME `ctrl_priv` ---
-        mock::set_chain_id(chain_s2);
-        let pre_mirror = build_replica_attestation_preimage(
-            REPLICA_MIRROR_COPY,
-            &lineage_id,
-            &chain_s1,
-            &s1_hfs,
-            &chain_s1,
-            &s1_hfs,
-            &chain_s2,
-            &s2_mirror_hfs,
-            0,
-        );
-        let sig_mirror = secp_sign_recoverable65(&ctrl_priv, &keccak256_host(&pre_mirror)).unwrap();
-
-        let build_reg_copy_cd = |flag: u64, eoa: [u8; 20], sig: &[u8]| -> Vec<u8> {
-            let mut cd = Vec::from(
-                &selector("registerCopy(address,bytes32,uint64,bytes32,bytes32,address,bytes32,address,uint64,address,address,bytes)")[..],
-            );
-            let push_addr = |a: &[u8; 20], dst: &mut Vec<u8>| {
-                let mut w = [0u8; 32];
-                w[12..32].copy_from_slice(a);
-                dst.extend_from_slice(&w);
-            };
-            let push_u64 = |v: u64, dst: &mut Vec<u8>| {
-                let mut w = [0u8; 32];
-                w[24..32].copy_from_slice(&v.to_be_bytes());
-                dst.extend_from_slice(&w);
-            };
-            push_addr(&s2_mirror_hfs, &mut cd);
-            cd.extend_from_slice(&type_id);
-            push_u64(flag, &mut cd);
-            cd.extend_from_slice(&lineage_id);
-            cd.extend_from_slice(&word_from_chain_uuid16(&chain_s1));
-            push_addr(&s1_hfs, &mut cd);
-            cd.extend_from_slice(&word_from_chain_uuid16(&chain_s1));
-            push_addr(&s1_hfs, &mut cd);
-            push_u64(0, &mut cd);
-            push_addr(&eoa, &mut cd);
-            push_addr(&[0u8; 20], &mut cd);
-            push_u64(12 * 32, &mut cd); // offset to dynamic sig
-            push_u64(sig.len() as u64, &mut cd);
-            cd.extend_from_slice(sig);
-            let pad = (32 - (sig.len() % 32)) % 32;
-            cd.resize(cd.len() + pad, 0);
-            cd
-        };
-
-        // Cannot register a copy with PRIMARY_ACTIVE flag (must be MIRROR_COPY or CLONE_COPY)!
-        assert_eq!(
-            mock::transact_as(
-                ctrl_eoa,
-                rep_reg,
-                &build_reg_copy_cd(REPLICA_PRIMARY_ACTIVE as u64, ctrl_eoa, &sig_mirror)
-            ),
-            Err(-32)
-        );
-        // Stranger cannot register mirror claiming `stranger_eoa` with `ctrl_priv`'s signature!
-        assert_eq!(
-            mock::transact_as(
-                stranger_eoa,
-                rep_reg,
-                &build_reg_copy_cd(REPLICA_MIRROR_COPY as u64, stranger_eoa, &sig_mirror)
-            ),
-            Err(-34)
-        );
-
-        // Legitimate controller registers `s2_mirror_hfs` as `REPLICA_MIRROR_COPY (2)`
-        mock::transact_as(
-            ctrl_eoa,
-            rep_reg,
-            &build_reg_copy_cd(REPLICA_MIRROR_COPY as u64, ctrl_eoa, &sig_mirror),
-        )
-        .unwrap();
-
-        let get_s2 = mock::transact_static_as(
-            [0; 20],
-            rep_reg,
-            CallEncoder::<64>::new(selector("getReplica(address)"))
-                .push_address(&s2_mirror_hfs)
-                .as_slice(),
-        )
-        .unwrap();
-        assert_eq!(get_s2[1], REPLICA_MIRROR_COPY);
-        assert_eq!(get_s2[2], 1); // is_copy == true!
-        assert_eq!(&get_s2[196..212], &chain_s1); // active_chain_uuid == Subnet 1
-
-        // --- MIGRATE ACTIVE SUBNET FROM SUBNET 1 -> SUBNET 2 ---
-        mock::set_chain_id(chain_s1);
+        // --- ONE-TIME CUTOVER / REDIRECT FROM SUBNET 1 -> SUBNET 2 (NO COPIES!) ---
         let mig_out_cd = CallEncoder::<160>::new(selector("migrateOut(address,bytes32,bytes32,address)"))
             .push_address(&s1_hfs)
             .push_bytes32(&type_id)
             .push_bytes32(&word_from_chain_uuid16(&chain_s2))
-            .push_address(&s2_mirror_hfs);
-        // Stranger cannot migrate out!
+            .push_address(&s2_hfs);
         assert_eq!(
             mock::transact_as(stranger_eoa, rep_reg, mig_out_cd.as_slice()),
             Err(-12)
         );
         let ep_ret = mock::transact_as(ctrl_eoa, rep_reg, mig_out_cd.as_slice()).unwrap();
-        assert_eq!(ep_ret[31], 1); // migration_epoch == 1
+        assert_eq!(ep_ret[31], 1);
 
-        // Subnet 1 instance is now `REPLICA_MIGRATED_OUT (3)` pointing to Subnet 2!
         let get_s1_after = mock::transact_static_as(
             [0; 20],
             rep_reg,
@@ -1102,9 +859,9 @@ mod tests {
         .unwrap();
         assert_eq!(get_s1_after[1], REPLICA_MIGRATED_OUT);
         assert_eq!(&get_s1_after[196..212], &chain_s2);
-        assert_eq!(&get_s1_after[212..232], &s2_mirror_hfs);
+        assert_eq!(&get_s1_after[212..232], &s2_hfs);
 
-        // Promote `s2_mirror_hfs` on Subnet 2 to `REPLICA_PRIMARY_ACTIVE (1)` at epoch 1!
+        // Activate fresh `s2_hfs` on Subnet 2 as sole `REPLICA_PRIMARY_ACTIVE (1)` at epoch 1
         mock::set_chain_id(chain_s2);
         let pre_prom = build_replica_attestation_preimage(
             REPLICA_PRIMARY_ACTIVE,
@@ -1114,7 +871,7 @@ mod tests {
             &chain_s1,
             &s1_hfs,
             &chain_s2,
-            &s2_mirror_hfs,
+            &s2_hfs,
             1,
         );
         let sig_prom = secp_sign_recoverable65(&ctrl_priv, &keccak256_host(&pre_prom)).unwrap();
@@ -1132,7 +889,7 @@ mod tests {
             w[24..32].copy_from_slice(&v.to_be_bytes());
             dst.extend_from_slice(&w);
         };
-        push_addr(&s2_mirror_hfs, &mut act_cd);
+        push_addr(&s2_hfs, &mut act_cd);
         act_cd.extend_from_slice(&type_id);
         act_cd.extend_from_slice(&lineage_id);
         act_cd.extend_from_slice(&word_from_chain_uuid16(&chain_s1));
@@ -1153,12 +910,12 @@ mod tests {
             [0; 20],
             rep_reg,
             CallEncoder::<64>::new(selector("getReplica(address)"))
-                .push_address(&s2_mirror_hfs)
+                .push_address(&s2_hfs)
                 .as_slice(),
         )
         .unwrap();
         assert_eq!(get_s2_after[1], REPLICA_PRIMARY_ACTIVE);
-        assert_eq!(get_s2_after[2], 0); // No longer a passive copy — now the sole active primary!
-        assert_eq!(get_s2_after[111], 1); // migration_epoch == 1
+        assert_eq!(get_s2_after[2], 0);
+        assert_eq!(get_s2_after[111], 1);
     }
 }

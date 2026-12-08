@@ -1,22 +1,19 @@
-//! Cross-Subnet HFS Replica, Copy/Mirror Flag & Single-Active-Subnet Migration Primitives (`hps_sdk::replica`).
+//! Single-Subnet HFS Anchoring & Cross-Subnet Redirect / Migration Primitives (`hps_sdk::replica`).
 //!
 //! Every HFS deployment lives on a specific subnet (`context::chain_id() -> [u8; 16]`), with no
-//! privileged "home subnet" — users may deploy to any subnet and copy, mirror, or migrate an HFS
-//! across subnets using the same controlling keypair, subject to two invariants:
-//!  1. **At Most One Active Subnet (`REPLICA_PRIMARY_ACTIVE = 1`):** Within any `lineage_id`, only
-//!     one deployment is active at a time; migrating to another subnet atomically flips the source
-//!     deployment to `REPLICA_MIGRATED_OUT (3)` at `migration_epoch + 1`.
-//!  2. **Explicit Copy Flags (`REPLICA_MIRROR_COPY = 2`, `REPLICA_CLONE_COPY = 4`):** Any secondary
-//!     copy carries an explicit on-chain copy flag and controller signature binding its provenance.
+//! privileged "home subnet" and **no cross-subnet copies or forks**:
+//!  1. **Strictly One Subnet Per HFS (`REPLICA_PRIMARY_ACTIVE = 1`):** Clients route reads and
+//!     transactions directly to the subnet where the HFS is anchored rather than maintaining copies.
+//!  2. **Retired / Redirect Tombstone (`REPLICA_MIGRATED_OUT = 3`):** When an HFS retires on one
+//!     subnet (or was a deprecated duplicate) in favor of `(active_chain_uuid, active_addr)`, its
+//!     tombstone record redirects clients to the active subnet.
 
 use crate::crypto::{keccak256_host, verify_secp256k1_eoa};
 use crate::{context, storage};
 
 pub const REPLICA_UNSET: u8 = 0;
 pub const REPLICA_PRIMARY_ACTIVE: u8 = 1;
-pub const REPLICA_MIRROR_COPY: u8 = 2;
 pub const REPLICA_MIGRATED_OUT: u8 = 3;
-pub const REPLICA_CLONE_COPY: u8 = 4;
 
 pub const ERR_HFS_NOT_ACTIVE_REPLICA: i32 = -120;
 
@@ -49,7 +46,7 @@ pub fn word_from_chain_uuid16(uuid16: &[u8; 16]) -> [u8; 32] {
     w
 }
 
-/// Build the canonical 175-byte preimage for cross-subnet Copy / Mirror / Migration controller
+/// Build the canonical 175-byte preimage for cross-subnet Redirect / Migration controller
 /// attestations (`SLX_HFS_REPLICA_ATTEST_V1:`).
 pub fn build_replica_attestation_preimage(
     replica_flag: u8,
@@ -109,12 +106,11 @@ pub fn verify_replica_attestation_sig(
     verify_secp256k1_eoa(controller_eoa, &digest, &sig65)
 }
 
-/// Compact 81-byte contract-local replica descriptor stored optionally inside an HFS subroutine:
-/// `[flag:1][epoch:8][lineage_id:32][active_chain_uuid:16][active_addr:20][is_copy:1][pad:3]`
+/// Compact 81-byte contract-local anchor/redirect descriptor stored optionally inside an HFS:
+/// `[flag:1][epoch:8][lineage_id:32][active_chain_uuid:16][active_addr:20][pad:4]`
 #[derive(Clone, Copy)]
 pub struct LocalReplicaState {
     pub flag: u8,
-    pub is_copy: bool,
     pub migration_epoch: u64,
     pub lineage_id: [u8; 32],
     pub active_chain_uuid: [u8; 16],
@@ -129,7 +125,6 @@ impl LocalReplicaState {
         let me = context::self_address();
         Self {
             flag: REPLICA_PRIMARY_ACTIVE,
-            is_copy: false,
             migration_epoch: 0,
             lineage_id: compute_genesis_lineage_id(&cid, &me),
             active_chain_uuid: cid,
@@ -144,7 +139,6 @@ impl LocalReplicaState {
         b[9..41].copy_from_slice(&self.lineage_id);
         b[41..57].copy_from_slice(&self.active_chain_uuid);
         b[57..77].copy_from_slice(&self.active_addr);
-        b[77] = u8::from(self.is_copy);
         b
     }
 
@@ -166,7 +160,6 @@ impl LocalReplicaState {
             lineage_id: lid,
             active_chain_uuid: ac,
             active_addr: aa,
-            is_copy: raw[77] == 1 || raw[0] == REPLICA_MIRROR_COPY || raw[0] == REPLICA_CLONE_COPY,
         })
     }
 }
@@ -186,11 +179,10 @@ pub fn save_local_replica_state(st: &LocalReplicaState) {
 }
 
 /// Guard for state-mutating HFS entrypoints: reverts with `ERR_HFS_NOT_ACTIVE_REPLICA (-120)` when
-/// this deployment is flagged as a `MIRROR_COPY (2)` or `MIGRATED_OUT (3)` tombstone.
-/// (`PRIMARY_ACTIVE (1)` and independent `CLONE_COPY (4)` allow mutations.)
+/// this deployment has been retired/migrated out (`flag != REPLICA_PRIMARY_ACTIVE`).
 pub fn require_writable_replica() -> Result<(), i32> {
     let st = load_local_replica_state();
-    if st.flag == REPLICA_MIRROR_COPY || st.flag == REPLICA_MIGRATED_OUT {
+    if st.flag != REPLICA_PRIMARY_ACTIVE {
         return Err(ERR_HFS_NOT_ACTIVE_REPLICA);
     }
     Ok(())
