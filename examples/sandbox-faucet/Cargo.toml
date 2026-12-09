@@ -1,0 +1,13 @@
+[package]
+name = "sandbox-faucet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keyless On-Chain Institutional Registry Sealer & Demo PUSD / [SIM-BOT] Asset Faucet HFS"
+
+[[bin]]
+name = "sandbox_faucet"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }
