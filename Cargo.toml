@@ -51,6 +51,7 @@ members = [
     "examples/diligence-vault",
     "examples/hfs-replica",
     "examples/sandbox-faucet",
+    "examples/swarm-mesh",
 ]
 
 [workspace.package]

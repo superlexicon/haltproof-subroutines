@@ -1,0 +1,13 @@
+[package]
+name = "swarm-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Autonomous Swarm Area Search, Cryptographic Unit Identity & Multi-Angle Quorum Classification HFS"
+
+[[bin]]
+name = "swarm_mesh"
+path = "src/main.rs"
+
+[dependencies]
+hps-sdk = { path = "../../crates/hps-sdk" }
