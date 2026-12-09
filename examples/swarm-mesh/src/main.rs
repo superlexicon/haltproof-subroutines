@@ -1,29 +1,26 @@
-//! # SwarmMesh v2.0 (`swarm_mesh.wasm`)
+//! # SwarmMesh v2.1 (`swarm_mesh.wasm`)
 //!
-//! Configurable 1–12 Drone Subnet Coordination, Formation Ingress, Error-Radius Area Search,
-//! & Event-Driven Barrier Synchronization Halt-Free Subroutine.
+//! Configurable 1–12 Drone Subnet Coordination, Formation Ingress, Multi-Drone Split Error-Radius
+//! Search, Event-Driven Barrier Synchronization & Post-Action Recon BDA Halt-Free Subroutine.
 //!
-//! Implements the complete 6-part swarm coordination specification:
-//! 1. **Validator vs. Non-Validator Split:** Every drone (`1..=12`) is either a BFT subnet
-//!    Validator (`is_validator = 1`) or an authenticated Non-Validator client (`is_validator = 0`).
-//! 2. **Strict Non-Validator Classes:** `Repeater`, `Decoy`, and single-use `Expendable` pods
-//!    are strictly enforced on-chain as Non-Validators (`is_validator = 0`).
-//! 3. **Configurable Validator Roles:** Validator drones are individually configurable as
-//!    `RECON_ONLY (1)`, `ENGAGE_ONLY (2)`, or `RECON_AND_ENGAGE (3)`.
-//! 4. **Pre-Launch Briefing & Geometry:** Configurable `1..=12` drone roster, Area of Operations
-//!    (AO) boundary `[x_min, y_min, x_max, y_max]`, moving formation (`V-Wedge`, `Line`,
-//!    `Diamond`, `Echelon`), separation spacing, and `1..=4` pre-launch intel targets with
-//!    type, last-known `(x, y)`, position error radius `R`, and per-target recon/engage quotas.
-//! 5. **Formation Ingress & Synchronized Event Trigger:** Drones fly in formation to the nearest
-//!    assigned target's last-known coordinates. Once identified, drones confirm `READY` in the
-//!    HFS and hold until **all LIVE/connected** subnet drones complete acquisition/search,
-//!    at which point the HFS emits `SwarmCommandIssued` so listening drones execute in unison.
-//! 6. **Error-Radius Search Pattern & Missing-Target Tolerance:** When `error_radius` exceeds
-//!    immediate center detection (or a target shifted/vacated), recon drones enter a 16-sector
-//!    polar/expanding-ring search pattern across the error disk, updating `% area searched`
-//!    on-chain each step. Even if a target is absent after `100%` of its error area is searched,
-//!    those drones mark search-complete and the HFS still issues `SwarmCommandIssued` for all
-//!    acquired targets once all live drones are ready.
+//! Core Mechanics:
+//! 1. **Validator vs. Non-Validator Split:** Every drone (`1..=12`) is either a BFT Validator
+//!    (`is_validator = 1`, configurable to `RECON_ONLY`, `ACTION_ONLY`, or `RECON_AND_ACTION`)
+//!    or an enforced Non-Validator (`Repeater`, `Decoy`, `Expendable Pod` -> `is_validator = 0`).
+//! 2. **8 Priority Target Classes (`1..=8`):** SAM Radar Array, Mobile C2 Post, TEL Launcher,
+//!    EW Jammer Rig, Fuel & Supply Depot, Armored Column, Hardened Bunker, Forward Airpad.
+//! 3. **True Multi-Drone Split Area Search:** When `K >= 2` Recon drones are assigned to the same
+//!    target error radius, each drone is assigned a `recon_rank (0..K-1)` starting at maximally
+//!    separated angles around the error circle (`(recon_rank * 12) / K` — e.g. `0°` East vs. `180°`
+//!    West for 2 drones!) with an in-tick `inflight_claimed_mask` so teammates never clump, while
+//!    non-recon Action/Pod units hold in standoff loiter outside the perimeter.
+//! 4. **Synchronized HFS Event Log (`SwarmCommandIssued`):** Drones hold once ready until all
+//!    LIVE/connected assigned drones either acquire their target or finish `100%` of their error
+//!    area search, at which point `SwarmCommandIssued` fires for simultaneous execution.
+//! 5. **Post-Action Recon Battle Damage Assessment (`PHASE_BDA_SWEEP`):** After synchronized
+//!    execution (where single-use pods are expended), surviving Recon-capable drones fly BDA
+//!    overflight passes across all engaged targets (including teammates' targets), recording
+//!    on-chain `bda_grade`, `damage_pct`, `confidence_pct`, and `assessor_drone`!
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 #![cfg_attr(target_arch = "wasm32", no_main)]
@@ -38,21 +35,23 @@ pub const MAX_DRONES: usize = 12;
 pub const MAX_TARGETS: usize = 4;
 pub const COORD_MAX: u8 = 100;
 pub const SENSOR_RADIUS: u8 = 6;
+pub const NUM_TARGET_TYPES: u8 = 8;
 
-// Mission phases
+// Mission lifecycle phases
 pub const PHASE_NONE: u8 = 0;
 pub const PHASE_INGRESS_AND_SEARCH: u8 = 1;
 pub const PHASE_COMMAND_ISSUED: u8 = 2;
-pub const PHASE_EXECUTION_COMPLETE: u8 = 3;
-pub const PHASE_QUORUM_LOST: u8 = 4;
+pub const PHASE_BDA_SWEEP: u8 = 3;
+pub const PHASE_MISSION_COMPLETE: u8 = 4;
+pub const PHASE_QUORUM_LOST: u8 = 5;
 
 // Drone structural classes (1..=4)
 pub const CLASS_VALIDATOR: u8 = 1; // BFT Validator (is_validator = 1)
 pub const CLASS_REPEATER: u8 = 2;  // Always Non-Validator (is_validator = 0)
 pub const CLASS_DECOY: u8 = 3;     // Always Non-Validator (is_validator = 0)
-pub const CLASS_EXPENDABLE: u8 = 4;// Single-use striker pod — Always Non-Validator (is_validator = 0)
+pub const CLASS_EXPENDABLE: u8 = 4;// Single-use pod — Always Non-Validator (is_validator = 0)
 
-// Validator capability modes (also used to query recon/engage eligibility)
+// Validator capability modes
 pub const CAP_NONE: u8 = 0;
 pub const CAP_RECON_ONLY: u8 = 1;
 pub const CAP_ENGAGE_ONLY: u8 = 2;
@@ -68,30 +67,42 @@ pub const FORM_ECHELON: u8 = 3;
 pub const DRONE_UNUSED: u8 = 0;
 pub const DRONE_TRANSIT_FORMATION: u8 = 1;
 pub const DRONE_SEARCHING_RADIUS: u8 = 2;
-pub const DRONE_READY_TARGET_LOCKED: u8 = 3;
-pub const DRONE_READY_AREA_EXHAUSTED: u8 = 4;
-pub const DRONE_COMMENCED_ACTION: u8 = 5;
-pub const DRONE_EXPENDED_DONE: u8 = 6;
-pub const DRONE_DISCONNECTED: u8 = 7;
+pub const DRONE_STANDOFF_LOITER: u8 = 3;
+pub const DRONE_READY_TARGET_LOCKED: u8 = 4;
+pub const DRONE_READY_AREA_EXHAUSTED: u8 = 5;
+pub const DRONE_COMMENCED_ACTION: u8 = 6;
+pub const DRONE_EXPENDED_DONE: u8 = 7;
+pub const DRONE_BDA_OVERFLIGHT: u8 = 8;
+pub const DRONE_BDA_COMPLETE: u8 = 9;
+pub const DRONE_DISCONNECTED: u8 = 10;
 
-// Per-target intelligence & search states
+// Per-target states
 pub const TGT_UNUSED: u8 = 0;
 pub const TGT_INTEL_PENDING: u8 = 1;
 pub const TGT_SEARCHING_AREA: u8 = 2;
 pub const TGT_IDENTIFIED_LOCKED: u8 = 3;
 pub const TGT_NOT_FOUND_EXHAUSTED: u8 = 4;
-pub const TGT_ENGAGED_COMPLETE: u8 = 5;
+pub const TGT_ENGAGED_AWAITING_BDA: u8 = 5;
+pub const TGT_BDA_ASSESSED: u8 = 6;
 
-// Pre-launch target motion/presence behavior modes
+// Battle Damage Assessment (BDA) classification grades
+pub const BDA_PENDING: u8 = 0;
+pub const BDA_LIGHT_DAMAGE: u8 = 1;
+pub const BDA_CRITICAL_DAMAGE: u8 = 2;
+pub const BDA_DESTROYED: u8 = 3;
+pub const BDA_TARGET_ABSENT: u8 = 4;
+pub const BDA_UNVERIFIED_NO_RECON: u8 = 5;
+
+// Pre-launch target motion/presence behavior hints
 pub const HINT_AUTO_REALISTIC: u8 = 0;
 pub const HINT_STATIONARY_CENTER: u8 = 1;
 pub const HINT_SHIFTED_IN_RADIUS: u8 = 2;
 pub const HINT_VACATED_ABSENT: u8 = 3;
 
-const KEY_META: &[u8] = b"swm2:meta";
-const KEY_GLOBAL: &[u8] = b"swm2:global";
+const KEY_META: &[u8] = b"swm21:meta";
+const KEY_GLOBAL: &[u8] = b"swm21:global";
 
-// On-chain HFS event topics monitored by listening swarm nodes
+// On-chain HFS events
 pub const EV_SWARM_LAUNCHED: [u8; 32] =
     event_topic("SwarmLaunched(address,uint64,uint64,uint64)");
 pub const EV_SEARCH_PROGRESS: [u8; 32] =
@@ -102,41 +113,52 @@ pub const EV_SWARM_COMMAND_ISSUED: [u8; 32] =
     event_topic("SwarmCommandIssued(address,uint64,uint64,uint64,uint64)");
 pub const EV_SWARM_ACTION_EXECUTED: [u8; 32] =
     event_topic("SwarmActionExecuted(address,uint64,uint64,uint64)");
+pub const EV_TARGET_BDA_ASSESSED: [u8; 32] =
+    event_topic("TargetBdaAssessed(address,uint64,uint64,uint64,uint64,uint64)");
 
 const SEL_ID_OWNER: [u8; 4] = selector("owner()");
 const SEL_ID_IS_DEVICE: [u8; 4] = selector("isOwnerDevice(address)");
 const SEL_ID_IS_AUTH: [u8; 4] = selector("isAuthorized(address)");
 
 // 16 polar sub-sector unit offsets (scaled by 100) covering a target's circular error disk:
-// Sectors 0..3 = inner ring (~38% radius, 4 quadrants);
-// Sectors 4..15 = outer ring (~82% radius, 12 clock bearings every 30 degrees).
+// Sectors 0..11 = 12 outer ring clock bearings (every 30 deg starting at 0 deg East, counter-clockwise);
+// Sectors 12..15 = 4 inner ring quadrants (~36% radius: NE, NW, SW, SE).
+// Putting the 12 outer bearings at indices 0..11 lets `K` recon drones partition `[0..12)` into
+// exact `12 / K` angular arcs (`0 deg` vs `180 deg` when K=2; `0, 120, 240 deg` when K=3)!
 const SECTOR_OFFSETS_16: [(i16, i16); 16] = [
-    (27, -27),
-    (-27, -27),
-    (-27, 27),
-    (27, 27),
-    (82, 0),
-    (71, -41),
-    (41, -71),
-    (0, -82),
-    (-41, -71),
-    (-71, -41),
-    (-82, 0),
-    (-71, 41),
-    (-41, 71),
-    (0, 82),
-    (41, 71),
-    (71, 41),
+    (82, 0),    // 0:   0 deg (E)
+    (71, -41),  // 1:  30 deg (ENE)
+    (41, -71),  // 2:  60 deg (NNE)
+    (0, -82),   // 3:  90 deg (N)
+    (-41, -71), // 4: 120 deg (NNW)
+    (-71, -41), // 5: 150 deg (WNW)
+    (-82, 0),   // 6: 180 deg (W)
+    (-71, 41),  // 7: 210 deg (WSW)
+    (-41, 71),  // 8: 240 deg (SSW)
+    (0, 82),    // 9: 270 deg (S)
+    (41, 71),   // 10: 300 deg (SSE)
+    (71, 41),   // 11: 330 deg (ESE)
+    (28, -28),  // 12: Inner NE
+    (-28, -28), // 13: Inner NW
+    (-28, 28),  // 14: Inner SW
+    (28, 28),   // 15: Inner SE
 ];
+
+// Target structural hardness by type (1..=8) used for realistic BDA damage calculation:
+// 1: SAM Radar (45), 2: Mobile C2 (50), 3: TEL Launcher (52), 4: EW Jammer (42),
+// 5: Fuel Depot (38), 6: Armored Column (68), 7: Hardened Bunker (82), 8: Forward Airpad (58)
+const TARGET_HARDNESS: [u8; 9] = [50, 45, 50, 52, 42, 38, 68, 82, 58];
 
 #[derive(Clone, Copy)]
 pub struct DroneRecord {
     pub class_code: u8,
-    pub is_validator: u8, // strictly 1 for CLASS_VALIDATOR, strictly 0 for Repeater/Decoy/Expendable
+    pub is_validator: u8,
     pub capability: u8,
     pub status: u8,
-    pub assigned_target: u8, // 0..3, or 0xFF for AO mesh repeater
+    pub assigned_target: u8,
     pub slot_in_group: u8,
+    pub recon_rank: u8,      // 0..K-1 among recon drones on `assigned_target`
+    pub recon_team_size: u8, // K total recon drones on `assigned_target`
     pub x: u8,
     pub y: u8,
     pub prev_x: u8,
@@ -145,7 +167,7 @@ pub struct DroneRecord {
     pub goal_y: u8,
     pub battery: u8,
     pub search_pct: u8,
-    pub connected: u8, // 1 = live on subnet, 0 = link lost / destroyed
+    pub connected: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -159,9 +181,15 @@ pub struct TargetRecord {
     pub engage_quota: u8,
     pub searched_pct: u8,
     pub sector_mask: u16,
-    pub actual_present: u8, // private truth: 1 if inside AO/error disk, 0 if target vacated area
-    pub actual_x: u8,       // private truth (masked in getMissionView until TGT_IDENTIFIED_LOCKED)
+    pub actual_present: u8,
+    pub actual_x: u8,
     pub actual_y: u8,
+    pub hits_applied: u8,
+    pub pending_damage_pct: u8, // hidden physical impact until Recon BDA overflight scans it!
+    pub bda_grade: u8,
+    pub bda_damage_pct: u8,
+    pub bda_confidence_pct: u8,
+    pub bda_assessor_drone: u8, // 0..11, or 0xFF if unverified
 }
 
 #[derive(Clone, Copy)]
@@ -184,10 +212,10 @@ pub struct SwarmMission {
 
 // Storage layout size:
 // Header: 20 bytes
-// Drones: 12 * 15 = 180 bytes
-// Targets: 4 * 14 = 56 bytes
-// Total = 256 bytes
-const STORAGE_BYTES: usize = 256;
+// Drones: 12 * 17 = 204 bytes
+// Targets: 4 * 19 = 76 bytes
+// Total = 300 bytes
+const STORAGE_BYTES: usize = 300;
 
 impl SwarmMission {
     pub fn empty() -> Self {
@@ -198,6 +226,8 @@ impl SwarmMission {
             status: DRONE_UNUSED,
             assigned_target: 0xFF,
             slot_in_group: 0,
+            recon_rank: 0,
+            recon_team_size: 1,
             x: 0,
             y: 0,
             prev_x: 0,
@@ -221,16 +251,22 @@ impl SwarmMission {
             actual_present: 0,
             actual_x: 50,
             actual_y: 50,
+            hits_applied: 0,
+            pending_damage_pct: 0,
+            bda_grade: BDA_PENDING,
+            bda_damage_pct: 0,
+            bda_confidence_pct: 0,
+            bda_assessor_drone: 0xFF,
         };
         Self {
             phase: PHASE_NONE,
             step_num: 0,
-            ao_x_min: 5,
-            ao_y_min: 5,
-            ao_x_max: 95,
-            ao_y_max: 95,
+            ao_x_min: 6,
+            ao_y_min: 6,
+            ao_x_max: 94,
+            ao_y_max: 94,
             formation: FORM_V_WEDGE,
-            separation: 5,
+            separation: 6,
             drone_count: 0,
             target_count: 0,
             mission_id: 0,
@@ -265,16 +301,18 @@ impl SwarmMission {
             b[pos + 3] = d.status;
             b[pos + 4] = d.assigned_target;
             b[pos + 5] = d.slot_in_group;
-            b[pos + 6] = d.x;
-            b[pos + 7] = d.y;
-            b[pos + 8] = d.prev_x;
-            b[pos + 9] = d.prev_y;
-            b[pos + 10] = d.goal_x;
-            b[pos + 11] = d.goal_y;
-            b[pos + 12] = d.battery;
-            b[pos + 13] = d.search_pct;
-            b[pos + 14] = d.connected;
-            pos += 15;
+            b[pos + 6] = d.recon_rank;
+            b[pos + 7] = d.recon_team_size;
+            b[pos + 8] = d.x;
+            b[pos + 9] = d.y;
+            b[pos + 10] = d.prev_x;
+            b[pos + 11] = d.prev_y;
+            b[pos + 12] = d.goal_x;
+            b[pos + 13] = d.goal_y;
+            b[pos + 14] = d.battery;
+            b[pos + 15] = d.search_pct;
+            b[pos + 16] = d.connected;
+            pos += 17;
             i += 1;
         }
 
@@ -293,8 +331,13 @@ impl SwarmMission {
             b[pos + 10] = tg.actual_present;
             b[pos + 11] = tg.actual_x;
             b[pos + 12] = tg.actual_y;
-            b[pos + 13] = 0;
-            pos += 14;
+            b[pos + 13] = tg.hits_applied;
+            b[pos + 14] = tg.pending_damage_pct;
+            b[pos + 15] = tg.bda_grade;
+            b[pos + 16] = tg.bda_damage_pct;
+            b[pos + 17] = tg.bda_confidence_pct;
+            b[pos + 18] = tg.bda_assessor_drone;
+            pos += 19;
             t += 1;
         }
         b
@@ -328,17 +371,19 @@ impl SwarmMission {
                 status: b[pos + 3],
                 assigned_target: b[pos + 4],
                 slot_in_group: b[pos + 5],
-                x: b[pos + 6],
-                y: b[pos + 7],
-                prev_x: b[pos + 8],
-                prev_y: b[pos + 9],
-                goal_x: b[pos + 10],
-                goal_y: b[pos + 11],
-                battery: b[pos + 12],
-                search_pct: b[pos + 13],
-                connected: b[pos + 14],
+                recon_rank: b[pos + 6],
+                recon_team_size: b[pos + 7].max(1),
+                x: b[pos + 8],
+                y: b[pos + 9],
+                prev_x: b[pos + 10],
+                prev_y: b[pos + 11],
+                goal_x: b[pos + 12],
+                goal_y: b[pos + 13],
+                battery: b[pos + 14],
+                search_pct: b[pos + 15],
+                connected: b[pos + 16],
             };
-            pos += 15;
+            pos += 17;
             i += 1;
         }
 
@@ -357,8 +402,14 @@ impl SwarmMission {
                 actual_present: b[pos + 10],
                 actual_x: b[pos + 11],
                 actual_y: b[pos + 12],
+                hits_applied: b[pos + 13],
+                pending_damage_pct: b[pos + 14],
+                bda_grade: b[pos + 15],
+                bda_damage_pct: b[pos + 16],
+                bda_confidence_pct: b[pos + 17],
+                bda_assessor_drone: b[pos + 18],
             };
-            pos += 14;
+            pos += 19;
             t += 1;
         }
         Some(m)
@@ -396,7 +447,6 @@ impl SwarmMission {
         (tot, live)
     }
 
-    /// Returns `(assigned_live_count, assigned_ready_count)` across all target-assigned live drones.
     pub fn barrier_progress(&self) -> (u8, u8) {
         let mut live = 0u8;
         let mut ready = 0u8;
@@ -413,6 +463,8 @@ impl SwarmMission {
                     || d.status == DRONE_READY_AREA_EXHAUSTED
                     || d.status == DRONE_COMMENCED_ACTION
                     || d.status == DRONE_EXPENDED_DONE
+                    || d.status == DRONE_BDA_OVERFLIGHT
+                    || d.status == DRONE_BDA_COMPLETE
                 {
                     ready += 1;
                 }
@@ -427,11 +479,13 @@ impl SwarmMission {
         let mut miss = 0u8;
         let mut t = 0usize;
         while t < (self.target_count as usize) {
-            if self.targets[t].state == TGT_IDENTIFIED_LOCKED
-                || self.targets[t].state == TGT_ENGAGED_COMPLETE
+            let st = self.targets[t].state;
+            if st == TGT_IDENTIFIED_LOCKED
+                || st == TGT_ENGAGED_AWAITING_BDA
+                || st == TGT_BDA_ASSESSED
             {
                 acq |= 1 << t;
-            } else if self.targets[t].state == TGT_NOT_FOUND_EXHAUSTED {
+            } else if st == TGT_NOT_FOUND_EXHAUSTED {
                 miss |= 1 << t;
             }
             t += 1;
@@ -458,7 +512,6 @@ fn dist_sq(x1: u8, y1: u8, x2: u8, y2: u8) -> u32 {
     ((dx * dx) + (dy * dy)) as u32
 }
 
-/// Integer square-root via bounded Newton/binary search (`0..=10_000`).
 fn isqrt_u32(n: u32) -> u32 {
     if n == 0 {
         return 0;
@@ -481,17 +534,25 @@ fn isqrt_u32(n: u32) -> u32 {
 }
 
 #[inline]
-fn drone_can_recon(d: &DroneRecord) -> bool {
+pub fn drone_can_recon(d: &DroneRecord) -> bool {
     if d.class_code == CLASS_VALIDATOR {
         d.capability == CAP_RECON_ONLY || d.capability == CAP_RECON_AND_ENGAGE
     } else {
-        // Decoy can assist visual proximity sweep; Repeater & Expendable Pod do not carry primary recon optics
         d.class_code == CLASS_DECOY
     }
 }
 
 #[inline]
-fn drone_can_engage(d: &DroneRecord) -> bool {
+pub fn drone_can_bda_recon(d: &DroneRecord) -> bool {
+    // Surviving intact drones with optical/SAR recon capability (never expended pods or repeaters)
+    d.connected == 1
+        && d.status != DRONE_DISCONNECTED
+        && d.status != DRONE_EXPENDED_DONE
+        && drone_can_recon(d)
+}
+
+#[inline]
+pub fn drone_can_engage(d: &DroneRecord) -> bool {
     if d.class_code == CLASS_VALIDATOR {
         d.capability == CAP_ENGAGE_ONLY || d.capability == CAP_RECON_AND_ENGAGE
     } else {
@@ -499,7 +560,6 @@ fn drone_can_engage(d: &DroneRecord) -> bool {
     }
 }
 
-/// Computes formation offset `(dx, dy)` for `slot_in_group` given `formation` and `separation`.
 fn formation_offset(formation: u8, slot: u8, sep: u8) -> (i32, i32) {
     let s = (sep.max(2).min(15)) as i32;
     let idx = slot as i32;
@@ -517,14 +577,10 @@ fn formation_offset(formation: u8, slot: u8, sep: u8) -> (i32, i32) {
             _ => (0, -s),
         },
         FORM_ECHELON => (rank * s, rank * s),
-        _ => {
-            // FORM_V_WEDGE (default)
-            (side * rank * s, rank * s)
-        }
+        _ => (side * rank * s, rank * s),
     }
 }
 
-/// Move `(x, y)` toward `(gx, gy)` by up to `speed` Euclidean units, clamped inside AO bounds.
 fn move_toward_ao(
     x: u8,
     y: u8,
@@ -549,14 +605,13 @@ fn move_toward_ao(
     let dist = isqrt_u32(d2).max(1) as i32;
     let step_x = (dx * (speed as i32)) / dist;
     let step_y = (dy * (speed as i32)) / dist;
-    let nx = clamp_u8((x as i32) + step_x, ao_xmin, ao_xmax);
-    let ny = clamp_u8((y as i32) + step_y, ao_ymin, ao_ymax);
-    (nx, ny)
+    (
+        clamp_u8((x as i32) + step_x, ao_xmin, ao_xmax),
+        clamp_u8((y as i32) + step_y, ao_ymin, ao_ymax),
+    )
 }
 
-/// Compute coordinates of polar search sub-sector `sec_idx (0..16)` inside target `t`'s error disk,
-/// clamped cleanly to the configured Area of Operations (AO).
-fn target_sector_point(m: &SwarmMission, t_idx: usize, sec_idx: usize) -> (u8, u8) {
+pub fn target_sector_point(m: &SwarmMission, t_idx: usize, sec_idx: usize) -> (u8, u8) {
     let tg = &m.targets[t_idx];
     let (ox, oy) = SECTOR_OFFSETS_16[sec_idx % 16];
     let r = tg.error_radius as i32;
@@ -568,8 +623,58 @@ fn target_sector_point(m: &SwarmMission, t_idx: usize, sec_idx: usize) -> (u8, u
     )
 }
 
-/// Parse `configBlob`, enforce Validator/Non-Validator invariants, seed targets within error radii,
-/// and assign drones to nearest priority targets according to per-target recon & engage quotas!
+/// Choose next search sector for Recon drone with `recon_rank` out of `recon_team_size` on `t_idx`,
+/// guaranteeing 2+ recon drones split into opposite hemispheres (`0 deg` East vs `180 deg` West)
+/// and never pick a sector already claimed in-flight by a teammate!
+fn pick_split_search_sector(
+    mask_swept: u16,
+    inflight_claimed: u16,
+    recon_rank: u8,
+    recon_team_size: u8,
+) -> usize {
+    let k = (recon_team_size.max(1)) as usize;
+    let r = (recon_rank as usize) % k;
+
+    // Partition the 12 outer ring bearings (`0..12`) evenly across `K` recon drones:
+    // e.g. K=2 -> rank 0 starts at outer 0 (0 deg East), rank 1 starts at outer 6 (180 deg West)!
+    //      K=3 -> rank 0 at 0 (0 deg), rank 1 at 4 (120 deg), rank 2 at 8 (240 deg)!
+    let outer_start = (r * 12) / k;
+    let inner_start = 12 + (r * 4) / k;
+
+    // Pass 1: Prefer unswept & unclaimed sectors in this drone's own angular partition (`0..12`)
+    let mut step = 0usize;
+    while step < 12 {
+        let sec = (outer_start + step) % 12;
+        let bit = 1u16 << sec;
+        if (mask_swept & bit) == 0 && (inflight_claimed & bit) == 0 {
+            return sec;
+        }
+        step += 1;
+    }
+
+    // Pass 2: Unswept & unclaimed inner-quadrant sectors (`12..16`) partitioned by rank
+    let mut istep = 0usize;
+    while istep < 4 {
+        let sec = 12 + ((inner_start - 12 + istep) % 4);
+        let bit = 1u16 << sec;
+        if (mask_swept & bit) == 0 && (inflight_claimed & bit) == 0 {
+            return sec;
+        }
+        istep += 1;
+    }
+
+    // Pass 3: Fallback to any remaining unswept sector (when only 1 final sector remains)
+    let mut any = 0usize;
+    while any < 16 {
+        let sec = (outer_start + any) % 16;
+        if (mask_swept & (1u16 << sec)) == 0 {
+            return sec;
+        }
+        any += 1;
+    }
+    99
+}
+
 pub fn configure_and_launch_mission(
     m: &mut SwarmMission,
     cfg: &[u8],
@@ -594,7 +699,6 @@ pub fn configure_and_launch_mission(
     if target_cnt == 0 || (target_cnt as usize) > MAX_TARGETS {
         return Err(-21);
     }
-
     let needed_len = 16 + (drone_cnt as usize) * 2 + (target_cnt as usize) * 7;
     if cfg.len() < needed_len {
         return Err(-3);
@@ -613,16 +717,15 @@ pub fn configure_and_launch_mission(
     m.target_count = target_cnt;
     m.mission_id = next_mission_id;
 
-    // Launch staging base along bottom-center of AO boundary
     let base_x = ((ao_xmin as u16 + ao_xmax as u16) / 2) as u8;
     let base_y = ao_ymax.saturating_sub(2).max(ao_ymin);
 
-    // 1. Parse targets (`target_cnt * 7` bytes)
+    // 1. Parse 1..4 targets (`target_type` 1..=8)
     let t_off_base = 16 + (drone_cnt as usize) * 2;
     let mut t = 0usize;
     while t < (target_cnt as usize) {
         let off = t_off_base + t * 7;
-        let t_type = cfg[off].max(1).min(4);
+        let t_type = cfg[off].max(1).min(NUM_TARGET_TYPES);
         let lk_x = clamp_u8(cfg[off + 1] as i32, ao_xmin + 2, ao_xmax - 2);
         let lk_y = clamp_u8(cfg[off + 2] as i32, ao_ymin + 2, ao_ymax - 2);
         let err_r = cfg[off + 3].min(28);
@@ -652,8 +755,8 @@ pub fn configure_and_launch_mission(
             act_x = lk_x;
             act_y = lk_y;
         } else if eff_behavior == HINT_SHIFTED_IN_RADIUS {
-            // Place target inside outer ring of error radius so drones must enter search pattern!
-            let sec = 4 + ((e_byte as usize) % 12);
+            // Place shifted target at one of the 12 outer ring bearings (`0..11`)
+            let sec = (e_byte as usize) % 12;
             let (ox, oy) = SECTOR_OFFSETS_16[sec];
             let r = err_r as i32;
             act_x = clamp_u8((lk_x as i32) + (ox as i32 * r) / 100, ao_xmin + 1, ao_xmax - 1);
@@ -677,28 +780,24 @@ pub fn configure_and_launch_mission(
             actual_present: act_present,
             actual_x: act_x,
             actual_y: act_y,
+            hits_applied: 0,
+            pending_damage_pct: 0,
+            bda_grade: if act_present == 0 { BDA_TARGET_ABSENT } else { BDA_PENDING },
+            bda_damage_pct: 0,
+            bda_confidence_pct: 0,
+            bda_assessor_drone: 0xFF,
         };
         t += 1;
     }
 
-    // Sort target indices by proximity to launch base so swarm prioritizes nearest HVT locations!
+    // Order targets nearest-first from launch base
     let mut ordered_targets = [0usize, 1, 2, 3];
     let mut a = 0usize;
     while a < (target_cnt as usize) {
         let mut b = a + 1;
         while b < (target_cnt as usize) {
-            let da = dist_sq(
-                base_x,
-                base_y,
-                m.targets[ordered_targets[a]].lk_x,
-                m.targets[ordered_targets[a]].lk_y,
-            );
-            let db = dist_sq(
-                base_x,
-                base_y,
-                m.targets[ordered_targets[b]].lk_x,
-                m.targets[ordered_targets[b]].lk_y,
-            );
+            let da = dist_sq(base_x, base_y, m.targets[ordered_targets[a]].lk_x, m.targets[ordered_targets[a]].lk_y);
+            let db = dist_sq(base_x, base_y, m.targets[ordered_targets[b]].lk_x, m.targets[ordered_targets[b]].lk_y);
             if db < da {
                 let tmp = ordered_targets[a];
                 ordered_targets[a] = ordered_targets[b];
@@ -712,6 +811,7 @@ pub fn configure_and_launch_mission(
     let mut rem_recon = [0u8; MAX_TARGETS];
     let mut rem_engage = [0u8; MAX_TARGETS];
     let mut group_counts = [0u8; MAX_TARGETS];
+    let mut recon_counts = [0u8; MAX_TARGETS];
     t = 0;
     while t < (target_cnt as usize) {
         rem_recon[t] = m.targets[t].recon_quota;
@@ -719,7 +819,7 @@ pub fn configure_and_launch_mission(
         t += 1;
     }
 
-    // 2. Parse drones (`drone_cnt * 2` bytes) and ENFORCE Validator vs. Non-Validator rules!
+    // 2. Parse 1..12 drones & enforce Validator / Non-Validator rules
     let mut repeater_idx = 0u8;
     let mut i = 0usize;
     while i < (drone_cnt as usize) {
@@ -730,11 +830,7 @@ pub fn configure_and_launch_mission(
             CLASS_VALIDATOR | CLASS_REPEATER | CLASS_DECOY | CLASS_EXPENDABLE => raw_class,
             _ => CLASS_VALIDATOR,
         };
-
-        // INVARIANT #1 & #2: Repeaters, Decoys, and Expendable pods are ALWAYS Non-Validators (`0`)!
         let is_validator = if class_code == CLASS_VALIDATOR { 1u8 } else { 0u8 };
-
-        // INVARIANT #3: Validators configure Recon-Only (1), Engage-Only (2), or Recon+Engage (3)
         let capability = if class_code == CLASS_VALIDATOR {
             match raw_cap {
                 CAP_RECON_ONLY | CAP_ENGAGE_ONLY | CAP_RECON_AND_ENGAGE => raw_cap,
@@ -751,6 +847,8 @@ pub fn configure_and_launch_mission(
             status: DRONE_TRANSIT_FORMATION,
             assigned_target: 0xFF,
             slot_in_group: 0,
+            recon_rank: 0,
+            recon_team_size: 1,
             x: base_x,
             y: base_y,
             prev_x: base_x,
@@ -763,7 +861,6 @@ pub fn configure_and_launch_mission(
         };
 
         if class_code == CLASS_REPEATER {
-            // Position Repeater as a dedicated RF mesh bridge between launch base & AO centroid
             let rx = clamp_u8(
                 (base_x as i32) + ((repeater_idx as i32 % 2) * 2 - 1) * (separation as i32 * 2),
                 ao_xmin + 3,
@@ -774,21 +871,38 @@ pub fn configure_and_launch_mission(
             d.goal_y = ry;
             repeater_idx += 1;
         } else {
-            // Assign to nearest priority target needing this drone's recon/engage capability
             let can_rec = drone_can_recon(&d);
             let can_eng = drone_can_engage(&d);
             let mut chosen_t: usize = ordered_targets[0];
             let mut matched = false;
 
-            let mut k = 0usize;
-            while k < (target_cnt as usize) {
-                let ti = ordered_targets[k];
-                if (can_rec && rem_recon[ti] > 0) || (can_eng && rem_engage[ti] > 0) {
-                    chosen_t = ti;
-                    matched = true;
-                    break;
+            // Pass A: Recon-capable drones always satisfy open `rem_recon` quotas across ALL targets first,
+            // preventing a `Recon + Action` Validator from getting consumed by an already-recon-staffed
+            // target's `engage_quota` while another target still needs its 2nd split-search Recon teammate!
+            if can_rec {
+                let mut k = 0usize;
+                while k < (target_cnt as usize) {
+                    let ti = ordered_targets[k];
+                    if rem_recon[ti] > 0 {
+                        chosen_t = ti;
+                        matched = true;
+                        break;
+                    }
+                    k += 1;
                 }
-                k += 1;
+            }
+            // Pass B: Satisfy open `rem_engage` quotas (Action-Only Validators, Single-Use Pods, or surplus Recon+Action)
+            if !matched && can_eng {
+                let mut k = 0usize;
+                while k < (target_cnt as usize) {
+                    let ti = ordered_targets[k];
+                    if rem_engage[ti] > 0 {
+                        chosen_t = ti;
+                        matched = true;
+                        break;
+                    }
+                    k += 1;
+                }
             }
             if !matched {
                 chosen_t = ordered_targets[i % (target_cnt as usize)];
@@ -806,6 +920,11 @@ pub fn configure_and_launch_mission(
             d.assigned_target = chosen_t as u8;
             d.slot_in_group = slot;
 
+            if can_rec {
+                d.recon_rank = recon_counts[chosen_t];
+                recon_counts[chosen_t] = recon_counts[chosen_t].saturating_add(1);
+            }
+
             let (fx, fy) = formation_offset(formation, slot, separation);
             d.x = clamp_u8((base_x as i32) + fx, ao_xmin, ao_xmax);
             d.y = clamp_u8((base_y as i32) + (fy / 2), ao_ymin, ao_ymax);
@@ -819,27 +938,74 @@ pub fn configure_and_launch_mission(
         i += 1;
     }
 
+    // Second pass: stamp `recon_team_size` on every drone assigned to target `t` AND set split entry goals
+    // when error_radius > SENSOR_RADIUS so 2+ recon drones diverge directly toward opposite hemispheres!
+    i = 0;
+    while i < (drone_cnt as usize) {
+        let ti = m.drones[i].assigned_target as usize;
+        if ti < (target_cnt as usize) {
+            let r_cnt = recon_counts[ti].max(1);
+            m.drones[i].recon_team_size = r_cnt;
+            if m.targets[ti].error_radius > SENSOR_RADIUS && drone_can_recon(&m.drones[i]) && r_cnt >= 2 {
+                let entry_sec = ((m.drones[i].recon_rank as usize) * 12) / (r_cnt as usize);
+                let (sx, sy) = target_sector_point(m, ti, entry_sec);
+                m.drones[i].goal_x = sx;
+                m.drones[i].goal_y = sy;
+            }
+        }
+        i += 1;
+    }
+
     Ok(())
 }
 
-/// Core 1-step Halt-Free Swarm Ingress, Error-Radius Search Pattern, & Live Barrier Evaluation.
-/// Returns `(command_just_issued, updated_target_mask)`.
-pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
+/// Core 1-step Halt-Free Swarm Ingress, Split Error-Radius Search, OR Post-Strike Recon BDA Overflight!
+/// Returns `(command_just_issued, updated_targets_mask, bda_assessed_mask)`.
+pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8, u8), i32> {
+    if m.phase == PHASE_BDA_SWEEP {
+        let bda_mask = step_bda_overflight_tick(m);
+        return Ok((false, 0, bda_mask));
+    }
     if m.phase != PHASE_INGRESS_AND_SEARCH {
         return Err(-15);
     }
 
-    // Check BFT Validator Quorum (`> 2/3` of configured validators must remain live if validators > 0)
     let (v_tot, v_live) = m.validator_counts();
-    if v_tot > 0 && (v_live as u16) * 3 <= (v_tot as u16) * 2 && v_tot >= 3 && v_live < 2 {
+    if v_tot >= 3 && (v_live as u16) * 3 <= (v_tot as u16) * 2 && v_live < 2 {
         m.phase = PHASE_QUORUM_LOST;
-        return Ok((false, 0));
+        return Ok((false, 0, 0));
     }
 
     m.step_num = m.step_num.saturating_add(1);
     let mut updated_targets_mask: u8 = 0;
 
-    // 1. Advance each live connected drone according to its phase & formation/search assignment
+    // Recompute live `recon_rank` & `recon_team_size` per target in case a drone disconnected mid-search!
+    let mut live_recon_per_t = [0u8; MAX_TARGETS];
+    let mut idx = 0usize;
+    while idx < (m.drone_count as usize) {
+        if m.drones[idx].connected == 1
+            && m.drones[idx].status != DRONE_DISCONNECTED
+            && (m.drones[idx].assigned_target as usize) < (m.target_count as usize)
+            && drone_can_recon(&m.drones[idx])
+        {
+            let ti = m.drones[idx].assigned_target as usize;
+            m.drones[idx].recon_rank = live_recon_per_t[ti];
+            live_recon_per_t[ti] = live_recon_per_t[ti].saturating_add(1);
+        }
+        idx += 1;
+    }
+    idx = 0;
+    while idx < (m.drone_count as usize) {
+        let ti = m.drones[idx].assigned_target as usize;
+        if ti < (m.target_count as usize) {
+            m.drones[idx].recon_team_size = live_recon_per_t[ti].max(1);
+        }
+        idx += 1;
+    }
+
+    // Track in-flight claimed sectors per target so 2+ drones on the same target ALWAYS split up!
+    let mut inflight_claimed = [0u16; MAX_TARGETS];
+
     let mut i = 0usize;
     while i < (m.drone_count as usize) {
         m.drones[i].prev_x = m.drones[i].x;
@@ -865,7 +1031,7 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
                 m.drones[i].y,
                 m.drones[i].goal_x,
                 m.drones[i].goal_y,
-                10,
+                11,
                 m.ao_x_min,
                 m.ao_y_min,
                 m.ao_x_max,
@@ -888,9 +1054,9 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
         let lk_y = m.targets[t_idx].lk_y;
         let err_r = m.targets[t_idx].error_radius;
         let slot = m.drones[i].slot_in_group;
+        let can_rec = drone_can_recon(&m.drones[i]);
 
         if t_state == TGT_IDENTIFIED_LOCKED {
-            // Target already identified! Move into holding orbit at separation spacing & confirm READY!
             let ax = m.targets[t_idx].actual_x;
             let ay = m.targets[t_idx].actual_y;
             let (fx, fy) = formation_offset(m.formation, slot, m.separation);
@@ -911,7 +1077,7 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
             m.drones[i].y = ny;
             m.drones[i].goal_x = ax;
             m.drones[i].goal_y = ay;
-            if dist_sq(nx, ny, gx, gy) <= 64 {
+            if dist_sq(nx, ny, gx, gy) <= 81 {
                 m.drones[i].status = DRONE_READY_TARGET_LOCKED;
             }
             i += 1;
@@ -919,23 +1085,30 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
         }
 
         if t_state == TGT_NOT_FOUND_EXHAUSTED {
-            // Entire error-radius area was searched (100%) and target was absent — mark ready/exhausted!
             m.drones[i].status = DRONE_READY_AREA_EXHAUSTED;
             i += 1;
             continue;
         }
 
-        // Target is not yet identified (`TGT_INTEL_PENDING` or `TGT_SEARCHING_AREA`):
-        let (fx, fy) = formation_offset(m.formation, slot, m.separation);
-        let form_gx = clamp_u8((lk_x as i32) + fx, m.ao_x_min, m.ao_x_max);
-        let form_gy = clamp_u8((lk_y as i32) + fy, m.ao_y_min, m.ao_y_max);
-
-        if m.drones[i].status == DRONE_TRANSIT_FORMATION {
+        // Non-recon Action-Only / Expendable Pod drones when Recon teammates exist:
+        // Fly to a clean standoff loiter point outside the south perimeter of `err_r` so they don't follow Recon drones around!
+        let has_live_recon_teammate = live_recon_per_t[t_idx] > 0;
+        if !can_rec && has_live_recon_teammate && err_r > SENSOR_RADIUS {
+            let stand_off_x = clamp_u8(
+                (lk_x as i32) + ((slot as i32 % 3) - 1) * (m.separation as i32),
+                m.ao_x_min,
+                m.ao_x_max,
+            );
+            let stand_off_y = clamp_u8(
+                (lk_y as i32) + (err_r as i32) + 4,
+                m.ao_y_min,
+                m.ao_y_max,
+            );
             let (nx, ny) = move_toward_ao(
                 m.drones[i].x,
                 m.drones[i].y,
-                form_gx,
-                form_gy,
+                stand_off_x,
+                stand_off_y,
                 13,
                 m.ao_x_min,
                 m.ao_y_min,
@@ -944,54 +1117,69 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
             );
             m.drones[i].x = nx;
             m.drones[i].y = ny;
-            m.drones[i].goal_x = form_gx;
-            m.drones[i].goal_y = form_gy;
+            m.drones[i].goal_x = stand_off_x;
+            m.drones[i].goal_y = stand_off_y;
+            if dist_sq(nx, ny, stand_off_x, stand_off_y) <= 36 {
+                m.drones[i].status = DRONE_STANDOFF_LOITER;
+            }
+            i += 1;
+            continue;
+        }
 
-            // Check if drone has reached formation arrival zone around `(lk_x, lk_y)`
-            if dist_sq(nx, ny, form_gx, form_gy) <= 25 || dist_sq(nx, ny, lk_x, lk_y) <= 49 {
-                if drone_can_recon(&m.drones[i]) {
-                    m.drones[i].status = DRONE_SEARCHING_RADIUS;
-                    if m.targets[t_idx].state == TGT_INTEL_PENDING {
-                        m.targets[t_idx].state = TGT_SEARCHING_AREA;
-                    }
-                } else {
-                    // Pure Engage-Only / Expendable drone loiters at perimeter while Recon sweeps error radius,
-                    // OR if NO Recon-capable drone is live on this target, sweeps at reduced sensor efficiency!
-                    let mut any_live_recon = false;
-                    let mut k = 0usize;
-                    while k < (m.drone_count as usize) {
-                        if m.drones[k].connected == 1
-                            && m.drones[k].assigned_target == (t_idx as u8)
-                            && drone_can_recon(&m.drones[k])
-                        {
-                            any_live_recon = true;
-                            break;
-                        }
-                        k += 1;
-                    }
-                    if !any_live_recon {
-                        m.drones[i].status = DRONE_SEARCHING_RADIUS;
-                        m.targets[t_idx].state = TGT_SEARCHING_AREA;
-                    }
+        // Recon drone (or fallback searcher if 0 recon drones were assigned):
+        if m.drones[i].status == DRONE_TRANSIT_FORMATION {
+            // If 2+ recon drones are assigned to a large error radius, fly straight to their split entry sectors (`0 deg` vs `180 deg`)!
+            let (entry_gx, entry_gy) = if err_r > SENSOR_RADIUS && m.drones[i].recon_team_size >= 2 && can_rec {
+                let entry_sec = ((m.drones[i].recon_rank as usize) * 12) / (m.drones[i].recon_team_size as usize);
+                inflight_claimed[t_idx] |= 1u16 << entry_sec;
+                target_sector_point(m, t_idx, entry_sec)
+            } else {
+                let (fx, fy) = formation_offset(m.formation, slot, m.separation);
+                (
+                    clamp_u8((lk_x as i32) + fx, m.ao_x_min, m.ao_x_max),
+                    clamp_u8((lk_y as i32) + fy, m.ao_y_min, m.ao_y_max),
+                )
+            };
+
+            let (nx, ny) = move_toward_ao(
+                m.drones[i].x,
+                m.drones[i].y,
+                entry_gx,
+                entry_gy,
+                14,
+                m.ao_x_min,
+                m.ao_y_min,
+                m.ao_x_max,
+                m.ao_y_max,
+            );
+            m.drones[i].x = nx;
+            m.drones[i].y = ny;
+            m.drones[i].goal_x = entry_gx;
+            m.drones[i].goal_y = entry_gy;
+
+            let reach_r = (err_r as u32 + 5) * (err_r as u32 + 5);
+            if dist_sq(nx, ny, entry_gx, entry_gy) <= 36 || dist_sq(nx, ny, lk_x, lk_y) <= reach_r {
+                m.drones[i].status = DRONE_SEARCHING_RADIUS;
+                if m.targets[t_idx].state == TGT_INTEL_PENDING {
+                    m.targets[t_idx].state = TGT_SEARCHING_AREA;
                 }
             }
-        } else if m.drones[i].status == DRONE_SEARCHING_RADIUS {
-            // Pick next unswept polar sector inside target's error radius (partitioned by `slot` so multiple
-            // recon drones sweep disjoint arcs of the error circle simultaneously!)
-            let mask = m.targets[t_idx].sector_mask;
-            let start_sec = ((slot as usize) * 5) % 16;
-            let mut chosen_sec: usize = 99;
-            let mut s = 0usize;
-            while s < 16 {
-                let cand = (start_sec + s) % 16;
-                if (mask & (1u16 << cand)) == 0 {
-                    chosen_sec = cand;
-                    break;
-                }
-                s += 1;
-            }
+        } else if m.drones[i].status == DRONE_SEARCHING_RADIUS || m.drones[i].status == DRONE_STANDOFF_LOITER {
+            m.drones[i].status = DRONE_SEARCHING_RADIUS;
+            let chosen_sec = pick_split_search_sector(
+                m.targets[t_idx].sector_mask,
+                inflight_claimed[t_idx],
+                m.drones[i].recon_rank,
+                m.drones[i].recon_team_size,
+            );
 
             if chosen_sec < 16 {
+                // Claim chosen sector + immediate neighbor so another teammate doesn't crowd this arc!
+                inflight_claimed[t_idx] |= 1u16 << chosen_sec;
+                if chosen_sec < 12 {
+                    inflight_claimed[t_idx] |= 1u16 << ((chosen_sec + 1) % 12);
+                }
+
                 let (sx, sy) = target_sector_point(m, t_idx, chosen_sec);
                 let (nx, ny) = move_toward_ao(
                     m.drones[i].x,
@@ -1008,58 +1196,45 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
                 m.drones[i].y = ny;
                 m.drones[i].goal_x = sx;
                 m.drones[i].goal_y = sy;
-
-                // Sweep any polar sectors covered by this drone's actual identification sensor (`eff_sensor`)
-                let eff_s = if drone_can_recon(&m.drones[i]) {
-                    SENSOR_RADIUS + 2
-                } else {
-                    SENSOR_RADIUS - 1
-                };
-                let sweep_r2 = (eff_s as u32) * (eff_s as u32);
-                let mut check_s = 0usize;
-                let mut newly_swept = 0u8;
-                while check_s < 16 {
-                    if (m.targets[t_idx].sector_mask & (1u16 << check_s)) == 0 {
-                        let (px, py) = target_sector_point(m, t_idx, check_s);
-                        if dist_sq(nx, ny, px, py) <= sweep_r2 || err_r <= SENSOR_RADIUS {
-                            m.targets[t_idx].sector_mask |= 1u16 << check_s;
-                            newly_swept += 1;
-                        }
-                    }
-                    check_s += 1;
-                }
-                if newly_swept > 0 {
-                    m.drones[i].search_pct = m
-                        .drones[i]
-                        .search_pct
-                        .saturating_add(newly_swept.saturating_mul(6))
-                        .min(100);
-                    updated_targets_mask |= 1 << t_idx;
-                }
             }
         }
 
-        // Sensor identification check at drone's new position `(x, y)`!
+        // Sweep polar sectors covered by current sensor footprint & check target identification!
         let cur_x = m.drones[i].x;
         let cur_y = m.drones[i].y;
-        let eff_sensor = if drone_can_recon(&m.drones[i]) {
-            SENSOR_RADIUS + 2
-        } else {
-            SENSOR_RADIUS - 1
-        };
+        let eff_sensor = if can_rec { SENSOR_RADIUS + 2 } else { SENSOR_RADIUS - 1 };
+        let sweep_r2 = (eff_sensor as u32) * (eff_sensor as u32);
 
-        // If error_radius <= eff_sensor and drone reached `(lk_x, lk_y)`, entire error disk is swept!
-        if err_r <= eff_sensor && dist_sq(cur_x, cur_y, lk_x, lk_y) <= (eff_sensor as u32) * (eff_sensor as u32) {
+        if err_r <= eff_sensor && dist_sq(cur_x, cur_y, lk_x, lk_y) <= sweep_r2 {
             m.targets[t_idx].sector_mask = 0xFFFF;
             updated_targets_mask |= 1 << t_idx;
+        } else if m.drones[i].status == DRONE_SEARCHING_RADIUS {
+            let mut check_s = 0usize;
+            let mut newly_swept = 0u8;
+            while check_s < 16 {
+                if (m.targets[t_idx].sector_mask & (1u16 << check_s)) == 0 {
+                    let (px, py) = target_sector_point(m, t_idx, check_s);
+                    if dist_sq(cur_x, cur_y, px, py) <= sweep_r2 {
+                        m.targets[t_idx].sector_mask |= 1u16 << check_s;
+                        newly_swept += 1;
+                    }
+                }
+                check_s += 1;
+            }
+            if newly_swept > 0 {
+                m.drones[i].search_pct = m
+                    .drones[i]
+                    .search_pct
+                    .saturating_add(newly_swept.saturating_mul(6))
+                    .min(100);
+                updated_targets_mask |= 1 << t_idx;
+            }
         }
 
         if m.targets[t_idx].actual_present == 1
             && m.targets[t_idx].state != TGT_IDENTIFIED_LOCKED
-            && dist_sq(cur_x, cur_y, m.targets[t_idx].actual_x, m.targets[t_idx].actual_y)
-                <= (eff_sensor as u32) * (eff_sensor as u32)
+            && dist_sq(cur_x, cur_y, m.targets[t_idx].actual_x, m.targets[t_idx].actual_y) <= sweep_r2
         {
-            // TARGET IDENTIFIED!
             m.targets[t_idx].state = TGT_IDENTIFIED_LOCKED;
             m.drones[i].status = DRONE_READY_TARGET_LOCKED;
             m.drones[i].goal_x = m.targets[t_idx].actual_x;
@@ -1070,7 +1245,7 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
         i += 1;
     }
 
-    // 2. Recompute exact `searched_pct` (`0..=100%`) for each target and transition 100%-swept empty areas!
+    // 2. Update target `searched_pct` & promote holding teammates when target is identified or 100% swept!
     let mut t = 0usize;
     while t < (m.target_count as usize) {
         let swept_bits = m.targets[t].sector_mask.count_ones() as u16;
@@ -1082,13 +1257,15 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
         if m.targets[t].state == TGT_IDENTIFIED_LOCKED && m.targets[t].searched_pct == 0 {
             m.targets[t].searched_pct = 100;
         }
+
         if m.targets[t].state != TGT_IDENTIFIED_LOCKED
-            && m.targets[t].state != TGT_ENGAGED_COMPLETE
+            && m.targets[t].state != TGT_ENGAGED_AWAITING_BDA
+            && m.targets[t].state != TGT_BDA_ASSESSED
             && m.targets[t].sector_mask == 0xFFFF
         {
-            // 100% of error radius searched and target was NOT present!
             m.targets[t].state = TGT_NOT_FOUND_EXHAUSTED;
             m.targets[t].searched_pct = 100;
+            m.targets[t].bda_grade = BDA_TARGET_ABSENT;
             updated_targets_mask |= 1 << t;
 
             let mut d_i = 0usize;
@@ -1099,14 +1276,15 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
                 d_i += 1;
             }
         } else if m.targets[t].state == TGT_IDENTIFIED_LOCKED {
-            // Any live teammate already within holding range of the identified target also marks READY!
+            // Standoff Action/Pod drones & Recon teammates on an identified target confirm READY once in orbit!
             let ax = m.targets[t].actual_x;
             let ay = m.targets[t].actual_y;
+            let orbit_r2 = ((m.targets[t].error_radius as u32) + 9) * ((m.targets[t].error_radius as u32) + 9);
             let mut d_i = 0usize;
             while d_i < (m.drone_count as usize) {
                 if m.drones[d_i].connected == 1
                     && m.drones[d_i].assigned_target == (t as u8)
-                    && dist_sq(m.drones[d_i].x, m.drones[d_i].y, ax, ay) <= 225
+                    && dist_sq(m.drones[d_i].x, m.drones[d_i].y, ax, ay) <= orbit_r2.max(225)
                 {
                     m.drones[d_i].status = DRONE_READY_TARGET_LOCKED;
                 }
@@ -1116,9 +1294,7 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
         t += 1;
     }
 
-    // 3. Evaluate HFS Live Subnet Synchronization Barrier:
-    //    Once ALL LIVE/connected target-assigned drones have reported READY (either target locked OR
-    //    100% of error-radius searched), issue the synchronized `SwarmCommandIssued` event!
+    // 3. Evaluate Live Subnet Synchronization Barrier -> Emit `SwarmCommandIssued`!
     let (live_assigned, ready_assigned) = m.barrier_progress();
     let mut command_issued = false;
     if live_assigned > 0 && ready_assigned == live_assigned {
@@ -1127,16 +1303,18 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8), i32> {
         command_issued = true;
     }
 
-    Ok((command_issued, updated_targets_mask))
+    Ok((command_issued, updated_targets_mask, 0))
 }
 
-/// Executed by listening swarm drones upon receiving the HFS `SwarmCommandIssued` event log!
-pub fn execute_on_command_event(m: &mut SwarmMission) -> Result<u8, i32> {
+/// Triggered upon receiving `SwarmCommandIssued`: executes synchronized action across all locked targets,
+/// expends Single-Use Pods, computes physical impact, and transitions into **`PHASE_BDA_SWEEP`** so
+/// surviving Recon-capable drones fly post-action Battle Damage Assessment passes!
+pub fn execute_on_command_event(m: &mut SwarmMission, salt: u8) -> Result<u8, i32> {
     if m.phase != PHASE_COMMAND_ISSUED {
         return Err(-16);
     }
 
-    let mut engaged_targets = 0u8;
+    let mut hits_per_target = [0u8; MAX_TARGETS];
     let mut i = 0usize;
     while i < (m.drone_count as usize) {
         m.drones[i].prev_x = m.drones[i].x;
@@ -1146,24 +1324,20 @@ pub fn execute_on_command_event(m: &mut SwarmMission) -> Result<u8, i32> {
             let t_idx = m.drones[i].assigned_target as usize;
             if t_idx < (m.target_count as usize)
                 && (m.targets[t_idx].state == TGT_IDENTIFIED_LOCKED
-                    || m.targets[t_idx].state == TGT_ENGAGED_COMPLETE)
+                    || m.targets[t_idx].state == TGT_ENGAGED_AWAITING_BDA)
             {
                 let ax = m.targets[t_idx].actual_x;
                 let ay = m.targets[t_idx].actual_y;
                 if drone_can_engage(&m.drones[i]) {
                     m.drones[i].x = ax;
                     m.drones[i].y = ay;
+                    hits_per_target[t_idx] = hits_per_target[t_idx].saturating_add(1);
                     if m.drones[i].class_code == CLASS_EXPENDABLE {
                         m.drones[i].status = DRONE_EXPENDED_DONE;
                     } else {
                         m.drones[i].status = DRONE_COMMENCED_ACTION;
                     }
-                    if m.targets[t_idx].state != TGT_ENGAGED_COMPLETE {
-                        m.targets[t_idx].state = TGT_ENGAGED_COMPLETE;
-                        engaged_targets += 1;
-                    }
                 } else {
-                    // Recon-Only Validator / Decoy maintains sensor & electronic lock during synchronized execution
                     m.drones[i].status = DRONE_COMMENCED_ACTION;
                 }
             }
@@ -1171,8 +1345,175 @@ pub fn execute_on_command_event(m: &mut SwarmMission) -> Result<u8, i32> {
         i += 1;
     }
 
-    m.phase = PHASE_EXECUTION_COMPLETE;
+    let mut engaged_targets = 0u8;
+    let mut any_awaiting_bda = false;
+    let mut t = 0usize;
+    while t < (m.target_count as usize) {
+        if m.targets[t].state == TGT_IDENTIFIED_LOCKED {
+            let hits = hits_per_target[t];
+            m.targets[t].hits_applied = hits;
+            if hits > 0 {
+                let t_type = (m.targets[t].target_type as usize).min(8);
+                let hardness = TARGET_HARDNESS[t_type] as u16;
+                let jitter = ((salt.wrapping_add((t as u8) * 19)) % 14) as u16;
+                // Deterministic impact physics: 1 unit vs soft radar ~88-98%, vs hardened bunker ~58-70%, 2+ units -> 94-100%!
+                let raw_power = (hits as u16) * 108 + jitter;
+                let dmg = ((raw_power * 62) / hardness.max(30)).min(100) as u8;
+                m.targets[t].pending_damage_pct = dmg.max(28);
+                m.targets[t].state = TGT_ENGAGED_AWAITING_BDA;
+                engaged_targets += 1;
+                any_awaiting_bda = true;
+            } else {
+                // Identified by Recon-Only swarm with 0 engage units assigned: 0% kinetic damage, ready for BDA observation!
+                m.targets[t].pending_damage_pct = 0;
+                m.targets[t].state = TGT_ENGAGED_AWAITING_BDA;
+                any_awaiting_bda = true;
+            }
+        }
+        t += 1;
+    }
+
+    // Check if any surviving Recon-capable drones exist to conduct BDA overflights!
+    let mut any_surviving_recon = false;
+    i = 0;
+    while i < (m.drone_count as usize) {
+        if drone_can_bda_recon(&m.drones[i]) {
+            any_surviving_recon = true;
+            m.drones[i].status = DRONE_BDA_OVERFLIGHT;
+        }
+        i += 1;
+    }
+
+    if !any_awaiting_bda {
+        m.phase = PHASE_MISSION_COMPLETE;
+    } else if !any_surviving_recon {
+        // No surviving Recon optics in swarm (e.g. all-Expendable Pod swarm) -> mark unverified & complete!
+        t = 0;
+        while t < (m.target_count as usize) {
+            if m.targets[t].state == TGT_ENGAGED_AWAITING_BDA {
+                m.targets[t].state = TGT_BDA_ASSESSED;
+                m.targets[t].bda_grade = BDA_UNVERIFIED_NO_RECON;
+                m.targets[t].bda_damage_pct = m.targets[t].pending_damage_pct;
+                m.targets[t].bda_confidence_pct = 0;
+                m.targets[t].bda_assessor_drone = 0xFF;
+            }
+            t += 1;
+        }
+        m.phase = PHASE_MISSION_COMPLETE;
+    } else {
+        m.phase = PHASE_BDA_SWEEP;
+    }
+
     Ok(engaged_targets)
+}
+
+/// Surviving Recon-capable drones fly BDA overflight passes across all `TGT_ENGAGED_AWAITING_BDA` targets!
+/// Returns bitmask of targets whose BDA was completed on this step.
+fn step_bda_overflight_tick(m: &mut SwarmMission) -> u8 {
+    m.step_num = m.step_num.saturating_add(1);
+    let mut assessed_mask: u8 = 0;
+
+    let mut any_recon_alive = false;
+    let mut i = 0usize;
+    while i < (m.drone_count as usize) {
+        m.drones[i].prev_x = m.drones[i].x;
+        m.drones[i].prev_y = m.drones[i].y;
+
+        if !drone_can_bda_recon(&m.drones[i]) {
+            i += 1;
+            continue;
+        }
+        any_recon_alive = true;
+
+        // Pick nearest target still in `TGT_ENGAGED_AWAITING_BDA`
+        let mut best_t: usize = 99;
+        let mut best_d2: u32 = u32::MAX;
+        let mut t = 0usize;
+        while t < (m.target_count as usize) {
+            if m.targets[t].state == TGT_ENGAGED_AWAITING_BDA {
+                let d2 = dist_sq(m.drones[i].x, m.drones[i].y, m.targets[t].actual_x, m.targets[t].actual_y);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_t = t;
+                }
+            }
+            t += 1;
+        }
+
+        if best_t < (m.target_count as usize) {
+            let ax = m.targets[best_t].actual_x;
+            let ay = m.targets[best_t].actual_y;
+            let (nx, ny) = move_toward_ao(
+                m.drones[i].x,
+                m.drones[i].y,
+                ax,
+                ay,
+                18,
+                m.ao_x_min,
+                m.ao_y_min,
+                m.ao_x_max,
+                m.ao_y_max,
+            );
+            m.drones[i].x = nx;
+            m.drones[i].y = ny;
+            m.drones[i].goal_x = ax;
+            m.drones[i].goal_y = ay;
+            m.drones[i].status = DRONE_BDA_OVERFLIGHT;
+
+            // Within optical/SAR BDA scan radius (`<= 9` units) -> capture Battle Damage Assessment!
+            if dist_sq(nx, ny, ax, ay) <= 81 {
+                let dmg = m.targets[best_t].pending_damage_pct;
+                let grade = if dmg >= 82 {
+                    BDA_DESTROYED
+                } else if dmg >= 48 {
+                    BDA_CRITICAL_DAMAGE
+                } else {
+                    BDA_LIGHT_DAMAGE
+                };
+                let conf = if m.drones[i].class_code == CLASS_VALIDATOR { 97u8 } else { 86u8 };
+                m.targets[best_t].state = TGT_BDA_ASSESSED;
+                m.targets[best_t].bda_damage_pct = dmg;
+                m.targets[best_t].bda_grade = grade;
+                m.targets[best_t].bda_confidence_pct = conf;
+                m.targets[best_t].bda_assessor_drone = i as u8;
+                assessed_mask |= 1 << best_t;
+            }
+        } else {
+            m.drones[i].status = DRONE_BDA_COMPLETE;
+        }
+        i += 1;
+    }
+
+    // Check if all targets have finished BDA assessment!
+    let mut rem_awaiting = 0u8;
+    let mut t = 0usize;
+    while t < (m.target_count as usize) {
+        if m.targets[t].state == TGT_ENGAGED_AWAITING_BDA {
+            if !any_recon_alive {
+                m.targets[t].state = TGT_BDA_ASSESSED;
+                m.targets[t].bda_grade = BDA_UNVERIFIED_NO_RECON;
+                m.targets[t].bda_damage_pct = m.targets[t].pending_damage_pct;
+                m.targets[t].bda_assessor_drone = 0xFF;
+                assessed_mask |= 1 << t;
+            } else {
+                rem_awaiting += 1;
+            }
+        }
+        t += 1;
+    }
+
+    if rem_awaiting == 0 {
+        i = 0;
+        while i < (m.drone_count as usize) {
+            if m.drones[i].status == DRONE_BDA_OVERFLIGHT {
+                m.drones[i].status = DRONE_BDA_COMPLETE;
+            }
+            i += 1;
+        }
+        m.phase = PHASE_MISSION_COMPLETE;
+    }
+
+    assessed_mask
 }
 
 // ---------------------------------------------------------------------------
@@ -1181,7 +1522,7 @@ pub fn execute_on_command_event(m: &mut SwarmMission) -> Result<u8, i32> {
 
 fn mission_key(identity: &[u8; 20]) -> [u8; 28] {
     let mut k = [0u8; 28];
-    k[0..8].copy_from_slice(b"swm2:ms:");
+    k[0..8].copy_from_slice(b"sw21:ms:");
     k[8..28].copy_from_slice(identity);
     k
 }
@@ -1268,7 +1609,7 @@ hps_entry! {
 }
 
 fn handle_initialize(args: &CalldataReader) -> Result<i32, i32> {
-    let label = args.dynamic_bytes(0).unwrap_or(b"SwarmMesh Coordination Subnet v2");
+    let label = args.dynamic_bytes(0).unwrap_or(b"SwarmMesh Coordination Subnet v2.1");
     let len = label.len().min(64);
     let mut meta = [0u8; 65];
     meta[0] = len as u8;
@@ -1328,12 +1669,12 @@ fn handle_step_mission(args: &CalldataReader) -> Result<i32, i32> {
         i += 1;
     }
 
-    let (command_issued, updated_targets) = step_mission_tick(&mut m)?;
+    let (command_issued, updated_targets, bda_assessed) = step_mission_tick(&mut m)?;
     save_mission(&identity, &m);
 
     let id_topic = addr_topic(&identity);
 
-    // 1. Emit per-target search progress logs (`% of error-radius area searched`)
+    // 1. Emit per-target search progress logs
     let mut t = 0usize;
     while t < (m.target_count as usize) {
         if (updated_targets & (1 << t)) != 0 {
@@ -1344,10 +1685,19 @@ fn handle_step_mission(args: &CalldataReader) -> Result<i32, i32> {
             ev[24..32].copy_from_slice(&(m.targets[t].state as u64).to_be_bytes());
             events::emit(&[EV_SEARCH_PROGRESS, id_topic], &ev);
         }
+        if (bda_assessed & (1 << t)) != 0 {
+            let mut ev = [0u8; 40];
+            ev[0..8].copy_from_slice(&(m.mission_id as u64).to_be_bytes());
+            ev[8..16].copy_from_slice(&(t as u64).to_be_bytes());
+            ev[16..24].copy_from_slice(&(m.targets[t].bda_assessor_drone as u64).to_be_bytes());
+            ev[24..32].copy_from_slice(&(m.targets[t].bda_grade as u64).to_be_bytes());
+            ev[32..40].copy_from_slice(&(m.targets[t].bda_damage_pct as u64).to_be_bytes());
+            events::emit(&[EV_TARGET_BDA_ASSESSED, id_topic], &ev);
+        }
         t += 1;
     }
 
-    // 2. Emit per-drone ready confirmations as drones lock onto targets or finish error-area sweeps
+    // 2. Emit per-drone ready confirmations
     i = 0;
     while i < (m.drone_count as usize) {
         let st = m.drones[i].status;
@@ -1363,7 +1713,7 @@ fn handle_step_mission(args: &CalldataReader) -> Result<i32, i32> {
         i += 1;
     }
 
-    // 3. Emit the Synchronized Swarm Command Event Log once ALL LIVE/connected drones are ready!
+    // 3. Emit Synchronized `SwarmCommandIssued` Event Log
     if command_issued {
         let (_, ready_live) = m.barrier_progress();
         let (acq_mask, miss_mask) = m.target_masks();
@@ -1387,7 +1737,8 @@ fn handle_commence_on_event(args: &CalldataReader) -> Result<i32, i32> {
     }
 
     let mut m = load_mission(&identity);
-    let engaged_cnt = execute_on_command_event(&mut m)?;
+    let salt = (context::block_number() as u8) ^ identity[19];
+    let engaged_cnt = execute_on_command_event(&mut m, salt)?;
     save_mission(&identity, &m);
 
     let (acq_mask, _) = m.target_masks();
@@ -1418,7 +1769,6 @@ fn handle_set_drone_connection(args: &CalldataReader) -> Result<i32, i32> {
     m.drones[d_idx].connected = conn_flag;
     if conn_flag == 0 {
         m.drones[d_idx].status = DRONE_DISCONNECTED;
-        // Re-check whether dropping a blocking drone unblocks the live synchronization barrier!
         if m.phase == PHASE_INGRESS_AND_SEARCH {
             let (v_tot, v_live) = m.validator_counts();
             if v_tot >= 3 && (v_live as u16) * 3 <= (v_tot as u16) * 2 && v_live < 2 {
@@ -1461,8 +1811,8 @@ fn handle_get_mission_view(args: &CalldataReader) -> Result<i32, i32> {
     let (acq_mask, miss_mask) = m.target_masks();
     let global_missions = read_global_mission_id();
 
-    // 28B header + 12*15B drones (180B) + 4*12B targets (48B) = 256 bytes
-    let mut out = [0u8; 256];
+    // 28B header + 12*16B drones (192B) + 4*17B targets (68B) = 288 bytes
+    let mut out = [0u8; 288];
     out[0] = m.phase;
     out[1] = m.step_num;
     out[2] = m.ao_x_min;
@@ -1494,7 +1844,7 @@ fn handle_get_mission_view(args: &CalldataReader) -> Result<i32, i32> {
         out[pos + 2] = d.capability;
         out[pos + 3] = d.status;
         out[pos + 4] = d.assigned_target;
-        out[pos + 5] = d.slot_in_group;
+        out[pos + 5] = d.recon_rank;
         out[pos + 6] = d.x;
         out[pos + 7] = d.y;
         out[pos + 8] = d.prev_x;
@@ -1504,7 +1854,8 @@ fn handle_get_mission_view(args: &CalldataReader) -> Result<i32, i32> {
         out[pos + 12] = d.battery;
         out[pos + 13] = d.search_pct;
         out[pos + 14] = d.connected;
-        pos += 15;
+        out[pos + 15] = d.recon_team_size;
+        pos += 16;
         i += 1;
     }
 
@@ -1520,15 +1871,30 @@ fn handle_get_mission_view(args: &CalldataReader) -> Result<i32, i32> {
         out[pos + 6] = tg.engage_quota;
         out[pos + 7] = tg.searched_pct;
         out[pos + 8..pos + 10].copy_from_slice(&tg.sector_mask.to_be_bytes());
-        // Strict fog-of-war: true target location only exposed once IDENTIFIED!
-        if tg.state == TGT_IDENTIFIED_LOCKED || tg.state == TGT_ENGAGED_COMPLETE {
+        if tg.state == TGT_IDENTIFIED_LOCKED
+            || tg.state == TGT_ENGAGED_AWAITING_BDA
+            || tg.state == TGT_BDA_ASSESSED
+        {
             out[pos + 10] = tg.actual_x;
             out[pos + 11] = tg.actual_y;
         } else {
             out[pos + 10] = 0xFF;
             out[pos + 11] = 0xFF;
         }
-        pos += 12;
+        out[pos + 12] = tg.hits_applied;
+        // Only reveal BDA grade & damage % AFTER a surviving Recon drone has assessed it!
+        if tg.state == TGT_BDA_ASSESSED || tg.state == TGT_NOT_FOUND_EXHAUSTED {
+            out[pos + 13] = tg.bda_grade;
+            out[pos + 14] = tg.bda_damage_pct;
+            out[pos + 15] = tg.bda_confidence_pct;
+            out[pos + 16] = tg.bda_assessor_drone;
+        } else {
+            out[pos + 13] = BDA_PENDING;
+            out[pos + 14] = 0;
+            out[pos + 15] = 0;
+            out[pos + 16] = 0xFF;
+        }
+        pos += 17;
         t += 1;
     }
 
@@ -1579,96 +1945,90 @@ mod tests {
     }
 
     #[test]
-    fn enforces_non_validator_classes_and_station_targets_sync_barrier() {
+    fn two_recon_drones_on_same_target_split_to_opposite_hemispheres() {
         let drones = [
             (CLASS_VALIDATOR, CAP_RECON_ONLY),
-            (CLASS_VALIDATOR, CAP_ENGAGE_ONLY),
-            (CLASS_VALIDATOR, CAP_RECON_AND_ENGAGE),
-            (CLASS_REPEATER, 0),
-            (CLASS_DECOY, 0),
+            (CLASS_VALIDATOR, CAP_RECON_ONLY),
             (CLASS_EXPENDABLE, 0),
         ];
-        let targets = [
-            (1, 30, 60, 3, 1, 1, HINT_STATIONARY_CENTER),
-            (2, 70, 35, 4, 1, 1, HINT_STATIONARY_CENTER),
-        ];
-        let cfg = build_cfg(&drones, &targets, FORM_V_WEDGE, 5);
+        // Single target at (50, 45) with large error radius R = 22 (absent so they search full circle)
+        let targets = [(1, 50, 45, 22, 2, 1, HINT_VACATED_ABSENT)];
+        let cfg = build_cfg(&drones, &targets, FORM_V_WEDGE, 6);
         let len = 16 + drones.len() * 2 + targets.len() * 7;
-        let entropy = [0x33u8; 32];
+        let entropy = [0x11u8; 32];
 
         let mut m = SwarmMission::empty();
         configure_and_launch_mission(&mut m, &cfg[..len], &entropy, 1).unwrap();
 
-        // Invariant #1 & #2: Validators = 3, Non-Validators = 3 (Repeater, Decoy, Expendable are all 0!)
-        assert_eq!(m.validator_counts(), (3, 3));
-        assert_eq!(m.non_validator_counts(), (3, 3));
-        assert_eq!(m.drones[3].is_validator, 0);
-        assert_eq!(m.drones[4].is_validator, 0);
-        assert_eq!(m.drones[5].is_validator, 0);
+        // Drone 0 (East hemisphere) & Drone 1 (West hemisphere) immediately receive opposite entry goals!
+        assert!(
+            dist_sq(m.drones[0].goal_x, m.drones[0].goal_y, m.drones[1].goal_x, m.drones[1].goal_y)
+                >= 28 * 28,
+            "2 Recon drones on same target must split to opposite sides of error radius! g0=({},{}) g1=({},{})",
+            m.drones[0].goal_x, m.drones[0].goal_y, m.drones[1].goal_x, m.drones[1].goal_y
+        );
 
-        // Target #0 (30,60) is closer to base (50,93) than Target #1 (70,35):
-        // Verify Target #0 drones arrive first and WAIT in READY_TARGET_LOCKED until Target #1 drones also arrive!
-        let mut saw_holding_wait = false;
-        let mut issued = false;
-        for _ in 0..20 {
-            let (cmd, _) = step_mission_tick(&mut m).unwrap();
-            let (live, rdy) = m.barrier_progress();
-            if rdy > 0 && rdy < live {
-                saw_holding_wait = true;
-                assert_eq!(m.phase, PHASE_INGRESS_AND_SEARCH);
-            }
-            if cmd {
-                issued = true;
-                break;
-            }
+        // Step 4 ticks into search and verify the two Recon drones stay well-separated while Pod loiters outside!
+        for _ in 0..4 {
+            step_mission_tick(&mut m).unwrap();
         }
-        assert!(saw_holding_wait, "Faster drones must wait in holding state for slower teammates!");
-        assert!(issued, "HFS must emit SwarmCommandIssued once all live drones acquire targets!");
-        assert_eq!(m.phase, PHASE_COMMAND_ISSUED);
-
-        // Execute upon receiving SwarmCommandIssued event
-        let engaged = execute_on_command_event(&mut m).unwrap();
-        assert_eq!(engaged, 2);
-        assert_eq!(m.phase, PHASE_EXECUTION_COMPLETE);
+        let sep_d2 = dist_sq(m.drones[0].x, m.drones[0].y, m.drones[1].x, m.drones[1].y);
+        assert!(
+            sep_d2 >= 18 * 18,
+            "Searching recon drones clumped too close: d0=({},{}) d1=({},{})",
+            m.drones[0].x, m.drones[0].y, m.drones[1].x, m.drones[1].y
+        );
+        assert_eq!(m.drones[2].status, DRONE_STANDOFF_LOITER);
     }
 
     #[test]
-    fn large_error_radius_search_tracks_pct_and_issues_command_even_when_one_target_absent() {
+    fn surviving_recon_drones_complete_bda_overflight_after_pods_expend() {
         let drones = [
-            (CLASS_VALIDATOR, CAP_RECON_AND_ENGAGE),
             (CLASS_VALIDATOR, CAP_RECON_ONLY),
             (CLASS_VALIDATOR, CAP_RECON_AND_ENGAGE),
             (CLASS_EXPENDABLE, 0),
+            (CLASS_EXPENDABLE, 0),
         ];
-        // Target 0: Large error radius (R=18) with shifted target inside radius!
-        // Target 1: Large error radius (R=16) where target vacated / is absent!
+        // Target 0: SAM Radar (type 1), Target 1: Hardened Bunker (type 7)
         let targets = [
-            (1, 30, 55, 18, 2, 1, HINT_SHIFTED_IN_RADIUS),
-            (3, 70, 55, 16, 1, 1, HINT_VACATED_ABSENT),
+            (1, 32, 58, 4, 1, 1, HINT_STATIONARY_CENTER),
+            (7, 68, 42, 16, 1, 2, HINT_SHIFTED_IN_RADIUS),
         ];
         let cfg = build_cfg(&drones, &targets, FORM_DIAMOND, 6);
         let len = 16 + drones.len() * 2 + targets.len() * 7;
-        let entropy = [0x7Au8; 32];
+        let entropy = [0x5Au8; 32];
 
         let mut m = SwarmMission::empty();
         configure_and_launch_mission(&mut m, &cfg[..len], &entropy, 2).unwrap();
 
-        let mut issued = false;
-        for _ in 0..45 {
-            let (cmd, _) = step_mission_tick(&mut m).unwrap();
+        for _ in 0..30 {
+            let (cmd, _, _) = step_mission_tick(&mut m).unwrap();
             if cmd {
-                issued = true;
                 break;
             }
         }
+        assert_eq!(m.phase, PHASE_COMMAND_ISSUED);
 
-        assert!(issued, "HFS must still issue command after 100% search of missing target area!");
-        assert_eq!(m.targets[0].state, TGT_IDENTIFIED_LOCKED);
-        assert_eq!(m.targets[1].state, TGT_NOT_FOUND_EXHAUSTED);
-        assert_eq!(m.targets[1].searched_pct, 100);
+        // Execute synchronized action -> transitions to PHASE_BDA_SWEEP (NOT complete yet until Recon BDA!)
+        let engaged = execute_on_command_event(&mut m, 7).unwrap();
+        assert_eq!(engaged, 2);
+        assert_eq!(m.phase, PHASE_BDA_SWEEP);
+        assert_eq!(m.drones[2].status, DRONE_EXPENDED_DONE);
+        assert_eq!(m.drones[3].status, DRONE_EXPENDED_DONE);
 
-        let engaged = execute_on_command_event(&mut m).unwrap();
-        assert_eq!(engaged, 1);
-        assert_eq!(m.phase, PHASE_EXECUTION_COMPLETE);
+        // Step BDA overflight ticks until surviving Recon Validators assess both targets!
+        for _ in 0..10 {
+            if m.phase == PHASE_MISSION_COMPLETE {
+                break;
+            }
+            step_mission_tick(&mut m).unwrap();
+        }
+        assert_eq!(m.phase, PHASE_MISSION_COMPLETE);
+        assert_eq!(m.targets[0].state, TGT_BDA_ASSESSED);
+        assert_eq!(m.targets[1].state, TGT_BDA_ASSESSED);
+        assert!(m.targets[0].bda_grade >= BDA_LIGHT_DAMAGE && m.targets[0].bda_grade <= BDA_DESTROYED);
+        assert!(m.targets[1].bda_grade >= BDA_LIGHT_DAMAGE && m.targets[1].bda_grade <= BDA_DESTROYED);
+        assert!(m.targets[0].bda_assessor_drone < 2);
+        assert!(m.targets[1].bda_assessor_drone < 2);
     }
 }
