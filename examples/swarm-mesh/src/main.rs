@@ -842,6 +842,54 @@ fn assign_deconflicted_subcells_for_target(m: &mut SwarmMission, t_idx: usize) {
     }
 }
 
+/// Exact 2-column Home Base bay coordinates matching `getHomeBaseLayout` in the web client
+/// so drones begin their mission directly from their 2-column Home Base bays without jumping!
+pub fn home_base_bay_coords(
+    ao_xmin: u16,
+    ao_ymin: u16,
+    ao_xmax: u16,
+    ao_ymax: u16,
+    drone_idx: usize,
+    total_drones: usize,
+) -> (u16, u16) {
+    let n = total_drones.max(1).min(MAX_DRONES);
+    let cols: i32 = if n <= 5 { 1 } else { 2 };
+    let base_x: i32 = if ao_xmax > ao_xmin + 460 {
+        if cols == 1 {
+            (ao_xmin as i32) + 118
+        } else {
+            (ao_xmin as i32) + 178
+        }
+    } else {
+        (ao_xmin as i32) + ((ao_xmax - ao_xmin) as i32) / 6
+    };
+    let base_y: i32 = ((ao_ymin as i32) + (ao_ymax as i32)) / 2;
+    let rows: i32 = ((n as i32) + cols - 1) / cols;
+    let avail_span_y: i32 = (((ao_ymax - ao_ymin) as i32) - 160).max(320);
+    let cap_step: i32 = if rows <= 6 { 110 } else { 96 };
+    let row_step: i32 = cap_step.min(avail_span_y / rows.max(1));
+    let col_step: i32 = if cols == 1 { 0 } else { 96 };
+    let quad_gap: i32 = if cols == 2 && rows == 6 { 34 } else { 0 };
+    let total_span_y: i32 = (rows - 1) * row_step + if quad_gap > 0 { 2 * quad_gap } else { 0 };
+    let y_start: i32 = base_y - (total_span_y / 2);
+
+    let idx = drone_idx.min(n - 1) as i32;
+    let col = if cols == 1 { 0 } else { idx % 2 };
+    let row = if cols == 1 { idx } else { idx / 2 };
+    let extra_quad_y = if quad_gap > 0 { (row / 2) * quad_gap } else { 0 };
+    let cx = if cols == 1 {
+        base_x
+    } else {
+        base_x - (col_step / 2) + col * col_step
+    };
+    let cy_lo = ao_ymin.saturating_add(56);
+    let cy_hi = ao_ymax.saturating_sub(56).max(cy_lo);
+    (
+        clamp_u16(cx, ao_xmin.saturating_add(16), ao_xmax.saturating_sub(16)),
+        clamp_u16(y_start + row * row_step + extra_quad_y, cy_lo, cy_hi),
+    )
+}
+
 pub fn configure_and_launch_mission(
     m: &mut SwarmMission,
     cfg: &[u8],
@@ -890,8 +938,12 @@ pub fn configure_and_launch_mission(
     m.command_issued_step = 0;
 
     // Left-to-Right Theater Orientation: Home Base on the LEFT edge, vertically centered!
-    let base_x = if ao_xmax > ao_xmin + 160 {
-        ao_xmin + 72
+    let base_x = if ao_xmax > ao_xmin + 460 {
+        if drone_cnt <= 5 {
+            ao_xmin + 118
+        } else {
+            ao_xmin + 178
+        }
     } else {
         ao_xmin + (ao_xmax - ao_xmin) / 6
     };
@@ -1083,6 +1135,9 @@ pub fn configure_and_launch_mission(
             CAP_NONE
         };
 
+        let (bay_x, bay_y) =
+            home_base_bay_coords(ao_xmin, ao_ymin, ao_xmax, ao_ymax, i, drone_cnt as usize);
+
         let mut d = DroneRecord {
             class_code,
             is_validator,
@@ -1093,12 +1148,12 @@ pub fn configure_and_launch_mission(
             recon_rank: 0,
             recon_team_size: 1,
             assigned_subcell: 0xFF, // Unknown until Recon discovers the target's multi-square shape!
-            x: base_x,
-            y: base_y,
-            prev_x: base_x,
-            prev_y: base_y,
-            goal_x: base_x,
-            goal_y: base_y,
+            x: bay_x,
+            y: bay_y,
+            prev_x: bay_x,
+            prev_y: bay_y,
+            goal_x: bay_x,
+            goal_y: bay_y,
             battery: 100,
             search_pct: 0,
             connected: 1,
@@ -1196,10 +1251,7 @@ pub fn configure_and_launch_mission(
             }
 
             let (fx, fy) = formation_offset(formation, slot, separation);
-            d.x = clamp_u16((base_x as i32) + (fx / 2), ao_xmin + 16, ao_xmax - 16);
-            d.y = clamp_u16((base_y as i32) + fy, ao_ymin + 16, ao_ymax - 16);
-            d.prev_x = d.x;
-            d.prev_y = d.y;
+            // Keep `d.x/d.y/d.prev_x/d.prev_y` at the drone's 2-column Home Base bay `(bay_x, bay_y)`!
             // Steer strictly toward Last Known Intel `(lk_x, lk_y)` — zero knowledge of `actual_x, actual_y`!
             d.goal_x = clamp_u16((m.targets[chosen_t].lk_x as i32) + fx, ao_xmin, ao_xmax);
             d.goal_y = clamp_u16((m.targets[chosen_t].lk_y as i32) + fy, ao_ymin, ao_ymax);
@@ -2367,13 +2419,12 @@ mod tests {
         let mut m = SwarmMission::empty();
         configure_and_launch_mission(&mut m, &cfg[..len], &entropy, 1).unwrap();
 
-        // Verify Home Base is on the LEFT side (`x < 250`, vertically centered around `720`)!
-        assert!(
-            m.drones[0].x < 250 && (m.drones[0].y as i32 - 720).abs() <= 160,
-            "Drones must launch from Left Home Base, got ({}, {})",
-            m.drones[0].x,
-            m.drones[0].y
-        );
+        // Verify every drone starts at its exact Home Base bay on the LEFT side (`x < 300`)!
+        for di in 0..5 {
+            let (bx, by) = home_base_bay_coords(40, 40, 2360, 1400, di, 5);
+            assert_eq!((m.drones[di].x, m.drones[di].y), (bx, by));
+            assert!(m.drones[di].x < 300);
+        }
 
         // At launch, target IS NOT at (1850, 720) and no drone has an assigned subcell yet!
         assert!(
