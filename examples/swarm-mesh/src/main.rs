@@ -80,6 +80,7 @@ pub const DRONE_EXPENDED_DONE: u8 = 7;
 pub const DRONE_BDA_OVERFLIGHT: u8 = 8;
 pub const DRONE_BDA_COMPLETE: u8 = 9;
 pub const DRONE_DISCONNECTED: u8 = 10;
+pub const DRONE_REALLOCATING_TRANSIT: u8 = 11;
 
 // Per-target states
 pub const TGT_UNUSED: u8 = 0;
@@ -123,6 +124,10 @@ pub const EV_SWARM_ACTION_EXECUTED: [u8; 32] =
     event_topic("SwarmActionExecuted(address,uint64,uint64,uint64)");
 pub const EV_TARGET_BDA_ASSESSED: [u8; 32] =
     event_topic("TargetBdaAssessed(address,uint64,uint64,uint64,uint64,uint64)");
+pub const EV_SUBNET_HELP_REQUESTED: [u8; 32] =
+    event_topic("SubnetHelpRequested(address,uint64,uint64,uint64,uint64,uint64)");
+pub const EV_SUBNET_REALLOCATED: [u8; 32] =
+    event_topic("SubnetDroneReallocated(address,uint64,uint64,uint64,uint64,uint64)");
 
 const SEL_ID_OWNER: [u8; 4] = selector("owner()");
 const SEL_ID_IS_DEVICE: [u8; 4] = selector("isOwnerDevice(address)");
@@ -181,34 +186,43 @@ const UNIT_BEARINGS_24: [(i16, i16); 24] = [
 // Target structural hardness by type (1..=8):
 const TARGET_HARDNESS: [u8; 9] = [50, 45, 50, 52, 42, 38, 68, 82, 58];
 
-// Number of connected grid squares (`4` or `5`) per target type (`1..=8`):
-const TARGET_CELL_COUNTS: [u8; 9] = [4, 4, 4, 4, 5, 4, 4, 5, 5];
-
-// Polyomino sub-square offsets `(dx, dy)` in `24x24` grid cells for each target class (`1..=8`):
-// 1: SAM Radar Array -> 4-cell T-shape
-// 2: Mobile C2 Command -> 4-cell L-shape
-// 3: TEL Mobile Launcher -> 4-cell 1x4 Convoy Bar
-// 4: EW Jammer System -> 5-cell + Cross
-// 5: Fuel & Supply Depot -> 4-cell 2x2 Block
-// 6: Armored Column -> 4-cell Z-Echelon
-// 7: Hardened Bunker -> 5-cell U-Fortress
-// 8: Forward Airpad -> 5-cell H-Apron
-const TARGET_POLYOMINOES: [[(i8, i8); 5]; 9] = [
-    [(0, 0), (1, 0), (0, 1), (-1, 0), (0, 0)],
-    [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 0)], // 1: T-shape
-    [(0, 0), (0, -1), (1, 0), (2, 0), (0, 0)],  // 2: L-shape
-    [(-1, 0), (0, 0), (1, 0), (2, 0), (0, 0)],  // 3: 1x4 Bar
-    [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)], // 4: + Cross (5 cells)
-    [(0, 0), (1, 0), (0, 1), (1, 1), (0, 0)],   // 5: 2x2 Block
-    [(-1, 0), (0, 0), (0, 1), (1, 1), (0, 0)],  // 6: Z-Echelon
-    [(0, 0), (-1, 0), (1, 0), (-1, 1), (1, 1)], // 7: U-Fortress (5 cells)
-    [(0, 0), (-1, 0), (1, 0), (-1, -1), (1, -1)], // 8: H-Apron (5 cells)
+// Up to 6 distinct connected grid-square offsets `(dx, dy)` per target class (`1..=8`).
+// At launch, each present target's `unit_count` is randomized in `1..=6` and slices `0..unit_count`:
+// 1: SAM Radar Array -> T-shape + flank
+// 2: Mobile C2 Command -> L-complex
+// 3: TEL Mobile Launcher -> Convoy Bar
+// 4: EW Jammer System -> + Cross + mast
+// 5: Fuel & Supply Depot -> 2x3 Tank Block
+// 6: Armored Column -> Z-Echelon
+// 7: Hardened Bunker -> U-Fortress
+// 8: Forward Airpad -> H-Apron
+const TARGET_POLYOMINOES: [[(i8, i8); 6]; 9] = [
+    [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (2, 0)],
+    [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (2, 0)],  // 1: SAM Radar
+    [(0, 0), (0, -1), (1, 0), (2, 0), (0, 1), (1, -1)],  // 2: Command Post
+    [(0, 0), (-1, 0), (1, 0), (2, 0), (-2, 0), (0, 1)],  // 3: Missile Launcher
+    [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0), (1, -1)], // 4: Jammer Tower
+    [(0, 0), (1, 0), (0, 1), (1, 1), (-1, 0), (-1, 1)],  // 5: Fuel Depot
+    [(0, 0), (-1, 0), (0, 1), (1, 1), (-1, -1), (1, 0)], // 6: Armor Column
+    [(0, 0), (-1, 0), (1, 0), (-1, 1), (1, 1), (0, -1)], // 7: Hardened Bunker
+    [(0, 0), (-1, 0), (1, 0), (-1, -1), (1, -1), (0, 1)], // 8: Forward Airpad
 ];
 
 #[inline]
-pub fn target_cell_count(target_type: u8) -> u8 {
-    let idx = (target_type as usize).min(NUM_TARGET_TYPES as usize);
-    TARGET_CELL_COUNTS[idx].max(1)
+pub fn drone_initial_ammo(class_code: u8, capability: u8) -> u8 {
+    if class_code == CLASS_VALIDATOR {
+        if capability == CAP_ENGAGE_ONLY {
+            3
+        } else if capability == CAP_RECON_AND_ENGAGE {
+            2
+        } else {
+            0
+        }
+    } else if class_code == CLASS_EXPENDABLE {
+        1
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -232,7 +246,7 @@ pub fn target_subcell_world_pos(
     ao_ymax: u16,
 ) -> (u16, u16) {
     let t_idx = (tg.target_type as usize).min(NUM_TARGET_TYPES as usize);
-    let cnt = (TARGET_CELL_COUNTS[t_idx] as usize).max(1);
+    let cnt = (tg.unit_count.max(1).min(6)) as usize;
     let c = cell_idx % cnt;
     let (dx, dy) = TARGET_POLYOMINOES[t_idx][c];
     let (rx, ry) = rotate_cell_offset(dx, dy, tg.rotation);
@@ -251,10 +265,12 @@ pub struct DroneRecord {
     pub capability: u8,
     pub status: u8,
     pub assigned_target: u8,
+    pub origin_target: u8,    // Initial subnet/target `0..7` at launch (detects cross-subnet reallocation)
     pub slot_in_group: u8,
     pub recon_rank: u8,       // 0..K-1 among recon drones on `assigned_target`
     pub recon_team_size: u8,  // K total recon drones on `assigned_target`
-    pub assigned_subcell: u8, // 0..4 non-overlapping target sub-square (0xFF until target is discovered!)
+    pub assigned_subcell: u8, // 0..5 non-overlapping target unit square (0xFF until target is discovered!)
+    pub ammo: u8,             // Remaining onboard munitions (0..=3)
     pub x: u16,
     pub y: u16,
     pub prev_x: u16,
@@ -278,16 +294,20 @@ pub struct TargetRecord {
     pub searched_pct: u8,
     pub sector_mask: u16,
     pub actual_present: u8,
+    pub unit_count: u8,        // Randomized `1..=6` enemy units inside the target area (`0` if vacated)
     pub actual_x: u16,
     pub actual_y: u16,
-    pub rotation: u8,          // 0..3 hidden 90-deg orientation of multi-square footprint
-    pub engaged_cell_mask: u8, // bitmask of distinct sub-squares (0..4) struck during synchronized action
+    pub rotation: u8,          // 0..3 hidden 90-deg orientation of multi-unit footprint
+    pub engaged_cell_mask: u8, // bitmask of distinct units (0..5) struck during synchronized action
     pub hits_applied: u8,
     pub pending_damage_pct: u8,
     pub bda_grade: u8,
     pub bda_damage_pct: u8,
     pub bda_confidence_pct: u8,
     pub bda_assessor_drone: u8,
+    pub help_requested: u8,    // Extra drones/ammo requested from peer subnets (`0` if self-sufficient)
+    pub help_received: u8,     // Reinforcement drones automatically reallocated from peer subnets
+    pub donated_count: u8,     // Surplus drones automatically reallocated to peer subnets
 }
 
 #[derive(Clone, Copy)]
@@ -310,17 +330,17 @@ pub struct SwarmMission {
 
 // Storage layout size:
 // Header: 24 bytes
-// Drones: 16 * 24 = 384 bytes
-// Targets: 8 * 26 = 208 bytes
-// Total = 616 bytes
-const STORAGE_BYTES: usize = 616;
+// Drones: 16 * 26 = 416 bytes
+// Targets: 8 * 30 = 240 bytes
+// Total = 680 bytes
+const STORAGE_BYTES: usize = 680;
 
 // getMissionView layout size:
 // Header: 36 bytes
-// Drones: 16 * 23 = 368 bytes
-// Targets: 8 * 25 = 200 bytes
-// Total = 604 bytes
-pub const VIEW_BYTES: usize = 604;
+// Drones: 16 * 25 = 400 bytes
+// Targets: 8 * 28 = 224 bytes
+// Total = 660 bytes
+pub const VIEW_BYTES: usize = 660;
 
 impl SwarmMission {
     pub fn empty() -> Self {
@@ -330,10 +350,12 @@ impl SwarmMission {
             capability: 0,
             status: DRONE_UNUSED,
             assigned_target: 0xFF,
+            origin_target: 0xFF,
             slot_in_group: 0,
             recon_rank: 0,
             recon_team_size: 1,
             assigned_subcell: 0xFF,
+            ammo: 0,
             x: 0,
             y: 0,
             prev_x: 0,
@@ -355,6 +377,7 @@ impl SwarmMission {
             searched_pct: 0,
             sector_mask: 0,
             actual_present: 0,
+            unit_count: 0,
             actual_x: 1680,
             actual_y: 720,
             rotation: 0,
@@ -365,6 +388,9 @@ impl SwarmMission {
             bda_damage_pct: 0,
             bda_confidence_pct: 0,
             bda_assessor_drone: 0xFF,
+            help_requested: 0,
+            help_received: 0,
+            donated_count: 0,
         };
         Self {
             phase: PHASE_NONE,
@@ -421,7 +447,9 @@ impl SwarmMission {
             b[pos + 21] = d.search_pct;
             b[pos + 22] = d.connected;
             b[pos + 23] = d.assigned_subcell;
-            pos += 24;
+            b[pos + 24] = d.ammo;
+            b[pos + 25] = d.origin_target;
+            pos += 26;
             i += 1;
         }
 
@@ -448,7 +476,11 @@ impl SwarmMission {
             b[pos + 23] = tg.bda_assessor_drone;
             b[pos + 24] = tg.rotation;
             b[pos + 25] = tg.engaged_cell_mask;
-            pos += 26;
+            b[pos + 26] = tg.unit_count;
+            b[pos + 27] = tg.help_requested;
+            b[pos + 28] = tg.help_received;
+            b[pos + 29] = tg.donated_count;
+            pos += 30;
             t += 1;
         }
         b
@@ -494,13 +526,17 @@ impl SwarmMission {
                 search_pct: b[pos + 21],
                 connected: b[pos + 22],
                 assigned_subcell: b[pos + 23],
+                ammo: b[pos + 24],
+                origin_target: b[pos + 25],
             };
-            pos += 24;
+            pos += 26;
             i += 1;
         }
 
         let mut t = 0usize;
         while t < MAX_TARGETS {
+            let actual_present = b[pos + 13];
+            let raw_units = b[pos + 26];
             m.targets[t] = TargetRecord {
                 target_type: b[pos],
                 state: b[pos + 1],
@@ -511,7 +547,12 @@ impl SwarmMission {
                 engage_quota: b[pos + 9],
                 searched_pct: b[pos + 10],
                 sector_mask: u16::from_be_bytes([b[pos + 11], b[pos + 12]]),
-                actual_present: b[pos + 13],
+                actual_present,
+                unit_count: if actual_present == 0 {
+                    0
+                } else {
+                    raw_units.max(1).min(6)
+                },
                 actual_x: u16::from_be_bytes([b[pos + 14], b[pos + 15]]),
                 actual_y: u16::from_be_bytes([b[pos + 16], b[pos + 17]]),
                 hits_applied: b[pos + 18],
@@ -522,8 +563,11 @@ impl SwarmMission {
                 bda_assessor_drone: b[pos + 23],
                 rotation: b[pos + 24],
                 engaged_cell_mask: b[pos + 25],
+                help_requested: b[pos + 27],
+                help_received: b[pos + 28],
+                donated_count: b[pos + 29],
             };
-            pos += 26;
+            pos += 30;
             t += 1;
         }
         Some(m)
@@ -791,7 +835,7 @@ fn pick_split_search_sector(
     99
 }
 
-/// Returns true iff ANY sub-square of `tg`'s multi-square footprint falls within `sweep_r2` of `(cur_x, cur_y)`.
+/// Returns true iff ANY sub-square of `tg`'s `1..=6` randomized units falls within `sweep_r2` of `(cur_x, cur_y)`.
 fn sensor_detects_any_target_subcell(
     tg: &TargetRecord,
     cur_x: u16,
@@ -802,10 +846,10 @@ fn sensor_detects_any_target_subcell(
     ao_xmax: u16,
     ao_ymax: u16,
 ) -> bool {
-    if tg.actual_present == 0 {
+    if tg.actual_present == 0 || tg.unit_count == 0 {
         return false;
     }
-    let cnt = target_cell_count(tg.target_type) as usize;
+    let cnt = tg.unit_count.max(1).min(6) as usize;
     let mut c = 0usize;
     while c < cnt {
         let (cx, cy) = target_subcell_world_pos(tg, c, ao_xmin, ao_ymin, ao_xmax, ao_ymax);
@@ -817,13 +861,13 @@ fn sensor_detects_any_target_subcell(
     false
 }
 
-/// Assigns non-overlapping sub-squares (`0 .. cell_count - 1`) across all live Action-capable drones
-/// allocated to identified target `t_idx`.
+/// Assigns non-overlapping target units (`0 .. unit_count - 1`) across all live Action-capable drones
+/// currently allocated to identified target `t_idx`.
 fn assign_deconflicted_subcells_for_target(m: &mut SwarmMission, t_idx: usize) {
     if t_idx >= (m.target_count as usize) {
         return;
     }
-    let cell_cnt = target_cell_count(m.targets[t_idx].target_type);
+    let cell_cnt = m.targets[t_idx].unit_count.max(1).min(6);
     let mut engage_rank = 0u8;
     let mut i = 0usize;
     while i < (m.drone_count as usize) {
@@ -831,7 +875,7 @@ fn assign_deconflicted_subcells_for_target(m: &mut SwarmMission, t_idx: usize) {
             && m.drones[i].status != DRONE_DISCONNECTED
             && m.drones[i].assigned_target == (t_idx as u8)
         {
-            if drone_can_engage(&m.drones[i]) {
+            if drone_can_engage(&m.drones[i]) && m.drones[i].ammo > 0 {
                 m.drones[i].assigned_subcell = engage_rank % cell_cnt;
                 engage_rank = engage_rank.saturating_add(1);
             } else {
@@ -840,6 +884,26 @@ fn assign_deconflicted_subcells_for_target(m: &mut SwarmMission, t_idx: usize) {
         }
         i += 1;
     }
+}
+
+fn mix_target_seed(entropy: &[u8; 32], t: usize, mission_id: u32) -> [u8; 8] {
+    let base_off = (t * 4) % 25;
+    let w = u64::from_be_bytes([
+        entropy[base_off],
+        entropy[base_off + 1],
+        entropy[base_off + 2],
+        entropy[base_off + 3],
+        entropy[(base_off + 7) % 32],
+        entropy[(base_off + 13) % 32],
+        entropy[(base_off + 19) % 32],
+        entropy[(base_off + 29) % 32],
+    ]);
+    let mut z = w
+        .wrapping_add(((t as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add((mission_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)).to_be_bytes()
 }
 
 /// Exact 2-column Home Base bay coordinates matching `getHomeBaseLayout` in the web client
@@ -973,16 +1037,18 @@ pub fn configure_and_launch_mission(
         let eng_q = cfg[off + 8].max(1).min(MAX_DRONES as u8);
         let hint = cfg[off + 9].min(3);
 
-        let e0 = entropy[(t * 4) % 32];
-        let e1 = entropy[(t * 4 + 1) % 32];
-        let e2 = entropy[(t * 4 + 2) % 32];
+        let sb = mix_target_seed(entropy, t, next_mission_id);
+        let e0 = sb[0];
+        let e1 = sb[1];
+        let e2 = sb[2];
         let rotation = e1 & 0x03;
 
-        let (act_present, act_x, act_y) = if hint == HINT_VACATED_ABSENT {
-            (0u8, 0xFFFFu16, 0xFFFFu16)
+        let (act_present, unit_cnt, act_x, act_y) = if hint == HINT_VACATED_ABSENT {
+            (0u8, 0u8, 0xFFFFu16, 0xFFFFu16)
         } else {
-            // Unpredictable angle (`0..24` -> every 15 deg) and radial offset (`25%..86%` of `err_r`)
-            // so drones NEVER know the target's exact position or orientation before sensor contact!
+            // Unpredictable angle (`0..24` -> every 15 deg), radial offset (`22%..86%` of `err_r`),
+            // AND enemy unit count (`1..=6`) so drones NEVER know the target's position, orientation,
+            // or unit count before sensor contact!
             let bearing_idx = (e0 as usize) % 24;
             let (ux, uy) = UNIT_BEARINGS_24[bearing_idx];
             let pct: i32 = if hint == HINT_PRESENT_INNER_DRIFT {
@@ -993,13 +1059,26 @@ pub fn configure_and_launch_mission(
                 25 + ((e2 as i32) % 62) // 25%..86% of R
             };
             let r_eff = ((err_r as i32) * pct) / 100;
-            // Margin of 56 units inside AO ensures all rotated 36x36 multi-square sub-cells remain cleanly inside AO
-            let margin_x = (ao_xmin + 56).min(ao_xmax / 2);
-            let max_x = ao_xmax.saturating_sub(56).max(margin_x + 1);
-            let margin_y = (ao_ymin + 56).min(ao_ymax / 2);
-            let max_y = ao_ymax.saturating_sub(56).max(margin_y + 1);
+            // Margin of 76 units inside AO ensures all rotated 36x36 multi-unit sub-cells (up to 2 cells out) stay cleanly inside AO
+            let margin_x = (ao_xmin + 76).min(ao_xmax / 2);
+            let max_x = ao_xmax.saturating_sub(76).max(margin_x + 1);
+            let margin_y = (ao_ymin + 76).min(ao_ymax / 2);
+            let max_y = ao_ymax.saturating_sub(76).max(margin_y + 1);
+
+            let mut u_cnt = 1 + ((u16::from_be_bytes([sb[3], sb[4]]) as usize) % 6) as u8;
+            // Single duplicate remix across multi-target missions keeps every target in `1..=6` while reducing identical pairs
+            let mut prev_t = 0usize;
+            while prev_t < t {
+                if m.targets[prev_t].actual_present == 1 && m.targets[prev_t].unit_count == u_cnt {
+                    u_cnt = 1 + ((u16::from_be_bytes([sb[5], sb[6]]) as usize) % 6) as u8;
+                    break;
+                }
+                prev_t += 1;
+            }
+
             (
                 1u8,
+                u_cnt,
                 clamp_u16((lk_x as i32) + ((ux as i32) * r_eff) / 100, margin_x, max_x),
                 clamp_u16((lk_y as i32) + ((uy as i32) * r_eff) / 100, margin_y, max_y),
             )
@@ -1016,6 +1095,7 @@ pub fn configure_and_launch_mission(
             searched_pct: 0,
             sector_mask: 0,
             actual_present: act_present,
+            unit_count: unit_cnt,
             actual_x: act_x,
             actual_y: act_y,
             rotation,
@@ -1030,6 +1110,9 @@ pub fn configure_and_launch_mission(
             bda_damage_pct: 0,
             bda_confidence_pct: 0,
             bda_assessor_drone: 0xFF,
+            help_requested: 0,
+            help_received: 0,
+            donated_count: 0,
         };
         t += 1;
     }
@@ -1144,10 +1227,12 @@ pub fn configure_and_launch_mission(
             capability,
             status: DRONE_TRANSIT_FORMATION,
             assigned_target: 0xFF,
+            origin_target: 0xFF,
             slot_in_group: 0,
             recon_rank: 0,
             recon_team_size: 1,
-            assigned_subcell: 0xFF, // Unknown until Recon discovers the target's multi-square shape!
+            assigned_subcell: 0xFF, // Unknown until Recon discovers the target's randomized 1..=6 units!
+            ammo: drone_initial_ammo(class_code, capability),
             x: bay_x,
             y: bay_y,
             prev_x: bay_x,
@@ -1257,6 +1342,7 @@ pub fn configure_and_launch_mission(
             d.goal_y = clamp_u16((m.targets[chosen_t].lk_y as i32) + fy, ao_ymin, ao_ymax);
         }
 
+        d.origin_target = d.assigned_target;
         m.drones[i] = d;
         i += 1;
     }
@@ -1281,10 +1367,248 @@ pub fn configure_and_launch_mission(
     Ok(())
 }
 
-pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8, u8), i32> {
+#[derive(Clone, Copy)]
+pub struct HelpRequestNotice {
+    pub target_idx: u8,
+    pub unit_count: u8,
+    pub attack_drones: u8,
+    pub deficit_needed: u8,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReallocNotice {
+    pub drone_idx: u8,
+    pub from_target: u8,
+    pub to_target: u8,
+    pub ammo: u8,
+}
+
+pub struct StepTickResult {
+    pub command_issued: bool,
+    pub updated_targets: u8,
+    pub bda_assessed: u8,
+    pub help_count: u8,
+    pub help_notices: [HelpRequestNotice; MAX_TARGETS],
+    pub realloc_count: u8,
+    pub realloc_notices: [ReallocNotice; MAX_DRONES],
+}
+
+impl StepTickResult {
+    fn empty() -> Self {
+        Self {
+            command_issued: false,
+            updated_targets: 0,
+            bda_assessed: 0,
+            help_count: 0,
+            help_notices: [HelpRequestNotice {
+                target_idx: 0,
+                unit_count: 0,
+                attack_drones: 0,
+                deficit_needed: 0,
+            }; MAX_TARGETS],
+            realloc_count: 0,
+            realloc_notices: [ReallocNotice {
+                drone_idx: 0,
+                from_target: 0,
+                to_target: 0,
+                ammo: 0,
+            }; MAX_DRONES],
+        }
+    }
+}
+
+/// Returns `(attack_drones_with_ammo, total_ammo, recon_drones)` among live connected drones on subnet `t_idx`.
+fn subnet_force_stats(m: &SwarmMission, t_idx: usize) -> (u8, u8, u8) {
+    let mut atk = 0u8;
+    let mut ammo = 0u8;
+    let mut rec = 0u8;
+    let mut i = 0usize;
+    while i < (m.drone_count as usize) {
+        let d = &m.drones[i];
+        if d.connected == 1
+            && d.status != DRONE_DISCONNECTED
+            && d.assigned_target == (t_idx as u8)
+        {
+            if drone_can_engage(d) && d.ammo > 0 {
+                atk = atk.saturating_add(1);
+            }
+            ammo = ammo.saturating_add(d.ammo);
+            if drone_can_recon(d) {
+                rec = rec.saturating_add(1);
+            }
+        }
+        i += 1;
+    }
+    (atk, ammo, rec)
+}
+
+/// Subnet-to-Subnet Coordination Engine:
+/// 1. Any subnet whose Recon just discovered `unit_count > min(attack_drones, total_ammo)` broadcasts a
+///    Cross-Subnet Help Request (`SubnetHelpRequested`).
+/// 2. Any other subnet that has ALREADY surveyed its target area (`TGT_IDENTIFIED_LOCKED` or `TGT_NOT_FOUND_EXHAUSTED`)
+///    and has MORE attack drones AND MORE ammo than its own target units automatically reallocates surplus
+///    drone(s) (`SubnetDroneReallocated`) to reinforce the requesting subnet!
+fn coordinate_cross_subnet_reallocation(m: &mut SwarmMission, res: &mut StepTickResult) {
+    let t_cnt = m.target_count as usize;
+    if t_cnt < 2 {
+        return;
+    }
+
+    // Pass A: Broadcast newly discovered subnet deficits
+    let mut t = 0usize;
+    while t < t_cnt {
+        if m.targets[t].state == TGT_IDENTIFIED_LOCKED {
+            let (atk, ammo, _) = subnet_force_stats(m, t);
+            let eff_cap = atk.min(ammo);
+            let units = m.targets[t].unit_count;
+            if units > eff_cap && m.targets[t].help_requested == 0 {
+                let deficit = units - eff_cap;
+                m.targets[t].help_requested = deficit;
+                if (res.help_count as usize) < MAX_TARGETS {
+                    res.help_notices[res.help_count as usize] = HelpRequestNotice {
+                        target_idx: t as u8,
+                        unit_count: units,
+                        attack_drones: atk,
+                        deficit_needed: deficit,
+                    };
+                    res.help_count += 1;
+                }
+            }
+        }
+        t += 1;
+    }
+
+    // Pass B: Automatically reallocate surplus drones from surveyed donor subnets to needy subnets
+    let mut guard = 0usize;
+    while guard < MAX_DRONES {
+        guard += 1;
+
+        // Pick an identified subnet that still has fewer attack drones or less ammo than enemy units
+        let mut req_t: usize = 99;
+        let mut best_deficit: u8 = 0;
+        let mut rt = 0usize;
+        while rt < t_cnt {
+            if m.targets[rt].state == TGT_IDENTIFIED_LOCKED {
+                let (atk, ammo, _) = subnet_force_stats(m, rt);
+                let cap = atk.min(ammo);
+                let units = m.targets[rt].unit_count;
+                if units > cap {
+                    let def = units - cap;
+                    if def > best_deficit {
+                        best_deficit = def;
+                        req_t = rt;
+                    }
+                }
+            }
+            rt += 1;
+        }
+        if req_t >= t_cnt {
+            break;
+        }
+
+        let req_ax = m.targets[req_t].actual_x;
+        let req_ay = m.targets[req_t].actual_y;
+
+        // Search all surveyed donor subnets for the closest surplus attack-capable drone
+        let mut best_donor_t: usize = 99;
+        let mut best_drone_i: usize = 99;
+        let mut best_d2: u32 = u32::MAX;
+
+        let mut dt = 0usize;
+        while dt < t_cnt {
+            if dt != req_t
+                && (m.targets[dt].state == TGT_IDENTIFIED_LOCKED
+                    || m.targets[dt].state == TGT_NOT_FOUND_EXHAUSTED)
+            {
+                let req_units_don = if m.targets[dt].state == TGT_NOT_FOUND_EXHAUSTED {
+                    0u8
+                } else {
+                    m.targets[dt].unit_count
+                };
+                let (don_atk, don_ammo, don_rec) = subnet_force_stats(m, dt);
+
+                if don_atk > req_units_don && don_ammo > req_units_don {
+                    // Scan reverse so surplus wingmen peel off while lead drones keep donor subcells locked
+                    let mut di_rev = m.drone_count as usize;
+                    while di_rev > 0 {
+                        di_rev -= 1;
+                        let d = &m.drones[di_rev];
+                        if d.connected == 1
+                            && d.status != DRONE_DISCONNECTED
+                            && d.assigned_target == (dt as u8)
+                            && drone_can_engage(d)
+                            && d.ammo > 0
+                        {
+                            let after_atk = don_atk.saturating_sub(1);
+                            let after_ammo = don_ammo.saturating_sub(d.ammo);
+                            let keeps_recon_for_bda =
+                                req_units_don == 0 || !drone_can_recon(d) || don_rec > 1;
+                            if after_atk >= req_units_don
+                                && after_ammo >= req_units_don
+                                && keeps_recon_for_bda
+                            {
+                                let d2 = dist_sq(d.x, d.y, req_ax, req_ay);
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    best_donor_t = dt;
+                                    best_drone_i = di_rev;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            dt += 1;
+        }
+
+        if best_drone_i >= (m.drone_count as usize) || best_donor_t >= t_cnt {
+            break;
+        }
+
+        let carried_ammo = m.drones[best_drone_i].ammo;
+        m.drones[best_drone_i].assigned_target = req_t as u8;
+        m.drones[best_drone_i].status = DRONE_REALLOCATING_TRANSIT;
+        m.targets[best_donor_t].donated_count =
+            m.targets[best_donor_t].donated_count.saturating_add(1);
+        m.targets[req_t].help_received = m.targets[req_t].help_received.saturating_add(1);
+
+        assign_deconflicted_subcells_for_target(m, best_donor_t);
+        assign_deconflicted_subcells_for_target(m, req_t);
+
+        if m.drones[best_drone_i].assigned_subcell < 8 {
+            let (cx, cy) = target_subcell_world_pos(
+                &m.targets[req_t],
+                m.drones[best_drone_i].assigned_subcell as usize,
+                m.ao_x_min,
+                m.ao_y_min,
+                m.ao_x_max,
+                m.ao_y_max,
+            );
+            m.drones[best_drone_i].goal_x = cx;
+            m.drones[best_drone_i].goal_y = cy;
+        } else {
+            m.drones[best_drone_i].goal_x = req_ax;
+            m.drones[best_drone_i].goal_y = req_ay;
+        }
+
+        if (res.realloc_count as usize) < MAX_DRONES {
+            res.realloc_notices[res.realloc_count as usize] = ReallocNotice {
+                drone_idx: best_drone_i as u8,
+                from_target: best_donor_t as u8,
+                to_target: req_t as u8,
+                ammo: carried_ammo,
+            };
+            res.realloc_count += 1;
+        }
+    }
+}
+
+pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
+    let mut out_res = StepTickResult::empty();
     if m.phase == PHASE_BDA_SWEEP {
-        let bda_mask = step_bda_overflight_tick(m);
-        return Ok((false, 0, bda_mask));
+        out_res.bda_assessed = step_bda_overflight_tick(m);
+        return Ok(out_res);
     }
     if m.phase != PHASE_INGRESS_AND_SEARCH {
         return Err(-15);
@@ -1293,7 +1617,7 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8, u8), i32> {
     let (v_tot, v_live) = m.validator_counts();
     if v_tot >= 3 && (v_live as u16) * 3 <= (v_tot as u16) * 2 && v_live < 2 {
         m.phase = PHASE_QUORUM_LOST;
-        return Ok((false, 0, 0));
+        return Ok(out_res);
     }
 
     m.step_num = m.step_num.saturating_add(1);
@@ -1411,12 +1735,17 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8, u8), i32> {
                 (ax, ay, hx, hy)
             };
 
+            let spd = if m.drones[i].status == DRONE_REALLOCATING_TRANSIT {
+                325
+            } else {
+                265
+            };
             let (nx, ny) = move_toward_ao(
                 m.drones[i].x,
                 m.drones[i].y,
                 hold_gx,
                 hold_gy,
-                265,
+                spd,
                 m.ao_x_min,
                 m.ao_y_min,
                 m.ao_x_max,
@@ -1426,7 +1755,12 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8, u8), i32> {
             m.drones[i].y = ny;
             m.drones[i].goal_x = sub_gx;
             m.drones[i].goal_y = sub_gy;
-            if dist_sq(nx, ny, hold_gx, hold_gy) <= 115 * 115 {
+            let lock_r2: u32 = if m.drones[i].status == DRONE_REALLOCATING_TRANSIT {
+                145 * 145
+            } else {
+                115 * 115
+            };
+            if dist_sq(nx, ny, hold_gx, hold_gy) <= lock_r2 {
                 m.drones[i].status = DRONE_READY_TARGET_LOCKED;
             }
             i += 1;
@@ -1684,7 +2018,9 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8, u8), i32> {
                         m.drones[d_i].goal_x = cx;
                         m.drones[d_i].goal_y = cy;
                     }
-                    if dist_sq(m.drones[d_i].x, m.drones[d_i].y, ax, ay) <= orbit_r2 {
+                    if m.drones[d_i].status != DRONE_REALLOCATING_TRANSIT
+                        && dist_sq(m.drones[d_i].x, m.drones[d_i].y, ax, ay) <= orbit_r2
+                    {
                         m.drones[d_i].status = DRONE_READY_TARGET_LOCKED;
                     }
                 }
@@ -1694,16 +2030,21 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<(bool, u8, u8), i32> {
         t += 1;
     }
 
+    // 2.5 Cross-Subnet Help Requests & Automatic Surplus Drone/Ammo Reallocation!
+    // Runs BEFORE checking `barrier_progress` so any newly reallocated reinforcement drone flies across
+    // to its new target subnet before `SwarmCommandIssued` triggers synchronized action!
+    coordinate_cross_subnet_reallocation(m, &mut out_res);
+
     // 3. Evaluate Live Subnet Synchronization Barrier -> Emit `SwarmCommandIssued`!
     let (live_assigned, ready_assigned) = m.barrier_progress();
-    let mut command_issued = false;
     if live_assigned > 0 && ready_assigned == live_assigned {
         m.phase = PHASE_COMMAND_ISSUED;
         m.command_issued_step = m.step_num as u16;
-        command_issued = true;
+        out_res.command_issued = true;
     }
+    out_res.updated_targets = updated_targets_mask;
 
-    Ok((command_issued, updated_targets_mask, 0))
+    Ok(out_res)
 }
 
 pub fn execute_on_command_event(m: &mut SwarmMission, salt: u8) -> Result<u8, i32> {
@@ -1723,19 +2064,23 @@ pub fn execute_on_command_event(m: &mut SwarmMission, salt: u8) -> Result<u8, i3
     let mut hits_per_target = [0u8; MAX_TARGETS];
     let mut cell_mask_per_target = [0u8; MAX_TARGETS];
 
+    // Pass 1: Primary synchronized strike (1 round per live attack drone on its assigned unit)
     let mut i = 0usize;
     while i < (m.drone_count as usize) {
         m.drones[i].prev_x = m.drones[i].x;
         m.drones[i].prev_y = m.drones[i].y;
 
-        if m.drones[i].connected == 1 && m.drones[i].status == DRONE_READY_TARGET_LOCKED {
+        if m.drones[i].connected == 1
+            && (m.drones[i].status == DRONE_READY_TARGET_LOCKED
+                || m.drones[i].status == DRONE_REALLOCATING_TRANSIT)
+        {
             let t_idx = m.drones[i].assigned_target as usize;
             if t_idx < (m.target_count as usize)
                 && (m.targets[t_idx].state == TGT_IDENTIFIED_LOCKED
                     || m.targets[t_idx].state == TGT_ENGAGED_AWAITING_BDA)
             {
-                if drone_can_engage(&m.drones[i]) {
-                    let cell_cnt = target_cell_count(m.targets[t_idx].target_type);
+                if drone_can_engage(&m.drones[i]) && m.drones[i].ammo > 0 {
+                    let cell_cnt = m.targets[t_idx].unit_count.max(1).min(6);
                     let sub_idx = if m.drones[i].assigned_subcell < cell_cnt {
                         m.drones[i].assigned_subcell
                     } else {
@@ -1750,11 +2095,11 @@ pub fn execute_on_command_event(m: &mut SwarmMission, salt: u8) -> Result<u8, i3
                         m.ao_x_max,
                         m.ao_y_max,
                     );
-                    // Drone strikes its own distinct sub-square `(cx, cy)` — zero overlap!
                     m.drones[i].x = cx;
                     m.drones[i].y = cy;
                     m.drones[i].goal_x = cx;
                     m.drones[i].goal_y = cy;
+                    m.drones[i].ammo = m.drones[i].ammo.saturating_sub(1);
                     hits_per_target[t_idx] = hits_per_target[t_idx].saturating_add(1);
                     cell_mask_per_target[t_idx] |= 1u8 << sub_idx;
 
@@ -1771,6 +2116,44 @@ pub fn execute_on_command_event(m: &mut SwarmMission, salt: u8) -> Result<u8, i3
         i += 1;
     }
 
+    // Pass 2: If a subnet still had uncovered units (e.g. peer subnets had zero surplus to donate),
+    // surviving multi-round Validators expend remaining onboard ammo against uncovered units!
+    let mut t_fup = 0usize;
+    while t_fup < (m.target_count as usize) {
+        if m.targets[t_fup].state == TGT_IDENTIFIED_LOCKED {
+            let cell_cnt = m.targets[t_fup].unit_count.max(1).min(6);
+            let full_mask: u8 = (1u8 << cell_cnt) - 1;
+            let mut di = 0usize;
+            while di < (m.drone_count as usize) && (cell_mask_per_target[t_fup] & full_mask) != full_mask {
+                if m.drones[di].connected == 1
+                    && m.drones[di].assigned_target == (t_fup as u8)
+                    && m.drones[di].class_code != CLASS_EXPENDABLE
+                    && m.drones[di].status == DRONE_COMMENCED_ACTION
+                    && drone_can_engage(&m.drones[di])
+                {
+                    while m.drones[di].ammo > 0 && (cell_mask_per_target[t_fup] & full_mask) != full_mask {
+                        let mut u = 0u8;
+                        while u < cell_cnt {
+                            if (cell_mask_per_target[t_fup] & (1u8 << u)) == 0 {
+                                break;
+                            }
+                            u += 1;
+                        }
+                        if u < cell_cnt {
+                            m.drones[di].ammo = m.drones[di].ammo.saturating_sub(1);
+                            cell_mask_per_target[t_fup] |= 1u8 << u;
+                            hits_per_target[t_fup] = hits_per_target[t_fup].saturating_add(1);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                di += 1;
+            }
+        }
+        t_fup += 1;
+    }
+
     let mut engaged_targets = 0u8;
     let mut any_awaiting_bda = false;
     let mut t = 0usize;
@@ -1783,19 +2166,23 @@ pub fn execute_on_command_event(m: &mut SwarmMission, salt: u8) -> Result<u8, i3
 
             if hits > 0 {
                 let t_type = (m.targets[t].target_type as usize).min(8);
-                let cell_cnt = (target_cell_count(m.targets[t].target_type) as u16).max(1);
+                let cell_cnt = (m.targets[t].unit_count.max(1).min(6) as u16).max(1);
                 let unique_cells = (cmask.count_ones() as u16).max(1);
                 let hardness = TARGET_HARDNESS[t_type] as u16;
                 let jitter = ((salt.wrapping_add((t as u8) * 17)) % 9) as u16;
 
-                // Deconflicted multi-square disruption: proportional to unique sub-squares struck
-                // plus secondary reinforcement bonus adjusted by target structural hardness!
-                let coverage_score = (unique_cells * 100) / cell_cnt; // 25..100 for 4-cell, 20..100 for 5-cell
+                let coverage_score = (unique_cells * 100) / cell_cnt;
                 let extra_hits = (hits as u16).saturating_sub(unique_cells);
-                let raw_power = coverage_score * 86 + extra_hits * 1400 + jitter * 45;
-                let dmg = (raw_power / (hardness + 32)).min(100) as u8;
+                let dmg = if unique_cells >= cell_cnt {
+                    // 100% of enemy target units directly struck!
+                    (94 + extra_hits * 3 + (jitter % 5)).min(100) as u8
+                } else {
+                    // Partial strike (subnet ran out of drones & ammo and peers had insufficient surplus)
+                    let raw_power = coverage_score * 90 + extra_hits * 700 + jitter * 25;
+                    (raw_power / (84 + (hardness / 4))).min(80).max(20) as u8
+                };
 
-                m.targets[t].pending_damage_pct = dmg.max(24);
+                m.targets[t].pending_damage_pct = dmg;
                 m.targets[t].state = TGT_ENGAGED_AWAITING_BDA;
                 engaged_targets += 1;
                 any_awaiting_bda = true;
@@ -2108,14 +2495,14 @@ fn handle_step_mission(args: &CalldataReader) -> Result<i32, i32> {
         i += 1;
     }
 
-    let (command_issued, updated_targets, bda_assessed) = step_mission_tick(&mut m)?;
+    let step_res = step_mission_tick(&mut m)?;
     save_mission(&identity, &m);
 
     let id_topic = addr_topic(&identity);
 
     let mut t = 0usize;
     while t < (m.target_count as usize) {
-        if (updated_targets & (1 << t)) != 0 {
+        if (step_res.updated_targets & (1 << t)) != 0 {
             let mut ev = [0u8; 32];
             ev[0..8].copy_from_slice(&(m.mission_id as u64).to_be_bytes());
             ev[8..16].copy_from_slice(&(t as u64).to_be_bytes());
@@ -2123,7 +2510,7 @@ fn handle_step_mission(args: &CalldataReader) -> Result<i32, i32> {
             ev[24..32].copy_from_slice(&(m.targets[t].state as u64).to_be_bytes());
             events::emit(&[EV_SEARCH_PROGRESS, id_topic], &ev);
         }
-        if (bda_assessed & (1 << t)) != 0 {
+        if (step_res.bda_assessed & (1 << t)) != 0 {
             let mut ev = [0u8; 40];
             ev[0..8].copy_from_slice(&(m.mission_id as u64).to_be_bytes());
             ev[8..16].copy_from_slice(&(t as u64).to_be_bytes());
@@ -2133,6 +2520,32 @@ fn handle_step_mission(args: &CalldataReader) -> Result<i32, i32> {
             events::emit(&[EV_TARGET_BDA_ASSESSED, id_topic], &ev);
         }
         t += 1;
+    }
+
+    let mut h_idx = 0usize;
+    while h_idx < (step_res.help_count as usize) {
+        let hn = &step_res.help_notices[h_idx];
+        let mut ev = [0u8; 40];
+        ev[0..8].copy_from_slice(&(m.mission_id as u64).to_be_bytes());
+        ev[8..16].copy_from_slice(&(hn.target_idx as u64).to_be_bytes());
+        ev[16..24].copy_from_slice(&(hn.unit_count as u64).to_be_bytes());
+        ev[24..32].copy_from_slice(&(hn.attack_drones as u64).to_be_bytes());
+        ev[32..40].copy_from_slice(&(hn.deficit_needed as u64).to_be_bytes());
+        events::emit(&[EV_SUBNET_HELP_REQUESTED, id_topic], &ev);
+        h_idx += 1;
+    }
+
+    let mut r_idx = 0usize;
+    while r_idx < (step_res.realloc_count as usize) {
+        let rn = &step_res.realloc_notices[r_idx];
+        let mut ev = [0u8; 40];
+        ev[0..8].copy_from_slice(&(m.mission_id as u64).to_be_bytes());
+        ev[8..16].copy_from_slice(&(rn.drone_idx as u64).to_be_bytes());
+        ev[16..24].copy_from_slice(&(rn.from_target as u64).to_be_bytes());
+        ev[24..32].copy_from_slice(&(rn.to_target as u64).to_be_bytes());
+        ev[32..40].copy_from_slice(&(rn.ammo as u64).to_be_bytes());
+        events::emit(&[EV_SUBNET_REALLOCATED, id_topic], &ev);
+        r_idx += 1;
     }
 
     i = 0;
@@ -2150,7 +2563,7 @@ fn handle_step_mission(args: &CalldataReader) -> Result<i32, i32> {
         i += 1;
     }
 
-    if command_issued {
+    if step_res.command_issued {
         let (_, ready_live) = m.barrier_progress();
         let (acq_mask, miss_mask) = m.target_masks();
         let mut ev = [0u8; 32];
@@ -2305,7 +2718,9 @@ fn handle_get_mission_view(args: &CalldataReader) -> Result<i32, i32> {
         } else {
             0xFF
         };
-        pos += 23;
+        out[pos + 23] = d.ammo;
+        out[pos + 24] = d.origin_target;
+        pos += 25;
         i += 1;
     }
 
@@ -2325,7 +2740,7 @@ fn handle_get_mission_view(args: &CalldataReader) -> Result<i32, i32> {
         out[pos + 9] = tg.engage_quota;
         out[pos + 10] = tg.searched_pct;
         out[pos + 11..pos + 13].copy_from_slice(&tg.sector_mask.to_be_bytes());
-        // Strict Fog-of-War at ABI Boundary: hide exact position, rotation, and multi-square cell count until sensor contact!
+        // Strict Fog-of-War at ABI Boundary: hide exact position, rotation, and randomized 1..=6 unit count until sensor contact!
         if discovered {
             out[pos + 13..pos + 15].copy_from_slice(&tg.actual_x.to_be_bytes());
             out[pos + 15..pos + 17].copy_from_slice(&tg.actual_y.to_be_bytes());
@@ -2346,13 +2761,12 @@ fn handle_get_mission_view(args: &CalldataReader) -> Result<i32, i32> {
             out[pos + 21] = 0xFF;
         }
         out[pos + 22] = if discovered { tg.rotation } else { 0xFF };
-        out[pos + 23] = if discovered {
-            target_cell_count(tg.target_type)
-        } else {
-            0
-        };
+        out[pos + 23] = if discovered { tg.unit_count } else { 0 };
         out[pos + 24] = if discovered { tg.engaged_cell_mask } else { 0 };
-        pos += 25;
+        out[pos + 25] = if discovered { tg.help_requested } else { 0 };
+        out[pos + 26] = tg.help_received;
+        out[pos + 27] = tg.donated_count;
+        pos += 28;
         t += 1;
     }
 
@@ -2436,41 +2850,32 @@ mod tests {
         }
 
         for _ in 0..28 {
-            let (cmd, _, _) = step_mission_tick(&mut m).unwrap();
-            if cmd {
+            let sr = step_mission_tick(&mut m).unwrap();
+            if sr.command_issued {
                 break;
             }
         }
         assert_eq!(m.phase, PHASE_COMMAND_ISSUED);
         assert_eq!(m.targets[0].state, TGT_IDENTIFIED_LOCKED);
+        let u_cnt = m.targets[0].unit_count;
+        assert!(
+            (1..=6).contains(&u_cnt),
+            "Target unit_count must be randomized between 1 and 6, got {}",
+            u_cnt
+        );
 
         let mut subcell_bits = 0u8;
         for di in 1..5 {
             let sc = m.drones[di].assigned_subcell;
-            assert!(sc < 4, "Expected valid subcell 0..3, got {}", sc);
+            assert!(sc < u_cnt, "Expected valid subcell 0..{}, got {}", u_cnt - 1, sc);
             subcell_bits |= 1 << sc;
         }
-        assert_eq!(
-            subcell_bits, 0b1111,
-            "4 Action drones on a 4-square target must cover all 4 distinct sub-squares without overlap!"
-        );
+        let expected_primary_cov = (4u8).min(u_cnt);
+        assert_eq!(subcell_bits.count_ones() as u8, expected_primary_cov);
 
         execute_on_command_event(&mut m, 9).unwrap();
-        assert_eq!(m.targets[0].engaged_cell_mask, 0b1111);
-        assert_eq!(m.targets[0].hits_applied, 4);
-
-        for a in 1..5 {
-            for b in (a + 1)..5 {
-                assert!(
-                    m.drones[a].x != m.drones[b].x || m.drones[a].y != m.drones[b].y,
-                    "Action drones {} and {} overlapped at ({}, {})!",
-                    a,
-                    b,
-                    m.drones[a].x,
-                    m.drones[a].y
-                );
-            }
-        }
+        let expected_after_followup = (5u8).min(u_cnt); // 1 Validator (2 ammo) + 3 Pods (1 ammo each) = 5 total ammo
+        assert_eq!(m.targets[0].engaged_cell_mask.count_ones() as u8, expected_after_followup);
     }
 
     #[test]
@@ -2503,9 +2908,9 @@ mod tests {
         let mut m = SwarmMission::empty();
         configure_and_launch_mission(&mut m, &cfg[..len], &entropy, 2).unwrap();
 
-        for _ in 0..34 {
-            let (cmd, _, _) = step_mission_tick(&mut m).unwrap();
-            if cmd {
+        for _ in 0..42 {
+            let sr = step_mission_tick(&mut m).unwrap();
+            if sr.command_issued {
                 break;
             }
         }
@@ -2551,5 +2956,56 @@ mod tests {
         assert_eq!(m.drones[1].assigned_target, 1);
         assert_eq!(m.drones[2].assigned_target, 0);
         assert_eq!(m.drones[3].assigned_target, 2);
+    }
+
+    #[test]
+    fn cross_subnet_help_request_and_automatic_surplus_reallocation() {
+        // Subnet 1 (T1) starts with 2 Recon+Attack drones; Subnet 2 (T2) starts with 5 Recon+Attack drones!
+        let drones = [
+            (CLASS_VALIDATOR, (1 << 4) | CAP_RECON_AND_ENGAGE),
+            (CLASS_VALIDATOR, (1 << 4) | CAP_RECON_AND_ENGAGE),
+            (CLASS_VALIDATOR, (2 << 4) | CAP_RECON_AND_ENGAGE),
+            (CLASS_VALIDATOR, (2 << 4) | CAP_RECON_AND_ENGAGE),
+            (CLASS_VALIDATOR, (2 << 4) | CAP_RECON_AND_ENGAGE),
+            (CLASS_VALIDATOR, (2 << 4) | CAP_RECON_AND_ENGAGE),
+            (CLASS_VALIDATOR, (2 << 4) | CAP_RECON_AND_ENGAGE),
+        ];
+        let targets = [
+            (1, 1540, 380, 180, 2, 2, HINT_PRESENT_UNKNOWN_POS),
+            (3, 1620, 980, 180, 5, 5, HINT_PRESENT_UNKNOWN_POS),
+        ];
+        let (cfg, len) = build_cfg(&drones, &targets, FORM_DIAMOND, 88);
+        let entropy = [0x77u8; 32];
+        let mut m = SwarmMission::empty();
+        configure_and_launch_mission(&mut m, &cfg[..len], &entropy, 42).unwrap();
+
+        // Force T1 = 5 enemy units (deficit of +3 vs 2 drones!) and T2 = 2 enemy units (surplus of +3 vs 5 drones!)
+        m.targets[0].unit_count = 5;
+        m.targets[1].unit_count = 2;
+
+        let mut total_help_events = 0u8;
+        let mut total_realloc_events = 0u8;
+        for _ in 0..32 {
+            let sr = step_mission_tick(&mut m).unwrap();
+            total_help_events += sr.help_count;
+            total_realloc_events += sr.realloc_count;
+            if sr.command_issued {
+                break;
+            }
+        }
+
+        assert_eq!(m.phase, PHASE_COMMAND_ISSUED);
+        assert_eq!(total_help_events, 1);
+        assert_eq!(m.targets[0].help_requested, 3);
+        assert_eq!(m.targets[0].help_received, 3);
+        assert_eq!(m.targets[1].donated_count, 3);
+        assert_eq!(total_realloc_events, 3);
+
+        // Execute strike and verify all 5 units of T1 AND both 2 units of T2 are struck!
+        execute_on_command_event(&mut m, 5).unwrap();
+        assert_eq!(m.targets[0].engaged_cell_mask, 0b1_1111);
+        assert_eq!(m.targets[1].engaged_cell_mask, 0b11);
+        assert!(m.targets[0].pending_damage_pct >= 94);
+        assert!(m.targets[1].pending_damage_pct >= 94);
     }
 }
