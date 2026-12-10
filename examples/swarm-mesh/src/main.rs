@@ -38,7 +38,9 @@ pub const MAX_DRONES: usize = 16;
 pub const MAX_TARGETS: usize = 8;
 pub const COORD_X_MAX: u16 = 2400;
 pub const COORD_Y_MAX: u16 = 1440;
-pub const SENSOR_RADIUS: u16 = 88;
+pub const SENSOR_RADIUS: u16 = 44;
+pub const RECON_SENSOR_RADIUS: u16 = 56;
+pub const RECON_SEARCH_SPEED: u16 = 118;
 pub const TARGET_CELL_SIZE: i32 = 36;
 pub const NUM_TARGET_TYPES: u8 = 8;
 
@@ -186,27 +188,8 @@ const UNIT_BEARINGS_24: [(i16, i16); 24] = [
 // Target structural hardness by type (1..=8):
 const TARGET_HARDNESS: [u8; 9] = [50, 45, 50, 52, 42, 38, 68, 82, 58];
 
-// Up to 6 distinct connected grid-square offsets `(dx, dy)` per target class (`1..=8`).
-// At launch, each present target's `unit_count` is randomized in `1..=6` and slices `0..unit_count`:
-// 1: SAM Radar Array -> T-shape + flank
-// 2: Mobile C2 Command -> L-complex
-// 3: TEL Mobile Launcher -> Convoy Bar
-// 4: EW Jammer System -> + Cross + mast
-// 5: Fuel & Supply Depot -> 2x3 Tank Block
-// 6: Armored Column -> Z-Echelon
-// 7: Hardened Bunker -> U-Fortress
-// 8: Forward Airpad -> H-Apron
-const TARGET_POLYOMINOES: [[(i8, i8); 6]; 9] = [
-    [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (2, 0)],
-    [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (2, 0)],  // 1: SAM Radar
-    [(0, 0), (0, -1), (1, 0), (2, 0), (0, 1), (1, -1)],  // 2: Command Post
-    [(0, 0), (-1, 0), (1, 0), (2, 0), (-2, 0), (0, 1)],  // 3: Missile Launcher
-    [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0), (1, -1)], // 4: Jammer Tower
-    [(0, 0), (1, 0), (0, 1), (1, 1), (-1, 0), (-1, 1)],  // 5: Fuel Depot
-    [(0, 0), (-1, 0), (0, 1), (1, 1), (-1, -1), (1, 0)], // 6: Armor Column
-    [(0, 0), (-1, 0), (1, 0), (-1, 1), (1, 1), (0, -1)], // 7: Hardened Bunker
-    [(0, 0), (-1, 0), (1, 0), (-1, -1), (1, -1), (0, 1)], // 8: Forward Airpad
-];
+// Odd coprime strides modulo 16 so `0..unit_count` (`1..=6`) map to guaranteed distinct polar sectors across the target zone
+const DISPERSED_STRIDES: [usize; 8] = [3, 5, 7, 9, 11, 13, 5, 11];
 
 #[inline]
 pub fn drone_initial_ammo(class_code: u8, capability: u8) -> u8 {
@@ -226,15 +209,11 @@ pub fn drone_initial_ammo(class_code: u8, capability: u8) -> u8 {
 }
 
 #[inline]
-pub fn rotate_cell_offset(dx: i8, dy: i8, rotation: u8) -> (i32, i32) {
-    let x = dx as i32;
-    let y = dy as i32;
-    match rotation & 0x03 {
-        1 => (-y, x),
-        2 => (-x, -y),
-        3 => (y, -x),
-        _ => (x, y),
-    }
+pub fn target_unit_sector_idx(tg: &TargetRecord, cell_idx: usize) -> usize {
+    let seed = tg.unit_seed as usize;
+    let start = seed & 15;
+    let stride = DISPERSED_STRIDES[(seed >> 4) & 7];
+    (start + (cell_idx % 6) * stride) & 15
 }
 
 pub fn target_subcell_world_pos(
@@ -245,17 +224,27 @@ pub fn target_subcell_world_pos(
     ao_xmax: u16,
     ao_ymax: u16,
 ) -> (u16, u16) {
-    let t_idx = (tg.target_type as usize).min(NUM_TARGET_TYPES as usize);
     let cnt = (tg.unit_count.max(1).min(6)) as usize;
     let c = cell_idx % cnt;
-    let (dx, dy) = TARGET_POLYOMINOES[t_idx][c];
-    let (rx, ry) = rotate_cell_offset(dx, dy, tg.rotation);
-    let wx = (tg.actual_x as i32) + rx * TARGET_CELL_SIZE;
-    let wy = (tg.actual_y as i32) + ry * TARGET_CELL_SIZE;
-    (
-        clamp_u16(wx, ao_xmin, ao_xmax),
-        clamp_u16(wy, ao_ymin, ao_ymax),
-    )
+    let sec = target_unit_sector_idx(tg, c);
+    let (ox, oy) = SECTOR_OFFSETS_16[sec];
+    let r = tg.error_radius as i32;
+    let base_wx = (tg.lk_x as i32) + (ox as i32 * r) / 100;
+    let base_wy = (tg.lk_y as i32) + (oy as i32 * r) / 100;
+
+    // Organic local offset (`12..20` units) inside the sector so dispersed units sit naturally within `RECON_SENSOR_RADIUS (56)`
+    let seed = tg.unit_seed as usize;
+    let b_idx = ((seed >> 7) + c * 7 + (tg.rotation as usize) * 3) % 24;
+    let (ux, uy) = UNIT_BEARINGS_24[b_idx];
+    let jitter_r: i32 = 12 + (((seed >> 11) + c * 5) % 9) as i32;
+    let wx = base_wx + ((ux as i32) * jitter_r) / 100;
+    let wy = base_wy + ((uy as i32) * jitter_r) / 100;
+
+    let pad_x = ao_xmin.saturating_add(44).min(ao_xmax / 2);
+    let max_x = ao_xmax.saturating_sub(44).max(pad_x + 1);
+    let pad_y = ao_ymin.saturating_add(44).min(ao_ymax / 2);
+    let max_y = ao_ymax.saturating_sub(44).max(pad_y + 1);
+    (clamp_u16(wx, pad_x, max_x), clamp_u16(wy, pad_y, max_y))
 }
 
 #[derive(Clone, Copy)]
@@ -308,6 +297,8 @@ pub struct TargetRecord {
     pub help_requested: u8,    // Extra drones/ammo requested from peer subnets (`0` if self-sufficient)
     pub help_received: u8,     // Reinforcement drones automatically reallocated from peer subnets
     pub donated_count: u8,     // Surplus drones automatically reallocated to peer subnets
+    pub discovered_unit_mask: u8, // Bitmask (`0..5`) of dispersed units uncovered progressively during sweep
+    pub unit_seed: u16,        // Hidden per-target sector-dispersion seed
 }
 
 #[derive(Clone, Copy)]
@@ -331,16 +322,16 @@ pub struct SwarmMission {
 // Storage layout size:
 // Header: 24 bytes
 // Drones: 16 * 26 = 416 bytes
-// Targets: 8 * 30 = 240 bytes
-// Total = 680 bytes
-const STORAGE_BYTES: usize = 680;
+// Targets: 8 * 33 = 264 bytes
+// Total = 704 bytes
+const STORAGE_BYTES: usize = 704;
 
 // getMissionView layout size:
 // Header: 36 bytes
 // Drones: 16 * 25 = 400 bytes
-// Targets: 8 * 28 = 224 bytes
-// Total = 660 bytes
-pub const VIEW_BYTES: usize = 660;
+// Targets: 8 * 53 = 424 bytes
+// Total = 860 bytes
+pub const VIEW_BYTES: usize = 860;
 
 impl SwarmMission {
     pub fn empty() -> Self {
@@ -391,6 +382,8 @@ impl SwarmMission {
             help_requested: 0,
             help_received: 0,
             donated_count: 0,
+            discovered_unit_mask: 0,
+            unit_seed: 0,
         };
         Self {
             phase: PHASE_NONE,
@@ -480,7 +473,9 @@ impl SwarmMission {
             b[pos + 27] = tg.help_requested;
             b[pos + 28] = tg.help_received;
             b[pos + 29] = tg.donated_count;
-            pos += 30;
+            b[pos + 30] = tg.discovered_unit_mask;
+            b[pos + 31..pos + 33].copy_from_slice(&tg.unit_seed.to_be_bytes());
+            pos += 33;
             t += 1;
         }
         b
@@ -566,8 +561,10 @@ impl SwarmMission {
                 help_requested: b[pos + 27],
                 help_received: b[pos + 28],
                 donated_count: b[pos + 29],
+                discovered_unit_mask: b[pos + 30],
+                unit_seed: u16::from_be_bytes([b[pos + 31], b[pos + 32]]),
             };
-            pos += 30;
+            pos += 33;
             t += 1;
         }
         Some(m)
@@ -835,32 +832,6 @@ fn pick_split_search_sector(
     99
 }
 
-/// Returns true iff ANY sub-square of `tg`'s `1..=6` randomized units falls within `sweep_r2` of `(cur_x, cur_y)`.
-fn sensor_detects_any_target_subcell(
-    tg: &TargetRecord,
-    cur_x: u16,
-    cur_y: u16,
-    sweep_r2: u32,
-    ao_xmin: u16,
-    ao_ymin: u16,
-    ao_xmax: u16,
-    ao_ymax: u16,
-) -> bool {
-    if tg.actual_present == 0 || tg.unit_count == 0 {
-        return false;
-    }
-    let cnt = tg.unit_count.max(1).min(6) as usize;
-    let mut c = 0usize;
-    while c < cnt {
-        let (cx, cy) = target_subcell_world_pos(tg, c, ao_xmin, ao_ymin, ao_xmax, ao_ymax);
-        if dist_sq(cur_x, cur_y, cx, cy) <= sweep_r2 {
-            return true;
-        }
-        c += 1;
-    }
-    false
-}
-
 /// Assigns non-overlapping target units (`0 .. unit_count - 1`) across all live Action-capable drones
 /// currently allocated to identified target `t_idx`.
 fn assign_deconflicted_subcells_for_target(m: &mut SwarmMission, t_idx: usize) {
@@ -1038,33 +1009,13 @@ pub fn configure_and_launch_mission(
         let hint = cfg[off + 9].min(3);
 
         let sb = mix_target_seed(entropy, t, next_mission_id);
-        let e0 = sb[0];
         let e1 = sb[1];
-        let e2 = sb[2];
         let rotation = e1 & 0x03;
+        let u_seed = u16::from_be_bytes([sb[6], sb[7]]) ^ ((next_mission_id as u16).wrapping_mul(257));
 
-        let (act_present, unit_cnt, act_x, act_y) = if hint == HINT_VACATED_ABSENT {
-            (0u8, 0u8, 0xFFFFu16, 0xFFFFu16)
+        let (act_present, unit_cnt) = if hint == HINT_VACATED_ABSENT {
+            (0u8, 0u8)
         } else {
-            // Unpredictable angle (`0..24` -> every 15 deg), radial offset (`22%..86%` of `err_r`),
-            // AND enemy unit count (`1..=6`) so drones NEVER know the target's position, orientation,
-            // or unit count before sensor contact!
-            let bearing_idx = (e0 as usize) % 24;
-            let (ux, uy) = UNIT_BEARINGS_24[bearing_idx];
-            let pct: i32 = if hint == HINT_PRESENT_INNER_DRIFT {
-                22 + ((e2 as i32) % 38) // 22%..59% of R
-            } else if hint == HINT_PRESENT_OUTER_DRIFT {
-                52 + ((e2 as i32) % 35) // 52%..86% of R
-            } else {
-                25 + ((e2 as i32) % 62) // 25%..86% of R
-            };
-            let r_eff = ((err_r as i32) * pct) / 100;
-            // Margin of 76 units inside AO ensures all rotated 36x36 multi-unit sub-cells (up to 2 cells out) stay cleanly inside AO
-            let margin_x = (ao_xmin + 76).min(ao_xmax / 2);
-            let max_x = ao_xmax.saturating_sub(76).max(margin_x + 1);
-            let margin_y = (ao_ymin + 76).min(ao_ymax / 2);
-            let max_y = ao_ymax.saturating_sub(76).max(margin_y + 1);
-
             let mut u_cnt = 1 + ((u16::from_be_bytes([sb[3], sb[4]]) as usize) % 6) as u8;
             // Single duplicate remix across multi-target missions keeps every target in `1..=6` while reducing identical pairs
             let mut prev_t = 0usize;
@@ -1075,13 +1026,7 @@ pub fn configure_and_launch_mission(
                 }
                 prev_t += 1;
             }
-
-            (
-                1u8,
-                u_cnt,
-                clamp_u16((lk_x as i32) + ((ux as i32) * r_eff) / 100, margin_x, max_x),
-                clamp_u16((lk_y as i32) + ((uy as i32) * r_eff) / 100, margin_y, max_y),
-            )
+            (1u8, u_cnt)
         };
 
         m.targets[t] = TargetRecord {
@@ -1096,8 +1041,8 @@ pub fn configure_and_launch_mission(
             sector_mask: 0,
             actual_present: act_present,
             unit_count: unit_cnt,
-            actual_x: act_x,
-            actual_y: act_y,
+            actual_x: if act_present == 0 { 0xFFFFu16 } else { lk_x },
+            actual_y: if act_present == 0 { 0xFFFFu16 } else { lk_y },
             rotation,
             engaged_cell_mask: 0,
             hits_applied: 0,
@@ -1113,7 +1058,24 @@ pub fn configure_and_launch_mission(
             help_requested: 0,
             help_received: 0,
             donated_count: 0,
+            discovered_unit_mask: 0,
+            unit_seed: u_seed,
         };
+
+        if act_present == 1 && unit_cnt > 0 {
+            let mut sum_x: u32 = 0;
+            let mut sum_y: u32 = 0;
+            let mut c = 0usize;
+            while c < (unit_cnt as usize) {
+                let (ux, uy) =
+                    target_subcell_world_pos(&m.targets[t], c, ao_xmin, ao_ymin, ao_xmax, ao_ymax);
+                sum_x += ux as u32;
+                sum_y += uy as u32;
+                c += 1;
+            }
+            m.targets[t].actual_x = (sum_x / (unit_cnt as u32)) as u16;
+            m.targets[t].actual_y = (sum_y / (unit_cnt as u32)) as u16;
+        }
         t += 1;
     }
 
@@ -1637,11 +1599,32 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
         }
         idx += 1;
     }
+    // Fallback searcher ranking if a custom subnet has 0 Recon-capable drones
+    let mut fallback_search_per_t = [0u8; MAX_TARGETS];
+    idx = 0;
+    while idx < (m.drone_count as usize) {
+        let ti = m.drones[idx].assigned_target as usize;
+        if m.drones[idx].connected == 1
+            && m.drones[idx].status != DRONE_DISCONNECTED
+            && m.drones[idx].class_code != CLASS_REPEATER
+            && ti < (m.target_count as usize)
+            && live_recon_per_t[ti] == 0
+        {
+            m.drones[idx].recon_rank = fallback_search_per_t[ti];
+            fallback_search_per_t[ti] = fallback_search_per_t[ti].saturating_add(1);
+        }
+        idx += 1;
+    }
     idx = 0;
     while idx < (m.drone_count as usize) {
         let ti = m.drones[idx].assigned_target as usize;
         if ti < (m.target_count as usize) {
-            m.drones[idx].recon_team_size = live_recon_per_t[ti].max(1);
+            let team = if live_recon_per_t[ti] > 0 {
+                live_recon_per_t[ti]
+            } else {
+                fallback_search_per_t[ti]
+            };
+            m.drones[idx].recon_team_size = team.max(1);
         }
         idx += 1;
     }
@@ -1809,8 +1792,9 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
             continue;
         }
 
+        let is_active_searcher = can_rec || live_recon_per_t[t_idx] == 0;
         if m.drones[i].status == DRONE_TRANSIT_FORMATION {
-            let (entry_gx, entry_gy) = if err_r > SENSOR_RADIUS && can_rec {
+            let (entry_gx, entry_gy) = if err_r > RECON_SENSOR_RADIUS && is_active_searcher {
                 let entry_sec = outer_start_sector(
                     m.drones[i].recon_rank as usize,
                     m.drones[i].recon_team_size as usize,
@@ -1839,10 +1823,8 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
             m.drones[i].goal_x = entry_gx;
             m.drones[i].goal_y = entry_gy;
 
-            let reach_r = (err_r as u32 + 76) * (err_r as u32 + 76);
-            if dist_sq(nx, ny, entry_gx, entry_gy) <= 95 * 95
-                || dist_sq(nx, ny, lk_x, lk_y) <= reach_r
-            {
+            // Transition to sweep speed (`RECON_SEARCH_SPEED = 118`) once arriving at the assigned entry sector!
+            if dist_sq(nx, ny, entry_gx, entry_gy) <= 68 * 68 {
                 m.drones[i].status = DRONE_SEARCHING_RADIUS;
                 if m.targets[t_idx].state == TGT_INTEL_PENDING {
                     m.targets[t_idx].state = TGT_SEARCHING_AREA;
@@ -1861,9 +1843,6 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
 
             if chosen_sec < 16 {
                 inflight_claimed[t_idx] |= 1u16 << chosen_sec;
-                if chosen_sec < 12 {
-                    inflight_claimed[t_idx] |= 1u16 << ((chosen_sec + 1) % 12);
-                }
 
                 let (sx, sy) = target_sector_point(m, t_idx, chosen_sec);
                 let (nx, ny) = move_toward_ao(
@@ -1871,7 +1850,7 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
                     m.drones[i].y,
                     sx,
                     sy,
-                    260,
+                    RECON_SEARCH_SPEED,
                     m.ao_x_min,
                     m.ao_y_min,
                     m.ao_x_max,
@@ -1884,20 +1863,21 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
             }
         }
 
-        // Sensor physics check: sweep polar checkpoints & detect target ONLY if a sub-square is in sensor range!
+        // Sensor physics check (`56m` compact Recon footprint): sweep polar checkpoints & progressively
+        // uncover dispersed enemy units as each drone's sensor passes over them!
         let cur_x = m.drones[i].x;
         let cur_y = m.drones[i].y;
-        let eff_sensor = if can_rec {
-            SENSOR_RADIUS + 32 // 120 units
+        let eff_sensor: u16 = if can_rec {
+            RECON_SENSOR_RADIUS // 56 units (~53% smaller than previous 120!)
         } else {
-            SENSOR_RADIUS - 16 // 72 units
+            48
         };
         let sweep_r2 = (eff_sensor as u32) * (eff_sensor as u32);
 
         if err_r <= eff_sensor && dist_sq(cur_x, cur_y, lk_x, lk_y) <= sweep_r2 {
             m.targets[t_idx].sector_mask = 0xFFFF;
             updated_targets_mask |= 1 << t_idx;
-        } else if m.drones[i].status == DRONE_SEARCHING_RADIUS {
+        } else if is_active_searcher {
             let mut check_s = 0usize;
             let mut newly_swept = 0u8;
             while check_s < 16 {
@@ -1911,6 +1891,9 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
                 check_s += 1;
             }
             if newly_swept > 0 {
+                if m.targets[t_idx].state == TGT_INTEL_PENDING {
+                    m.targets[t_idx].state = TGT_SEARCHING_AREA;
+                }
                 m.drones[i].search_pct = m
                     .drones[i]
                     .search_pct
@@ -1920,44 +1903,42 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
             }
         }
 
-        if m.targets[t_idx].state != TGT_IDENTIFIED_LOCKED
-            && sensor_detects_any_target_subcell(
-                &m.targets[t_idx],
-                cur_x,
-                cur_y,
-                sweep_r2,
-                m.ao_x_min,
-                m.ao_y_min,
-                m.ao_x_max,
-                m.ao_y_max,
-            )
-        {
-            // Target discovered by onboard sensor! Reveal multi-square target picture & partition sub-cells across subnet!
-            m.targets[t_idx].state = TGT_IDENTIFIED_LOCKED;
-            assign_deconflicted_subcells_for_target(m, t_idx);
-            m.drones[i].status = DRONE_READY_TARGET_LOCKED;
-            if drone_can_engage(&m.drones[i]) && m.drones[i].assigned_subcell < 8 {
-                let (cx, cy) = target_subcell_world_pos(
-                    &m.targets[t_idx],
-                    m.drones[i].assigned_subcell as usize,
-                    m.ao_x_min,
-                    m.ao_y_min,
-                    m.ao_x_max,
-                    m.ao_y_max,
-                );
-                m.drones[i].goal_x = cx;
-                m.drones[i].goal_y = cy;
-            } else {
-                m.drones[i].goal_x = m.targets[t_idx].actual_x;
-                m.drones[i].goal_y = m.targets[t_idx].actual_y;
+        // Progressively uncover individual dispersed enemy units (`0..unit_count`) as sensors sweep their sector!
+        // Note: Total enemy strength is NOT locked until the subnet completes sweeping all 16 sectors (`0xFFFF`),
+        // because under fog-of-war additional enemy units could still be hiding in unswept wedges!
+        if m.targets[t_idx].actual_present == 1 && m.targets[t_idx].unit_count > 0 {
+            let u_cnt = m.targets[t_idx].unit_count.min(6) as usize;
+            let mut u = 0usize;
+            while u < u_cnt {
+                let bit = 1u8 << u;
+                if (m.targets[t_idx].discovered_unit_mask & bit) == 0 {
+                    let (ux, uy) = target_subcell_world_pos(
+                        &m.targets[t_idx],
+                        u,
+                        m.ao_x_min,
+                        m.ao_y_min,
+                        m.ao_x_max,
+                        m.ao_y_max,
+                    );
+                    let u_sec = target_unit_sector_idx(&m.targets[t_idx], u);
+                    if dist_sq(cur_x, cur_y, ux, uy) <= sweep_r2
+                        || (m.targets[t_idx].sector_mask & (1u16 << u_sec)) != 0
+                    {
+                        m.targets[t_idx].discovered_unit_mask |= bit;
+                        if m.targets[t_idx].state == TGT_INTEL_PENDING {
+                            m.targets[t_idx].state = TGT_SEARCHING_AREA;
+                        }
+                        updated_targets_mask |= 1 << t_idx;
+                    }
+                }
+                u += 1;
             }
-            updated_targets_mask |= 1 << t_idx;
         }
 
         i += 1;
     }
 
-    // 2. Update target `searched_pct` & promote holding teammates when target is identified or 100% swept!
+    // 2. Update target `searched_pct` & confirm total enemy count (`TGT_IDENTIFIED_LOCKED`) once 100% of sectors are swept!
     let mut t = 0usize;
     while t < (m.target_count as usize) {
         let swept_bits = m.targets[t].sector_mask.count_ones() as u16;
@@ -1966,24 +1947,21 @@ pub fn step_mission_tick(m: &mut SwarmMission) -> Result<StepTickResult, i32> {
             m.targets[t].searched_pct = pct;
             updated_targets_mask |= 1 << t;
         }
-        if m.targets[t].state == TGT_IDENTIFIED_LOCKED && m.targets[t].searched_pct == 0 {
-            m.targets[t].searched_pct = 100;
-        }
 
         if m.targets[t].state != TGT_IDENTIFIED_LOCKED
             && m.targets[t].state != TGT_ENGAGED_AWAITING_BDA
             && m.targets[t].state != TGT_BDA_ASSESSED
             && m.targets[t].sector_mask == 0xFFFF
         {
-            // Safety catch: if `actual_present == 1` and all 16 polar sectors were 100% swept,
-            // the target inside the error circle has certainly been uncovered!
+            m.targets[t].searched_pct = 100;
             if m.targets[t].actual_present == 1 {
+                let full_mask = (1u8 << m.targets[t].unit_count.min(6)) - 1;
+                m.targets[t].discovered_unit_mask = full_mask;
                 m.targets[t].state = TGT_IDENTIFIED_LOCKED;
                 assign_deconflicted_subcells_for_target(m, t);
                 updated_targets_mask |= 1 << t;
             } else {
                 m.targets[t].state = TGT_NOT_FOUND_EXHAUSTED;
-                m.targets[t].searched_pct = 100;
                 m.targets[t].bda_grade = BDA_TARGET_ABSENT;
                 updated_targets_mask |= 1 << t;
 
@@ -2761,12 +2739,37 @@ fn handle_get_mission_view(args: &CalldataReader) -> Result<i32, i32> {
             out[pos + 21] = 0xFF;
         }
         out[pos + 22] = if discovered { tg.rotation } else { 0xFF };
-        out[pos + 23] = if discovered { tg.unit_count } else { 0 };
+        out[pos + 23] = if discovered {
+            tg.unit_count
+        } else {
+            tg.discovered_unit_mask.count_ones() as u8
+        };
         out[pos + 24] = if discovered { tg.engaged_cell_mask } else { 0 };
         out[pos + 25] = if discovered { tg.help_requested } else { 0 };
         out[pos + 26] = tg.help_received;
         out[pos + 27] = tg.donated_count;
-        pos += 28;
+        out[pos + 28] = tg.discovered_unit_mask;
+
+        // Progressive Fog-of-War Unit Coordinates (`6 * 4 = 24` bytes):
+        // Reveal ONLY the dispersed units (`0..unit_count`) whose sectors have actually been swept!
+        let mut u = 0usize;
+        while u < 6 {
+            let u_off = pos + 29 + u * 4;
+            let is_unit_revealed = tg.actual_present == 1
+                && (u as u8) < tg.unit_count
+                && (discovered || (tg.discovered_unit_mask & (1u8 << u)) != 0);
+            if is_unit_revealed {
+                let (ux, uy) =
+                    target_subcell_world_pos(tg, u, m.ao_x_min, m.ao_y_min, m.ao_x_max, m.ao_y_max);
+                out[u_off..u_off + 2].copy_from_slice(&ux.to_be_bytes());
+                out[u_off + 2..u_off + 4].copy_from_slice(&uy.to_be_bytes());
+            } else {
+                out[u_off..u_off + 2].copy_from_slice(&0xFFFFu16.to_be_bytes());
+                out[u_off + 2..u_off + 4].copy_from_slice(&0xFFFFu16.to_be_bytes());
+            }
+            u += 1;
+        }
+        pos += 53;
         t += 1;
     }
 
@@ -2849,12 +2852,22 @@ mod tests {
             assert_eq!(m.drones[di].assigned_subcell, 0xFF);
         }
 
-        for _ in 0..28 {
+        // Verify progressive multi-step search sweep & dispersed units!
+        let mut search_steps_in_zone = 0usize;
+        for _ in 0..40 {
             let sr = step_mission_tick(&mut m).unwrap();
+            if m.targets[0].searched_pct > 0 && m.targets[0].searched_pct < 100 {
+                search_steps_in_zone += 1;
+            }
             if sr.command_issued {
                 break;
             }
         }
+        assert!(
+            search_steps_in_zone >= 3,
+            "Drones must spend multiple visible steps sweeping the search pattern, got {}",
+            search_steps_in_zone
+        );
         assert_eq!(m.phase, PHASE_COMMAND_ISSUED);
         assert_eq!(m.targets[0].state, TGT_IDENTIFIED_LOCKED);
         let u_cnt = m.targets[0].unit_count;
@@ -2863,6 +2876,7 @@ mod tests {
             "Target unit_count must be randomized between 1 and 6, got {}",
             u_cnt
         );
+        assert_eq!(m.targets[0].discovered_unit_mask, (1u8 << u_cnt) - 1);
 
         let mut subcell_bits = 0u8;
         for di in 1..5 {
@@ -2908,7 +2922,7 @@ mod tests {
         let mut m = SwarmMission::empty();
         configure_and_launch_mission(&mut m, &cfg[..len], &entropy, 2).unwrap();
 
-        for _ in 0..42 {
+        for _ in 0..64 {
             let sr = step_mission_tick(&mut m).unwrap();
             if sr.command_issued {
                 break;
@@ -2985,7 +2999,7 @@ mod tests {
 
         let mut total_help_events = 0u8;
         let mut total_realloc_events = 0u8;
-        for _ in 0..32 {
+        for _ in 0..48 {
             let sr = step_mission_tick(&mut m).unwrap();
             total_help_events += sr.help_count;
             total_realloc_events += sr.realloc_count;
