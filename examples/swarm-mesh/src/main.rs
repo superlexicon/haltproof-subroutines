@@ -1021,12 +1021,53 @@ pub fn configure_and_launch_mission(
         t += 1;
     }
 
-    // 2. Parse 1..=16 drones & enforce Validator / Non-Validator rules (assigned_subcell = 0xFF at launch!)
+    // Pre-reserve target quotas for any drones with an explicit Subnet assignment (`1..=target_cnt` in upper nibble of `cfg[20 + i*2 + 1]`)
+    let mut p_idx = 0usize;
+    while p_idx < (drone_cnt as usize) {
+        let p_cls = match cfg[20 + p_idx * 2] {
+            CLASS_VALIDATOR | CLASS_REPEATER | CLASS_DECOY | CLASS_EXPENDABLE => cfg[20 + p_idx * 2],
+            _ => CLASS_VALIDATOR,
+        };
+        let p_byte = cfg[20 + p_idx * 2 + 1];
+        let p_sub = (p_byte >> 4) & 0x0F;
+        let p_cap = if p_cls == CLASS_VALIDATOR {
+            match p_byte & 0x0F {
+                CAP_RECON_ONLY | CAP_ENGAGE_ONLY | CAP_RECON_AND_ENGAGE => p_byte & 0x0F,
+                _ => CAP_RECON_AND_ENGAGE,
+            }
+        } else {
+            CAP_NONE
+        };
+        if p_sub >= 1 && (p_sub as usize) <= (target_cnt as usize) && p_cls != CLASS_REPEATER {
+            let ti = (p_sub - 1) as usize;
+            let p_rec = if p_cls == CLASS_VALIDATOR {
+                p_cap == CAP_RECON_ONLY || p_cap == CAP_RECON_AND_ENGAGE
+            } else {
+                p_cls == CLASS_DECOY
+            };
+            let p_eng = if p_cls == CLASS_VALIDATOR {
+                p_cap == CAP_ENGAGE_ONLY || p_cap == CAP_RECON_AND_ENGAGE
+            } else {
+                p_cls == CLASS_EXPENDABLE
+            };
+            if p_rec && rem_recon[ti] > 0 {
+                rem_recon[ti] -= 1;
+            }
+            if p_eng && rem_engage[ti] > 0 {
+                rem_engage[ti] -= 1;
+            }
+        }
+        p_idx += 1;
+    }
+
+    // 2. Parse 1..=16 drones & enforce Validator / Non-Validator + optional explicit Subnet assignment (`1..=target_cnt`)
     let mut repeater_idx = 0u8;
     let mut i = 0usize;
     while i < (drone_cnt as usize) {
         let raw_class = cfg[20 + i * 2];
-        let raw_cap = cfg[20 + i * 2 + 1];
+        let raw_cap_byte = cfg[20 + i * 2 + 1];
+        let raw_cap = raw_cap_byte & 0x0F;
+        let subnet_pref = (raw_cap_byte >> 4) & 0x0F;
 
         let class_code = match raw_class {
             CLASS_VALIDATOR | CLASS_REPEATER | CLASS_DECOY | CLASS_EXPENDABLE => raw_class,
@@ -1063,7 +1104,10 @@ pub fn configure_and_launch_mission(
             connected: 1,
         };
 
-        if class_code == CLASS_REPEATER {
+        let has_explicit_subnet =
+            subnet_pref >= 1 && (subnet_pref as usize) <= (target_cnt as usize);
+
+        if class_code == CLASS_REPEATER && !has_explicit_subnet {
             // Mid-West Relay Corridor (~38% across AO width) bridging Left Home Base and Right Target Theater!
             let span_x = (ao_xmax - ao_xmin) as i32;
             let rx = clamp_u16(
@@ -1082,45 +1126,63 @@ pub fn configure_and_launch_mission(
             d.goal_x = rx;
             d.goal_y = ry;
             repeater_idx += 1;
+        } else if class_code == CLASS_REPEATER && has_explicit_subnet {
+            let chosen_t = (subnet_pref - 1) as usize;
+            let slot = group_counts[chosen_t];
+            group_counts[chosen_t] = group_counts[chosen_t].saturating_add(1);
+            d.assigned_target = chosen_t as u8;
+            d.slot_in_group = slot;
+            let rx = clamp_u16(
+                (m.targets[chosen_t].lk_x as i32) - (m.targets[chosen_t].error_radius as i32) - 84,
+                ao_xmin + 60,
+                ao_xmax - 60,
+            );
+            let ry = clamp_u16(m.targets[chosen_t].lk_y as i32, ao_ymin + 60, ao_ymax - 60);
+            d.goal_x = rx;
+            d.goal_y = ry;
         } else {
             let can_rec = drone_can_recon(&d);
             let can_eng = drone_can_engage(&d);
             let mut chosen_t: usize = ordered_targets[0];
-            let mut matched = false;
 
-            if can_rec {
-                let mut k = 0usize;
-                while k < (target_cnt as usize) {
-                    let ti = ordered_targets[k];
-                    if rem_recon[ti] > 0 {
-                        chosen_t = ti;
-                        matched = true;
-                        break;
+            if has_explicit_subnet {
+                chosen_t = (subnet_pref - 1) as usize;
+            } else {
+                let mut matched = false;
+                if can_rec {
+                    let mut k = 0usize;
+                    while k < (target_cnt as usize) {
+                        let ti = ordered_targets[k];
+                        if rem_recon[ti] > 0 {
+                            chosen_t = ti;
+                            matched = true;
+                            break;
+                        }
+                        k += 1;
                     }
-                    k += 1;
                 }
-            }
-            if !matched && can_eng {
-                let mut k = 0usize;
-                while k < (target_cnt as usize) {
-                    let ti = ordered_targets[k];
-                    if rem_engage[ti] > 0 {
-                        chosen_t = ti;
-                        matched = true;
-                        break;
+                if !matched && can_eng {
+                    let mut k = 0usize;
+                    while k < (target_cnt as usize) {
+                        let ti = ordered_targets[k];
+                        if rem_engage[ti] > 0 {
+                            chosen_t = ti;
+                            matched = true;
+                            break;
+                        }
+                        k += 1;
                     }
-                    k += 1;
                 }
-            }
-            if !matched {
-                chosen_t = ordered_targets[i % (target_cnt as usize)];
-            }
+                if !matched {
+                    chosen_t = ordered_targets[i % (target_cnt as usize)];
+                }
 
-            if can_rec && rem_recon[chosen_t] > 0 {
-                rem_recon[chosen_t] -= 1;
-            }
-            if can_eng && rem_engage[chosen_t] > 0 {
-                rem_engage[chosen_t] -= 1;
+                if can_rec && rem_recon[chosen_t] > 0 {
+                    rem_recon[chosen_t] -= 1;
+                }
+                if can_eng && rem_engage[chosen_t] > 0 {
+                    rem_engage[chosen_t] -= 1;
+                }
             }
 
             let slot = group_counts[chosen_t];
@@ -2413,5 +2475,30 @@ mod tests {
             assert_eq!(m.targets[ti].state, TGT_BDA_ASSESSED);
         }
         assert_eq!(m.targets[5].state, TGT_NOT_FOUND_EXHAUSTED);
+    }
+
+    #[test]
+    fn explicit_per_drone_subnet_override_routes_drones_to_chosen_targets() {
+        // Upper nibble `(subnet << 4)` pins D0 to Subnet 3 (T3, idx 2) and D1 to Subnet 2 (T2, idx 1)!
+        let drones = [
+            (CLASS_VALIDATOR, (3 << 4) | CAP_RECON_AND_ENGAGE),
+            (CLASS_EXPENDABLE, 2 << 4),
+            (CLASS_VALIDATOR, CAP_RECON_AND_ENGAGE), // Auto -> fills remaining T1 (idx 0)
+            (CLASS_REPEATER, 3 << 4),                // Repeater pinned to Subnet 3 (T3, idx 2)
+        ];
+        let targets = [
+            (1, 1340, 320, 140, 1, 1, HINT_PRESENT_UNKNOWN_POS),
+            (2, 1780, 520, 140, 1, 1, HINT_PRESENT_UNKNOWN_POS),
+            (5, 2080, 960, 140, 1, 1, HINT_PRESENT_UNKNOWN_POS),
+        ];
+        let (cfg, len) = build_cfg(&drones, &targets, FORM_V_WEDGE, 88);
+        let entropy = [0x33u8; 32];
+        let mut m = SwarmMission::empty();
+        configure_and_launch_mission(&mut m, &cfg[..len], &entropy, 9).unwrap();
+
+        assert_eq!(m.drones[0].assigned_target, 2);
+        assert_eq!(m.drones[1].assigned_target, 1);
+        assert_eq!(m.drones[2].assigned_target, 0);
+        assert_eq!(m.drones[3].assigned_target, 2);
     }
 }
