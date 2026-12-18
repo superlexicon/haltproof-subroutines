@@ -73,9 +73,29 @@ fn query_is_valid_identity(reg: &[u8; 20], subject: &[u8; 20]) -> bool {
     call::static_call_bool(reg, cd.as_slice()).unwrap_or(false)
 }
 
-fn query_register_action_hash(reg: &[u8; 20], subject: &[u8; 20]) -> Result<[u8; 32], i32> {
-    let cd = CallEncoder::<48>::new(const { selector("hashRegisterIdentity(address)") })
-        .push_address(subject);
+fn query_is_provisioned_or_valid(reg: &[u8; 20], subject: &[u8; 20]) -> bool {
+    let cd =
+        CallEncoder::<48>::new(const { selector("isProvisionedOrValidIdentity(address)") })
+            .push_address(subject);
+    call::static_call_bool(reg, cd.as_slice()).unwrap_or(false)
+}
+
+fn query_subject_is_active(subject: &[u8; 20]) -> bool {
+    let cd = CallEncoder::<16>::new(const { selector("isActive()") });
+    call::static_call_bool(subject, cd.as_slice()).unwrap_or(true)
+}
+
+fn query_register_action_hash(
+    reg: &[u8; 20],
+    subject: &[u8; 20],
+    provisioned_only: bool,
+) -> Result<[u8; 32], i32> {
+    let sel = if provisioned_only {
+        const { selector("hashRegisterProvisionedIdentity(address)") }
+    } else {
+        const { selector("hashRegisterIdentity(address)") }
+    };
+    let cd = CallEncoder::<48>::new(sel).push_address(subject);
     let raw = call::static_call_raw(reg, cd.as_slice())?;
     if raw.len() < 32 {
         return Err(-30);
@@ -135,10 +155,23 @@ fn ensure_sealed_internal(
     if query_is_valid_identity(inst_reg, subject) {
         return Ok(false);
     }
+    let is_active_now = query_subject_is_active(subject);
+    if is_active_now && query_is_provisioned_or_valid(inst_reg, subject) {
+        let act_cd = CallEncoder::<48>::new(const { selector("activateClaimedIdentity(address)") })
+            .push_address(subject);
+        if call::call_bool(inst_reg, act_cd.as_slice()).unwrap_or(false) {
+            events::emit(&[EV_SEALED, addr_topic(subject), addr_topic(inst_reg)], &[1u8]);
+            return Ok(true);
+        }
+    }
+    if !is_active_now && query_is_provisioned_or_valid(inst_reg, subject) {
+        return Ok(false);
+    }
     if *auth_obj == [0u8; 20] {
         return Err(-21);
     }
-    let action_hash = query_register_action_hash(inst_reg, subject)?;
+    let provision_only = !is_active_now;
+    let action_hash = query_register_action_hash(inst_reg, subject, provision_only)?;
 
     // 1. Initialize one-time Oracle Authorization on `auth_obj`
     let init_cd = CallEncoder::<192>::new(const {
@@ -155,11 +188,15 @@ fn ensure_sealed_internal(
     let fin_cd = CallEncoder::<16>::new(const { selector("approveAndFinalize()") });
     call_identity_execute(keeper_id, auth_obj, fin_cd.as_slice())?;
 
-    // 3. Seal `subject` into `inst_reg`
-    let reg_cd =
-        CallEncoder::<96>::new(const { selector("registerIdentity(address,address)") })
-            .push_address(subject)
-            .push_address(auth_obj);
+    // 3. Seal `subject` into `inst_reg` (`registerProvisionedIdentity` when dormant, else `registerIdentity`)
+    let reg_sel = if provision_only {
+        const { selector("registerProvisionedIdentity(address,address)") }
+    } else {
+        const { selector("registerIdentity(address,address)") }
+    };
+    let reg_cd = CallEncoder::<96>::new(reg_sel)
+        .push_address(subject)
+        .push_address(auth_obj);
     call_identity_execute(keeper_id, inst_reg, reg_cd.as_slice())?;
 
     events::emit(&[EV_SEALED, addr_topic(subject), addr_topic(inst_reg)], &[1u8]);
