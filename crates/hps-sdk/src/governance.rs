@@ -92,6 +92,7 @@ pub const ACTION_GRANT_AUDITOR_KEY: [u8; 32] = keccak256(b"GRANT_AUDITOR_KEY");
 pub const ACTION_CONFIDENTIAL_BATCH: [u8; 32] = keccak256(b"CONFIDENTIAL_BATCH");
 pub const ACTION_CONFIDENTIAL_RECEIVABLE: [u8; 32] = keccak256(b"CONFIDENTIAL_RECEIVABLE");
 pub const ACTION_LAUNCH_CROWDFUNDING: [u8; 32] = keccak256(b"LAUNCH_CROWDFUNDING");
+pub const ACTION_EXEC_CORP_IDENTITY: [u8; 32] = keccak256(b"EXEC_CORP_IDENTITY");
 
 pub const DOC_TAG_SUBSCRIPTION_AGREEMENT: [u8; 32] = keccak256(b"SHARE_SUBSCRIPTION_AGREEMENT");
 pub const DOC_TAG_SHAREHOLDERS_AGREEMENT: [u8; 32] = keccak256(b"SHAREHOLDERS_AGREEMENT");
@@ -1092,8 +1093,190 @@ pub fn query_charter_function_auth(
     }
 }
 
+/// Verify that `caller_identity` alone satisfies 1-of-1 live quorum across every stage of
+/// `(expected_constitution, expected_policy_id)` when `auth_obj == [0u8; 20]` (eliminating the
+/// extra `CREATE Authorization` + `approveAndFinalize()` transactions for single-director boards,
+/// single-oracle policies, and `>= 75%` single-shareholder companies).
+pub fn verify_direct_single_actor_quorum(
+    registry: &[u8; 20],
+    expected_constitution: &[u8; 20],
+    expected_policy_id: &[u8; 32],
+    caller_identity: &[u8; 20],
+) -> Result<(), i32> {
+    if *registry == [0u8; 20] || *caller_identity == [0u8; 20] {
+        return Err(ERR_AUTH_CONSUME_FAILED);
+    }
+    if *expected_policy_id == POLICY_SHARE_TRANSFER_AUCTION
+        || *expected_policy_id == POLICY_SHARE_ISSUANCE_AUCTION
+    {
+        return Err(ERR_AUTH_CONSUME_FAILED);
+    }
+    let me = crate::context::self_address();
+    if *registry != me {
+        require_valid_identity(registry, caller_identity)?;
+    }
+
+    if *expected_constitution == [0u8; 20] {
+        if *expected_policy_id == oracle_policy_id(caller_identity) {
+            return Ok(());
+        }
+        return Err(ERR_AUTH_CONSUME_FAILED);
+    }
+
+    let st_cd = CallEncoder::<16>::new(const { selector("state()") });
+    if let Ok(st) = call::static_call_u64(expected_constitution, st_cd.as_slice()) {
+        let ratifying_self = st == CHARTER_STATE_PENDING_RATIFICATION
+            && me == *expected_constitution
+            && *expected_policy_id == POLICY_FIRST_SHAREHOLDER_RESOLUTION;
+        if st != CHARTER_STATE_ACTIVE && !ratifying_self {
+            return Err(ERR_CHARTER_NOT_ACTIVE);
+        }
+    }
+
+    let q = CallEncoder::<96>::new(const { selector("getPolicyRaw(address,bytes32)") })
+        .push_address(&me)
+        .push_bytes32(expected_policy_id);
+    let mut raw_spec = [0u8; MAX_ENCODED_POLICY_BYTES];
+    let n = call::static_call_abi_bytes_into(expected_constitution, q.as_slice(), &mut raw_spec)
+        .map_err(|_| ERR_AUTH_CONSUME_FAILED)?;
+    let spec = PolicySpec::decode(&raw_spec[..n]).ok_or(ERR_POLICY_INVALID)?;
+
+    let mut s = 0usize;
+    while s < spec.stage_count {
+        let stage = &spec.stages[s];
+        let is_dyn_sh = stage.has_role(&ROLE_SHAREHOLDER)
+            || (s == 0
+                && (*expected_policy_id == POLICY_SHAREHOLDER_SUPERMAJORITY
+                    || *expected_policy_id == POLICY_SUPER_GOVERNANCE
+                    || *expected_policy_id == POLICY_FIRST_SHAREHOLDER_RESOLUTION));
+
+        let mut handled_dynamic = false;
+        if is_dyn_sh {
+            let vp_cd =
+                CallEncoder::<64>::new(const { selector("shareholderVotingPower(address)") })
+                    .push_address(caller_identity);
+            if let Ok(raw) = call::static_call_raw(expected_constitution, vp_cd.as_slice()) {
+                if raw.len() >= 96 {
+                    let mut w_voter = [0u8; 8];
+                    let mut w_total = [0u8; 8];
+                    let mut w_req = [0u8; 8];
+                    w_voter.copy_from_slice(&raw[24..32]);
+                    w_total.copy_from_slice(&raw[56..64]);
+                    w_req.copy_from_slice(&raw[88..96]);
+                    let voter_power = u64::from_be_bytes(w_voter);
+                    let total_power = u64::from_be_bytes(w_total);
+                    let default_super_req = u64::from_be_bytes(w_req);
+                    if total_power > 0 && default_super_req > 0 {
+                        let req = if stage.has_role(&ROLE_SHAREHOLDER)
+                            && stage.required_weight >= 1
+                            && stage.required_weight <= 100
+                        {
+                            (total_power
+                                .saturating_mul(stage.required_weight)
+                                .saturating_add(99))
+                                / 100
+                        } else {
+                            default_super_req
+                        }
+                        .max(1);
+                        if voter_power == 0 || voter_power < req {
+                            return Err(ERR_AUTH_CONSUME_FAILED);
+                        }
+                        handled_dynamic = true;
+                    }
+                }
+            }
+        }
+
+        if !handled_dynamic && *expected_policy_id == POLICY_BOARD_RESOLUTION {
+            let cnt_cd = CallEncoder::<16>::new(const { selector("directorCount()") });
+            if let Ok(dir_cnt) = call::static_call_u64(expected_constitution, cnt_cd.as_slice()) {
+                if dir_cnt > 0 {
+                    let is_cd = CallEncoder::<64>::new(const { selector("isDirector(address)") })
+                        .push_address(caller_identity);
+                    let is_dir = matches!(
+                        call::static_call_bool(expected_constitution, is_cd.as_slice()),
+                        Ok(true)
+                    );
+                    let con_cd =
+                        CallEncoder::<64>::new(const { selector("hasDirectorConsented(address)") })
+                            .push_address(caller_identity);
+                    let consented = match call::static_call_bool(
+                        expected_constitution,
+                        con_cd.as_slice(),
+                    ) {
+                        Ok(b) => b,
+                        Err(_) => true,
+                    };
+                    let req = if stage.required_weight == ROLE_ALL_MEMBERS_WEIGHT
+                        || (stage.member_count > 0
+                            && (stage.required_weight as usize) >= stage.member_count)
+                    {
+                        dir_cnt
+                    } else {
+                        stage.required_weight.min(dir_cnt).max(1)
+                    };
+                    if !is_dir || !consented || 1 < req {
+                        return Err(ERR_AUTH_CONSUME_FAILED);
+                    }
+                    handled_dynamic = true;
+                }
+            }
+        }
+
+        if !handled_dynamic {
+            let mut best_weight = stage.member_weight(caller_identity).unwrap_or(0);
+            let mut r = 0usize;
+            while r < stage.role_count {
+                let has_cd = CallEncoder::<96>::new(const { selector("hasRole(bytes32,address)") })
+                    .push_bytes32(&stage.roles[r].role_id)
+                    .push_address(caller_identity);
+                if matches!(
+                    call::static_call_bool(expected_constitution, has_cd.as_slice()),
+                    Ok(true)
+                ) && stage.roles[r].weight > best_weight
+                {
+                    best_weight = stage.roles[r].weight;
+                }
+                r += 1;
+            }
+            let effective_req = if stage.required_weight == ROLE_ALL_MEMBERS_WEIGHT {
+                if stage.role_count == 0 {
+                    return Err(ERR_AUTH_CONSUME_FAILED);
+                }
+                let mut total_role_weight = 0u64;
+                let mut k = 0usize;
+                while k < stage.role_count {
+                    let cnt_cd =
+                        CallEncoder::<64>::new(const { selector("roleMemberCount(bytes32)") })
+                            .push_bytes32(&stage.roles[k].role_id);
+                    let cnt =
+                        call::static_call_u64(expected_constitution, cnt_cd.as_slice()).unwrap_or(0);
+                    total_role_weight = total_role_weight
+                        .saturating_add(cnt.saturating_mul(stage.roles[k].weight));
+                    k += 1;
+                }
+                if total_role_weight == 0 {
+                    return Err(ERR_AUTH_CONSUME_FAILED);
+                }
+                total_role_weight
+            } else {
+                stage.required_weight
+            };
+            if best_weight == 0 || best_weight < effective_req {
+                return Err(ERR_AUTH_CONSUME_FAILED);
+            }
+        }
+
+        s += 1;
+    }
+
+    Ok(())
+}
+
 /// Verify `auth_obj` is an approved `Authorization` HPS in `IdentityRegistry` and atomically mark
-/// it as **consumed** (one-time use).
+/// it as **consumed** (one-time use), OR — when `auth_obj == [0u8; 20]` — verify directly that
+/// `caller_identity` alone satisfies live 1-of-1 quorum across all stages of the policy.
 ///
 /// Inside `auth_obj`, `context::msg_sender()` is the calling HPS (`AssetLedger`, `Constitution`,
 /// or `IdentityRegistry`), which `auth_obj` verifies against its bound `targetHps`.
@@ -1105,8 +1288,16 @@ pub fn verify_and_consume_auth(
     expected_action_hash: &[u8; 32],
     caller_identity: &[u8; 20],
 ) -> Result<(), i32> {
-    if *registry == [0u8; 20] || *auth_obj == [0u8; 20] {
+    if *registry == [0u8; 20] {
         return Err(ERR_AUTH_CONSUME_FAILED);
+    }
+    if *auth_obj == [0u8; 20] {
+        return verify_direct_single_actor_quorum(
+            registry,
+            expected_constitution,
+            expected_policy_id,
+            caller_identity,
+        );
     }
     if *registry != crate::context::self_address() {
         require_valid_authorization_hps(registry, auth_obj)?;

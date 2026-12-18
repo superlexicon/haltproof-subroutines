@@ -209,6 +209,7 @@ hps_entry! {
     "initialize(address,address,address,address,uint64,uint64,uint64,bytes,bytes,bytes)"                  => handle_propose_campaign,
     "createDraft(address,address,address,address,uint64,uint64,uint64,bytes,bytes,bytes)"                 => handle_create_draft,
     "updateDraftSpec(uint64,uint64,uint64,bytes,bytes,bytes)"                                             => handle_update_draft_spec,
+    "saveDraftSpecAndDossier(uint64,uint64,uint64,bytes,bytes,bytes,bytes32,bytes)"                       => handle_save_draft_spec_and_dossier,
     "storeMediaChunk(bytes32,uint64,uint64,bytes)"                                                        => handle_store_media_chunk,
     "hasMediaBlob(bytes32)"                                                                               => handle_has_media_blob,
     "getMediaBlob(bytes32)"                                                                               => handle_get_media_blob,
@@ -869,6 +870,71 @@ fn handle_update_draft_spec(args: &CalldataReader) -> Result<(), i32> {
     let skus_bytes = args.dynamic_bytes(4).ok_or(ERR_INVALID_PARAMS)?;
     let tiers_bytes = args.dynamic_bytes(5).ok_or(ERR_INVALID_PARAMS)?;
 
+    let (spec_hash, act_hash) = validate_and_persist_spec(
+        mode,
+        base_target,
+        duration_blocks,
+        title_bytes,
+        skus_bytes,
+        tiers_bytes,
+        true,
+    )?;
+
+    let mut ev = [0u8; 56];
+    put_u64(&mut ev, 0, mode);
+    put_u64(&mut ev, 8, base_target);
+    put_u64(&mut ev, 16, duration_blocks);
+    ev[24..56].copy_from_slice(&spec_hash);
+    events::emit(&[EV_DRAFT_UPDATED, addr_topic(&caller)], &ev);
+
+    ret::write_word(&act_hash);
+    Ok(())
+}
+
+/// Atomically updates core draft settings, optional single-chunk JSON dossier blob (`<= 16 KiB`),
+/// and `dossierHash` in 1 call so Campaign Studio draft save is a single atomic transaction.
+fn handle_save_draft_spec_and_dossier(args: &CalldataReader) -> Result<(), i32> {
+    let caller = require_charter_proposer_or_officer()?;
+    if get_state() != STATE_DRAFT {
+        return Err(ERR_NOT_IN_DRAFT);
+    }
+    let mode = args.u64(0).ok_or(ERR_INVALID_PARAMS)?;
+    let base_target = args.u64(1).ok_or(ERR_INVALID_PARAMS)?;
+    let duration_blocks = args.u64(2).ok_or(ERR_INVALID_PARAMS)?;
+    let title_bytes = args.dynamic_bytes(3).ok_or(ERR_INVALID_PARAMS)?;
+    let skus_bytes = args.dynamic_bytes(4).ok_or(ERR_INVALID_PARAMS)?;
+    let tiers_bytes = args.dynamic_bytes(5).ok_or(ERR_INVALID_PARAMS)?;
+    let dossier_hash = args.bytes32(6).ok_or(ERR_INVALID_PARAMS)?;
+    let dossier_bytes = args.dynamic_bytes(7).ok_or(ERR_INVALID_PARAMS)?;
+
+    if !dossier_bytes.is_empty() {
+        if dossier_hash == [0u8; 32] || dossier_bytes.len() > MAX_MEDIA_CHUNK_BYTES {
+            return Err(ERR_MEDIA_CHUNK_INVALID);
+        }
+        let actual_hash = hps_sdk::crypto::keccak256_host(dossier_bytes);
+        if actual_hash != dossier_hash {
+            return Err(ERR_MEDIA_HASH_MISMATCH);
+        }
+        let sk = media_size_key(&dossier_hash);
+        if storage::get_u64(sk.as_slice()) == 0 {
+            let ck = media_chunk_key(&dossier_hash, 0);
+            storage::set(ck.as_slice(), dossier_bytes);
+            let mk = media_count_key(&dossier_hash);
+            storage::set_u64(mk.as_slice(), 1);
+            storage::set_u64(sk.as_slice(), dossier_bytes.len() as u64);
+            events::emit(
+                &[EV_MEDIA_STORED, dossier_hash],
+                &(dossier_bytes.len() as u64).to_be_bytes(),
+            );
+        }
+    } else if dossier_hash != [0u8; 32] {
+        let sk = media_size_key(&dossier_hash);
+        if storage::get_u64(sk.as_slice()) == 0 {
+            return Err(ERR_MEDIA_NOT_FOUND);
+        }
+    }
+
+    storage::set(KEY_DOSSIER_HASH, &dossier_hash);
     let (spec_hash, act_hash) = validate_and_persist_spec(
         mode,
         base_target,

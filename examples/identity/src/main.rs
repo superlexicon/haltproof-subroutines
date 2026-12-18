@@ -14,7 +14,7 @@
 use hps_sdk::abi::CalldataReader;
 use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::governance::{
-    is_active_charter_director_or_officer, verify_and_consume_auth, ActionHasher,
+    verify_and_consume_auth, ActionHasher,
     IDENTITY_STATE_ACTIVE, IDENTITY_STATE_PENDING_TAKEOVER, IDENTITY_STATE_UNINITIALIZED,
     PERSON_TYPE_CORPORATE, PERSON_TYPE_NATURAL, POLICY_BOARD_RESOLUTION,
 };
@@ -53,7 +53,8 @@ pub const HFS_STATUS_PENDING: u8 = 1;
 pub const HFS_STATUS_WHITELISTED: u8 = 2;
 pub const HFS_STATUS_SPAM: u8 = 3;
 
-pub const IDENTITY_ABI_VERSION: u64 = 10;
+pub const IDENTITY_ABI_VERSION: u64 = 11;
+const MAX_EXEC_BATCH_CALLS: usize = 16;
 const MAX_PROFILE_FIELD_LEN: usize = 1024;
 const MAX_CORP_KEY_SEAL_LEN: usize = 2048;
 const MAX_HFS_LABEL_LEN: usize = 64;
@@ -144,12 +145,15 @@ hps_entry! {
     "setEncryptionKeys(bytes,bytes32)"                                                => handle_set_encryption_keys,
     "setNickname(string)"                                                             => handle_set_nickname,
     "setProfile(string,string,string,string)"                                         => handle_set_profile,
+    "setProfileAndSync(string,string,string,string,address,bytes)"                    => handle_set_profile_and_sync,
     "setContactDetails(string,string,string)"                                         => handle_set_contact_details,
     "setFullName(string)"                                                             => handle_set_full_name,
     "setBillingAddress(string)"                                                       => handle_set_billing_address,
     "setShippingAddress(string)"                                                      => handle_set_shipping_address,
     "setDelegate(address,bool)"                                                       => handle_set_delegate,
     "execute(address,bytes)"                                                          => handle_execute,
+    "executeBatch(bytes)"                                                             => handle_execute_batch,
+    "executeBatchAndAssociate(bytes,bytes)"                                           => handle_execute_batch_and_associate,
     "initCharterAuth(address,address,address,address,bytes32,bytes32)"                => handle_init_constitution_auth,
     "initConstitutionAuth(address,address,address,address,bytes32,bytes32)"           => handle_init_constitution_auth,
     "initOracleAuth(address,address,address,address,bytes32,uint64)"                  => handle_init_oracle_auth,
@@ -230,6 +234,7 @@ hps_entry! {
     "updatePasskeyMetadata(uint64,uint64,string)"                                     => handle_update_passkey_metadata,
     "executeWithPasskey(address,bytes,bytes,bytes,bytes)"                             => handle_execute_with_passkey,
     "executeWithPasskeySlot(uint64,address,bytes,bytes,bytes,bytes)"                  => handle_execute_with_passkey_slot,
+    "executeBatchWithPasskeySlot(uint64,bytes,bytes,bytes,bytes)"                     => handle_execute_batch_with_passkey_slot,
     "verifyPasskeyAssertion(uint64,bytes32,bytes,bytes,bytes)"                        => handle_verify_passkey_assertion,
     "getPasskeys()"                                                                   => handle_get_passkeys,
     "activePasskeyCount()"                                                            => handle_active_passkey_count,
@@ -247,8 +252,10 @@ hps_entry! {
     "getMasterRecoveryInfo()"                                                         => handle_get_master_recovery_info,
     "initializePendingNaturalPerson(string,string,string,address)"                    => handle_initialize_pending_natural_person,
     "claimNaturalPersonOwnership(address,bytes,bytes32,bytes,bytes,address,bytes,bytes)" => handle_claim_natural_person_ownership,
+    "claimNaturalPersonAndActivate(address,bytes,bytes32,bytes,bytes,address,bytes,bytes,string,string,string,address,address,address)" => handle_claim_natural_person_and_activate,
     "initializeBodyCorporate(address,address,string,string,string,bytes,bytes32,bytes)" => handle_initialize_body_corporate,
     "executeWithCharterAuth(address,bytes,address)"                                   => handle_execute_with_charter_auth,
+    "executeBatchWithCharterAuth(bytes,address)"                                      => handle_execute_batch_with_charter_auth,
     "setCorporateOfficerKeySeal(address,bytes)"                                       => handle_set_corporate_officer_key_seal,
     "getCorporateOfficerKeySeal(address)"                                             => handle_get_corporate_officer_key_seal,
     "personType()"                                                                    => handle_person_type,
@@ -570,12 +577,9 @@ fn is_actor_authorized(actor: &[u8; 20]) -> bool {
     if storage::get_u64(dk.as_slice()) == 1 {
         return true;
     }
-    if get_person_type_internal() == PERSON_TYPE_CORPORATE {
-        let chr = storage::get_address(KEY_CORP_CHARTER).unwrap_or([0u8; 20]);
-        if is_active_charter_director_or_officer(&chr, actor, true) {
-            return true;
-        }
-    }
+    // Note: For `PERSON_TYPE_CORPORATE`, custody is strictly gated through its owning
+    // `CorporateCharter` (`is_owner_eoa(actor)` -> `*actor == chr`), so every corporate action
+    // MUST flow `Director/Officer Persona -> CorporateCharter -> Corporate Identity -> Target HFS`.
     false
 }
 
@@ -801,6 +805,51 @@ fn handle_set_profile(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
+/// Atomically updates `nickname` + sealed contact fields AND invokes
+/// `UniqueIdentityRegistry.syncMyNickname(reservationSig)` in one Wasmtime frame so any
+/// duplicate/reserved nickname rejection (`-57`/`-58`) rolls back `KEY_NICKNAME` too.
+fn handle_set_profile_and_sync(args: &CalldataReader) -> Result<(), i32> {
+    require_authorized()?;
+    let nick_str = args.dynamic_bytes(0).ok_or(-3)?;
+    let full_name = args.dynamic_bytes(1).ok_or(-3)?;
+    let billing_addr = args.dynamic_bytes(2).ok_or(-3)?;
+    let shipping_addr = args.dynamic_bytes(3).ok_or(-3)?;
+    let unique_id_reg = args.address(4).ok_or(-3)?;
+    let reservation_sig = args.dynamic_bytes(5).ok_or(-3)?;
+    if nick_str.is_empty() || nick_str.len() > 32 || reservation_sig.len() > 65 {
+        return Err(-23);
+    }
+    let self_addr = context::self_address();
+    if unique_id_reg == self_addr {
+        return Err(-23);
+    }
+    let mut res_sig_buf = [0u8; 65];
+    let res_sig_len = reservation_sig.len();
+    if res_sig_len > 0 {
+        res_sig_buf[..res_sig_len].copy_from_slice(reservation_sig);
+    }
+
+    let owner = storage::get_address(KEY_OWNER).unwrap_or([0u8; 20]);
+    storage::set(KEY_NICKNAME, nick_str);
+    events::emit(&[NICKNAME_UPDATED, addr_topic(&owner)], nick_str);
+    store_contact_fields_internal(&owner, full_name, billing_addr, shipping_addr)?;
+
+    if unique_id_reg != [0u8; 20] {
+        guard_and_promote_outbound_hfs(&unique_id_reg)?;
+        let sync_cd = CallEncoder::<256>::new(const { selector("syncMyNickname(bytes)") })
+            .push_u64(32)
+            .push_dynamic_bytes_tail(&res_sig_buf[..res_sig_len]);
+        let _ = call::call_raw(&unique_id_reg, sync_cd.as_slice())?;
+        promote_pending_hfs_if_any(&unique_id_reg);
+        events::emit(
+            &[EXECUTED_CALL, addr_topic(&unique_id_reg)],
+            &const { selector("syncMyNickname(bytes)") },
+        );
+    }
+    ret::write_bool(true);
+    Ok(())
+}
+
 fn handle_set_contact_details(args: &CalldataReader) -> Result<(), i32> {
     require_authorized()?;
     let full_name = args.dynamic_bytes(0).ok_or(-3)?;
@@ -900,6 +949,124 @@ fn handle_execute(args: &CalldataReader) -> Result<(), i32> {
     // If `target` called `notifyHfsAssociation` during `call_raw`, auto-promote `PENDING -> WHITELISTED`!
     promote_pending_hfs_if_any(&target);
     events::emit(&[EXECUTED_CALL, addr_topic(&target)], &sel);
+    Ok(())
+}
+
+/// All-or-nothing multi-HFS subcall executor (`msg.sender` inside every callee is `self_address()`).
+/// Wire format of `packed_calls`: `[count: u16 BE]` followed by `count` (`1..=16`) entries of
+/// `[target: 20B][cd_len: u32 BE][calldata: cd_len bytes]`.
+fn execute_batch_internal(
+    packed_calls: &[u8],
+    allow_self: bool,
+    forbid_charter_bypass: bool,
+) -> Result<(), i32> {
+    if packed_calls.len() < 2 {
+        return Err(-23);
+    }
+    let count = u16::from_be_bytes([packed_calls[0], packed_calls[1]]) as usize;
+    if count == 0 || count > MAX_EXEC_BATCH_CALLS {
+        return Err(-23);
+    }
+    let self_addr = context::self_address();
+    let corp_chr = if forbid_charter_bypass && get_person_type_internal() == PERSON_TYPE_CORPORATE {
+        storage::get_address(KEY_CORP_CHARTER).unwrap_or([0u8; 20])
+    } else {
+        [0u8; 20]
+    };
+
+    let mut scan = 2usize;
+    let mut idx = 0usize;
+    while idx < count {
+        if scan + 24 > packed_calls.len() {
+            return Err(-23);
+        }
+        let mut target = [0u8; 20];
+        target.copy_from_slice(&packed_calls[scan..scan + 20]);
+        let cd_len = u32::from_be_bytes([
+            packed_calls[scan + 20],
+            packed_calls[scan + 21],
+            packed_calls[scan + 22],
+            packed_calls[scan + 23],
+        ]) as usize;
+        if cd_len < 4 || scan + 24 + cd_len > packed_calls.len() || target == [0u8; 20] {
+            return Err(-25);
+        }
+        if target == self_addr && !allow_self {
+            return Err(ERR_SELF_CALL_FORBIDDEN);
+        }
+        if forbid_charter_bypass && corp_chr != [0u8; 20] && target == corp_chr {
+            return Err(ERR_CHARTER_BYPASS_FORBIDDEN);
+        }
+        scan += 24 + cd_len;
+        idx += 1;
+    }
+    if scan != packed_calls.len() {
+        return Err(-23);
+    }
+
+    let mut pos = 2usize;
+    let mut i = 0usize;
+    while i < count {
+        let mut target = [0u8; 20];
+        target.copy_from_slice(&packed_calls[pos..pos + 20]);
+        let cd_len = u32::from_be_bytes([
+            packed_calls[pos + 20],
+            packed_calls[pos + 21],
+            packed_calls[pos + 22],
+            packed_calls[pos + 23],
+        ]) as usize;
+        let sub_cd = &packed_calls[pos + 24..pos + 24 + cd_len];
+        pos += 24 + cd_len;
+
+        let is_self = target == self_addr;
+        if !is_self {
+            guard_and_promote_outbound_hfs(&target)?;
+        }
+        let sel = [sub_cd[0], sub_cd[1], sub_cd[2], sub_cd[3]];
+        if !is_self
+            && (sel == const { selector("approve()") }
+                || sel == const { selector("approveAndFinalize()") }
+                || sel == const { selector("placeBuyOrder(uint64,uint64)") }
+                || sel == const { selector("placeSellOrder(uint64,uint64)") })
+        {
+            stamp_auth_approval(&target);
+        }
+
+        if is_self {
+            storage::set_u64(KEY_PASSKEY_ADMIN_ACTIVE, 1);
+        }
+        let call_res = call::call_raw(&target, sub_cd);
+        if is_self {
+            storage::set_u64(KEY_PASSKEY_ADMIN_ACTIVE, 0);
+        }
+        let out = call_res?;
+        if i + 1 == count {
+            ret::write(out);
+        }
+        if !is_self {
+            promote_pending_hfs_if_any(&target);
+        }
+        events::emit(&[EXECUTED_CALL, addr_topic(&target)], &sel);
+        i += 1;
+    }
+    Ok(())
+}
+
+fn handle_execute_batch(args: &CalldataReader) -> Result<(), i32> {
+    require_authorized()?;
+    let packed_calls = args.dynamic_bytes(0).ok_or(-3)?;
+    execute_batch_internal(packed_calls, false, true)
+}
+
+fn handle_execute_batch_and_associate(args: &CalldataReader) -> Result<(), i32> {
+    require_authorized()?;
+    let caller = context::msg_sender();
+    let packed_calls = args.dynamic_bytes(0).ok_or(-3)?;
+    let packed_assocs = args.dynamic_bytes(1).ok_or(-3)?;
+    execute_batch_internal(packed_calls, false, true)?;
+    if !packed_assocs.is_empty() {
+        let _ = apply_batch_ns(None, packed_assocs, &caller)?;
+    }
     Ok(())
 }
 
@@ -2571,24 +2738,27 @@ fn handle_announce_passkey_pairing(args: &CalldataReader) -> Result<(), i32> {
     }
     let passkey_desc = args.dynamic_bytes(0).ok_or(-3)?;
     let ek_1600 = args.dynamic_bytes(1).ok_or(-3)?;
-    if ek_1600.len() != HYBRID_KEM_EK_LEN || passkey_desc.len() > 256 {
+    if (ek_1600.len() != HYBRID_KEM_EK_LEN && ek_1600.len() != HYBRID_KEM_EK_LEN + 20)
+        || passkey_desc.len() > 256
+    {
         return Err(-23);
     }
     let parsed = PasskeySlotRec::parse_init_desc(passkey_desc, context::block_number())?;
     let pair_eoa = context::msg_sender();
 
-    let mut payload = [0u8; 2 + 256 + HYBRID_KEM_EK_LEN];
+    let mut payload = [0u8; 2 + 256 + HYBRID_KEM_EK_LEN + 20];
     let dl = passkey_desc.len();
+    let ekl = ek_1600.len();
     payload[0..2].copy_from_slice(&(dl as u16).to_be_bytes());
     payload[2..2 + dl].copy_from_slice(passkey_desc);
-    payload[2 + dl..2 + dl + HYBRID_KEM_EK_LEN].copy_from_slice(ek_1600);
+    payload[2 + dl..2 + dl + ekl].copy_from_slice(ek_1600);
     events::emit(
         &[
             PASSKEY_PAIR_ANNOUNCED,
             addr_topic(&pair_eoa),
             parsed.cred_id_hash,
         ],
-        &payload[..2 + dl + HYBRID_KEM_EK_LEN],
+        &payload[..2 + dl + ekl],
     );
     ret::write_bool(true);
     Ok(())
@@ -2855,6 +3025,43 @@ fn handle_execute_with_passkey_slot(args: &CalldataReader) -> Result<(), i32> {
         client_data_json,
         sig_raw,
     )
+}
+
+fn handle_execute_batch_with_passkey_slot(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    if !is_identity_active() {
+        return Err(ERR_IDENTITY_PENDING_TAKEOVER);
+    }
+    let slot_idx = args.u64(0).ok_or(-3)?;
+    let packed_calls = args.dynamic_bytes(1).ok_or(-3)?;
+    let auth_data = args.dynamic_bytes(2).ok_or(-3)?;
+    let client_data_json = args.dynamic_bytes(3).ok_or(-3)?;
+    let sig_raw = args.dynamic_bytes(4).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    let pk_nonce = storage::get_u64(KEY_PASSKEY_NONCE);
+    let cd_hash = hps_sdk::crypto::keccak256_host(packed_calls);
+    let mut challenge_pre = [0u8; 114];
+    challenge_pre[0..18].copy_from_slice(b"SLX_PASSKEY_EXEC_1");
+    challenge_pre[18..34].copy_from_slice(&context::chain_id());
+    challenge_pre[34..54].copy_from_slice(&self_addr);
+    challenge_pre[54..62].copy_from_slice(&pk_nonce.to_be_bytes());
+    // `target = [0u8; 20]` domain-separates `executeBatchWithPasskeySlot` from single-target `executeWithPasskeySlot`
+    challenge_pre[82..114].copy_from_slice(&cd_hash);
+    let challenge32 = hps_sdk::crypto::sha256(&challenge_pre);
+
+    verify_passkey_and_maybe_commit(
+        slot_idx,
+        &challenge32,
+        auth_data,
+        client_data_json,
+        sig_raw,
+        true,
+    )?;
+    storage::set_u64(KEY_PASSKEY_NONCE, pk_nonce.saturating_add(1));
+    execute_batch_internal(packed_calls, true, true)
 }
 
 /// `STATICCALL`-safe external hardware Passkey step-up verifier (used by `AccountingLedger` CFO
@@ -3964,6 +4171,54 @@ fn handle_claim_natural_person_ownership(args: &CalldataReader) -> Result<(), i3
     Ok(())
 }
 
+/// Atomically claims a pre-deployed `PENDING_TAKEOVER` Natural Person `Identity`, stores optional
+/// sealed contact fields, activates the Identity in `uniqueIdReg`, and optionally ratifies a
+/// single-founder `pendingCharter` (`activateCharter(ZERO_ADDR)`) + activates `associatedCorpId`.
+fn handle_claim_natural_person_and_activate(args: &CalldataReader) -> Result<(), i32> {
+    let full_name = args.dynamic_bytes(8).ok_or(-3)?;
+    let billing_addr = args.dynamic_bytes(9).ok_or(-3)?;
+    let shipping_addr = args.dynamic_bytes(10).ok_or(-3)?;
+    let unique_id_reg = args.address(11).ok_or(-3)?;
+    let pending_charter = args.address(12).ok_or(-3)?;
+    let assoc_corp_id = args.address(13).ok_or(-3)?;
+
+    let self_addr = context::self_address();
+    if unique_id_reg == self_addr || pending_charter == self_addr || assoc_corp_id == self_addr {
+        return Err(-23);
+    }
+
+    handle_claim_natural_person_ownership(args)?;
+
+    if !full_name.is_empty() || !billing_addr.is_empty() || !shipping_addr.is_empty() {
+        let owner = storage::get_address(KEY_OWNER).unwrap_or(self_addr);
+        store_contact_fields_internal(&owner, full_name, billing_addr, shipping_addr)?;
+    }
+
+    if unique_id_reg != [0u8; 20] {
+        let act_cd = CallEncoder::<64>::new(const { selector("activateClaimedIdentity(address)") })
+            .push_address(&self_addr);
+        let _ = call::call_raw(&unique_id_reg, act_cd.as_slice())?;
+    }
+
+    if pending_charter != [0u8; 20] {
+        guard_and_promote_outbound_hfs(&pending_charter)?;
+        let rat_cd = CallEncoder::<64>::new(const { selector("activateCharter(address)") })
+            .push_address(&[0u8; 20]);
+        let _ = call::call_raw(&pending_charter, rat_cd.as_slice())?;
+        promote_pending_hfs_if_any(&pending_charter);
+
+        if assoc_corp_id != [0u8; 20] && unique_id_reg != [0u8; 20] {
+            let act_corp_cd =
+                CallEncoder::<64>::new(const { selector("activateClaimedIdentity(address)") })
+                    .push_address(&assoc_corp_id);
+            let _ = call::call_raw(&unique_id_reg, act_corp_cd.as_slice())?;
+        }
+    }
+
+    ret::write_bool(true);
+    Ok(())
+}
+
 /// Initialize a `BODY_CORPORATE` (`personType = 2`) `Identity` HFS owned by a `CorporateCharter` HFS:
 /// - `isActive()` dynamically mirrors `CorporateCharter.isActive()` (so the Body Corporate Identity
 ///   remains dormant while its `CorporateCharter` is `PENDING_RATIFICATION` and activates automatically
@@ -4030,9 +4285,8 @@ fn handle_initialize_body_corporate(args: &CalldataReader) -> Result<(), i32> {
     Ok(())
 }
 
-/// Execute an outbound call from a `BODY_CORPORATE` `Identity` authorized by a finalized, one-time-use
-/// `Authorization` HFS (`authObj`) evaluated against the owning `CorporateCharter`'s bylaw policy for
-/// `(targetHps, selector)` (defaulting to `POLICY_BOARD_RESOLUTION`).
+/// Execute an outbound call from a `BODY_CORPORATE` `Identity` routed via its owning `CorporateCharter`
+/// (or consuming a finalized Charter `Authorization` HFS when invoked by `CorporateCharter`).
 fn handle_execute_with_charter_auth(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 1 {
         return Err(-20);
@@ -4043,43 +4297,83 @@ fn handle_execute_with_charter_auth(args: &CalldataReader) -> Result<(), i32> {
     if !is_identity_active() {
         return Err(ERR_IDENTITY_PENDING_TAKEOVER);
     }
+    let charter = storage::get_address(KEY_CORP_CHARTER).ok_or(-20)?;
+    let caller = context::msg_sender();
+    if caller != charter {
+        return Err(-21);
+    }
     let target = args.address(0).ok_or(-3)?;
     let sub_cd = args.dynamic_bytes(1).ok_or(-3)?;
     let auth_obj = args.address(2).ok_or(-3)?;
     let self_addr = context::self_address();
-    if target == [0u8; 20] || target == self_addr || sub_cd.len() < 4 || auth_obj == [0u8; 20] {
+    if target == [0u8; 20] || target == self_addr || target == charter || sub_cd.len() < 4 {
         return Err(-25);
     }
 
-    let charter = storage::get_address(KEY_CORP_CHARTER).ok_or(-20)?;
-    let registry = storage::get_address(KEY_CORP_REGISTRY).ok_or(-20)?;
-    let sel = [sub_cd[0], sub_cd[1], sub_cd[2], sub_cd[3]];
-
-    // Query CorporateCharter.getFunctionAuth(target, sel), falling back to POLICY_BOARD_RESOLUTION
-    let mut policy_id = POLICY_BOARD_RESOLUTION;
-    let mut q_buf = [0u8; 68];
-    q_buf[0..4].copy_from_slice(&const { selector("getFunctionAuth(address,bytes4)") });
-    q_buf[16..36].copy_from_slice(&target);
-    q_buf[36..40].copy_from_slice(&sel);
-    if let Ok(raw) = call::static_call_raw(&charter, &q_buf) {
-        if raw.len() >= 32 && raw[0..32] != [0u8; 32] {
-            policy_id.copy_from_slice(&raw[0..32]);
+    if auth_obj != [0u8; 20] {
+        let registry = storage::get_address(KEY_CORP_REGISTRY).ok_or(-20)?;
+        let sel = [sub_cd[0], sub_cd[1], sub_cd[2], sub_cd[3]];
+        let mut policy_id = POLICY_BOARD_RESOLUTION;
+        let mut q_buf = [0u8; 68];
+        q_buf[0..4].copy_from_slice(&const { selector("getFunctionAuth(address,bytes4)") });
+        q_buf[16..36].copy_from_slice(&target);
+        q_buf[36..40].copy_from_slice(&sel);
+        if let Ok(raw) = call::static_call_raw(&charter, &q_buf) {
+            if raw.len() >= 32 && raw[0..32] != [0u8; 32] {
+                policy_id.copy_from_slice(&raw[0..32]);
+            }
         }
+        let action_hash = ActionHasher::<160>::new(&self_addr, &TAG_CORP_EXECUTE)
+            .push_address(&target)
+            .push_bytes_digest(sub_cd)
+            .finish();
+        verify_and_consume_auth(&registry, &auth_obj, &charter, &policy_id, &action_hash, &caller)?;
     }
 
-    let caller = context::msg_sender();
-    let action_hash = ActionHasher::<160>::new(&self_addr, &TAG_CORP_EXECUTE)
-        .push_address(&target)
-        .push_bytes_digest(sub_cd)
-        .finish();
-    verify_and_consume_auth(&registry, &auth_obj, &charter, &policy_id, &action_hash, &caller)?;
-
+    let sel = [sub_cd[0], sub_cd[1], sub_cd[2], sub_cd[3]];
     guard_and_promote_outbound_hfs(&target)?;
     let out = call::call_raw(&target, sub_cd)?;
     ret::write(out);
     promote_pending_hfs_if_any(&target);
     events::emit(&[EXECUTED_CALL, addr_topic(&target)], &sel);
     Ok(())
+}
+
+fn handle_execute_batch_with_charter_auth(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 1 {
+        return Err(-20);
+    }
+    if get_person_type_internal() != PERSON_TYPE_CORPORATE {
+        return Err(ERR_NOT_BODY_CORPORATE);
+    }
+    if !is_identity_active() {
+        return Err(ERR_IDENTITY_PENDING_TAKEOVER);
+    }
+    let charter = storage::get_address(KEY_CORP_CHARTER).ok_or(-20)?;
+    let caller = context::msg_sender();
+    if caller != charter {
+        return Err(-21);
+    }
+    let packed_calls = args.dynamic_bytes(0).ok_or(-3)?;
+    let auth_obj = args.address(1).ok_or(-3)?;
+
+    if auth_obj != [0u8; 20] {
+        let self_addr = context::self_address();
+        let registry = storage::get_address(KEY_CORP_REGISTRY).ok_or(-20)?;
+        let action_hash = ActionHasher::<160>::new(&self_addr, &TAG_CORP_EXECUTE)
+            .push_address(&[0u8; 20])
+            .push_bytes_digest(packed_calls)
+            .finish();
+        verify_and_consume_auth(
+            &registry,
+            &auth_obj,
+            &charter,
+            &POLICY_BOARD_RESOLUTION,
+            &action_hash,
+            &caller,
+        )?;
+    }
+    execute_batch_internal(packed_calls, false, true)
 }
 
 /// Store or clear a PQ-wrapped (`ML-KEM-1024 + X25519` / `secp256k1`) corporate E2EE key envelope
@@ -5036,6 +5330,23 @@ mod tests {
                 ret::write_bool(r == ROLE_CEO && a == [0xA1; 20]);
                 return 0;
             }
+            if sel == selector("forwardToCorp(bytes)") {
+                if storage::get_u64(b"active") != 1 || context::msg_sender() != [0xA1; 20] {
+                    return -21;
+                }
+                if cd.len() < 68 {
+                    return -3;
+                }
+                let len = u64::from_be_bytes(cd[60..68].try_into().unwrap()) as usize;
+                let inner = &cd[68..68 + len];
+                match call::call_raw(&[0xC0; 20], inner) {
+                    Ok(out) => {
+                        ret::write(out);
+                        return 0;
+                    }
+                    Err(e) => return e,
+                }
+            }
             ret::write_bool(false);
             0
         });
@@ -5194,21 +5505,33 @@ mod tests {
         let res_mano = mock::transact_as(mano_sess, mano_id, &exec_target_cd).unwrap();
         assert_eq!(&res_mano[12..32], &mano_id);
 
-        // 5. Once CorporateCharter is ratified (`activateMock()`), `corp_id` automatically becomes ACTIVE
-        //    and `mano_id` (holding ROLE_CEO) can execute through `corp_id` while `stranger` is rejected!
+        // 5. Once CorporateCharter is ratified (`activateMock()`), `corp_id` automatically becomes ACTIVE.
+        //    Direct calls from `mano_id` or `stranger` to `corp_id` MUST be rejected (`Err(-21)`);
+        //    ALL corporate execution MUST route `mano_sess -> mano_id -> charter_hps -> corp_id -> target_hps`!
         mock::transact_as(mano_id, charter_hps, &selector("activateMock()")).unwrap();
         assert_eq!(
             mock::transact_as(mano_sess, corp_id, &selector("isActive()")).unwrap()[31],
             1
         );
         assert_eq!(mock::transact_as(stranger, corp_id, &exec_target_cd), Err(-21));
-        let exec_corp_via_mano = encode_exec(corp_id, &exec_target_cd);
-        let res_corp = mock::transact_as(mano_sess, mano_id, &exec_corp_via_mano).unwrap();
+        assert_eq!(mock::transact_as(mano_id, corp_id, &exec_target_cd), Err(-21));
+        let charter_fwd_cd = encode_abi_dynamic(
+            selector("forwardToCorp(bytes)"),
+            vec![[0xFF; 32]],
+            vec![exec_target_cd.clone()],
+        );
+        let exec_corp_via_charter = encode_exec(charter_hps, &charter_fwd_cd);
+        let res_corp = mock::transact_as(mano_sess, mano_id, &exec_corp_via_charter).unwrap();
         assert_eq!(&res_corp[12..32], &corp_id);
-        // Officer cannot use `corp_id.execute` to call `charter_hps` directly without formal Charter Auth!
+        // Even via `charter_hps`, `corp_id` cannot re-enter `charter_hps`!
         let bypass_cd = encode_exec(charter_hps, &[1, 2, 3, 4]);
+        let charter_bypass_fwd = encode_abi_dynamic(
+            selector("forwardToCorp(bytes)"),
+            vec![[0xFF; 32]],
+            vec![bypass_cd],
+        );
         assert_eq!(
-            mock::transact_as(mano_id, corp_id, &bypass_cd),
+            mock::transact_as(mano_id, charter_hps, &charter_bypass_fwd),
             Err(ERR_CHARTER_BYPASS_FORBIDDEN)
         );
     }
@@ -5475,5 +5798,184 @@ mod tests {
             mock::transact_as(sess, dup_id, &selector("isActive()")).unwrap()[31],
             0
         );
+    }
+
+    #[test]
+    fn test_execute_batch_all_or_nothing_and_set_profile_and_sync() {
+        fn mock_bank(cd: &[u8]) -> i32 {
+            if cd.len() >= 36 && cd[0..4] == selector("deposit(uint64)") {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&cd[28..36]);
+                let amt = u64::from_be_bytes(b);
+                let cur = storage::get_u64(b"bal");
+                storage::set_u64(b"bal", cur + amt);
+                ret::write_u64_word(cur + amt);
+                return 0;
+            }
+            if cd.len() >= 4 && cd[0..4] == selector("balance()") {
+                ret::write_u64_word(storage::get_u64(b"bal"));
+                return 0;
+            }
+            -2
+        }
+
+        fn mock_pledge(cd: &[u8]) -> i32 {
+            if cd.len() >= 36 && cd[0..4] == selector("pledge(uint64)") {
+                if cd[35] == 0 {
+                    return -99; // Simulate SKU sold out -> must roll back mock_bank deposit!
+                }
+                storage::set_u64(b"pledged", 1);
+                ret::write_u64_word(777);
+                return 0;
+            }
+            -2
+        }
+
+        fn mock_ureg(cd: &[u8]) -> i32 {
+            if cd.len() >= 4 && cd[0..4] == selector("syncMyNickname(bytes)") {
+                let caller = context::msg_sender();
+                let nick_raw = call::static_call_raw(&caller, &selector("nickname()")).unwrap();
+                let nlen = u64::from_be_bytes([
+                    nick_raw[56], nick_raw[57], nick_raw[58], nick_raw[59],
+                    nick_raw[60], nick_raw[61], nick_raw[62], nick_raw[63],
+                ]) as usize;
+                let nb = &nick_raw[64..64 + nlen];
+                if nb == b"TakenNick" {
+                    return -57;
+                }
+                storage::set(b"last_nick", nb);
+                ret::write_bool(true);
+                return 0;
+            }
+            -2
+        }
+
+        mock::reset();
+        let my_eoa = [0x11u8; 20];
+        let my_id = [0x22u8; 20];
+        let bank = [0x33u8; 20];
+        let pledge = [0x44u8; 20];
+        let ureg = [0x55u8; 20];
+        mock::register_hps(my_id, dispatch_calldata);
+        mock::register_hps(bank, mock_bank);
+        mock::register_hps(pledge, mock_pledge);
+        mock::register_hps(ureg, mock_ureg);
+
+        let encode_abi_dynamic =
+            |sel: [u8; 4], head_words: Vec<[u8; 32]>, tails: Vec<Vec<u8>>| -> Vec<u8> {
+                let mut out = Vec::from(&sel[..]);
+                let head_bytes = head_words.len() * 32;
+                let mut cur_tail_off = head_bytes;
+                let mut tail_idx = 0usize;
+                for w in &head_words {
+                    if w == &[0xFF; 32] {
+                        let mut ow = [0u8; 32];
+                        ow[24..32].copy_from_slice(&(cur_tail_off as u64).to_be_bytes());
+                        out.extend_from_slice(&ow);
+                        let t_len = tails[tail_idx].len();
+                        let pad = (32 - (t_len % 32)) % 32;
+                        cur_tail_off += 32 + t_len + pad;
+                        tail_idx += 1;
+                    } else {
+                        out.extend_from_slice(w);
+                    }
+                }
+                for t in &tails {
+                    let mut lw = [0u8; 32];
+                    lw[24..32].copy_from_slice(&(t.len() as u64).to_be_bytes());
+                    out.extend_from_slice(&lw);
+                    out.extend_from_slice(t);
+                    let pad = (32 - (t.len() % 32)) % 32;
+                    out.resize(out.len() + pad, 0);
+                }
+                out
+            };
+        let addr_w = |a: [u8; 20]| {
+            let mut w = [0u8; 32];
+            w[12..32].copy_from_slice(&a);
+            w
+        };
+
+        let init_cd = encode_abi_dynamic(
+            selector("initializeWithNickname(address,string,string)"),
+            vec![addr_w(my_eoa), [0xFF; 32], [0xFF; 32]],
+            vec![b"alice.h".to_vec(), b"Alice".to_vec()],
+        );
+        mock::transact_as(my_eoa, my_id, &init_cd).unwrap();
+
+        let pack_batch = |calls: &[([u8; 20], Vec<u8>)]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(calls.len() as u16).to_be_bytes());
+            for (tgt, cd) in calls {
+                b.extend_from_slice(tgt);
+                b.extend_from_slice(&(cd.len() as u32).to_be_bytes());
+                b.extend_from_slice(cd);
+            }
+            b
+        };
+
+        let mut dep_100 = Vec::from(&selector("deposit(uint64)")[..]);
+        let mut w100 = [0u8; 32];
+        w100[31] = 100;
+        dep_100.extend_from_slice(&w100);
+
+        let mut p_fail = Vec::from(&selector("pledge(uint64)")[..]);
+        p_fail.extend_from_slice(&[0u8; 32]); // triggers -99
+
+        let fail_batch = pack_batch(&[(bank, dep_100.clone()), (pledge, p_fail)]);
+        let exec_fail_cd =
+            encode_abi_dynamic(selector("executeBatch(bytes)"), vec![[0xFF; 32]], vec![fail_batch]);
+        assert_eq!(mock::transact_as(my_eoa, my_id, &exec_fail_cd), Err(-99));
+        // Bank balance MUST remain 0 (100% atomic rollback!)
+        assert_eq!(
+            mock::transact_as(my_eoa, bank, &selector("balance()")).unwrap()[31],
+            0
+        );
+
+        // Now succeed when both calls pass!
+        let mut p_ok = Vec::from(&selector("pledge(uint64)")[..]);
+        let mut w1 = [0u8; 32];
+        w1[31] = 1;
+        p_ok.extend_from_slice(&w1);
+        let ok_batch = pack_batch(&[(bank, dep_100), (pledge, p_ok)]);
+        let exec_ok_cd =
+            encode_abi_dynamic(selector("executeBatch(bytes)"), vec![[0xFF; 32]], vec![ok_batch]);
+        let ret_ok = mock::transact_as(my_eoa, my_id, &exec_ok_cd).unwrap();
+        assert_eq!(u64::from_be_bytes(ret_ok[24..32].try_into().unwrap()), 777);
+        assert_eq!(
+            mock::transact_as(my_eoa, bank, &selector("balance()")).unwrap()[31],
+            100
+        );
+
+        // Test `setProfileAndSync`: taken nickname rolls back local `Identity.nickname()`!
+        let sync_fail_cd = encode_abi_dynamic(
+            selector("setProfileAndSync(string,string,string,string,address,bytes)"),
+            vec![[0xFF; 32], [0xFF; 32], [0xFF; 32], [0xFF; 32], addr_w(ureg), [0xFF; 32]],
+            vec![
+                b"TakenNick".to_vec(),
+                b"enc:fn".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+        );
+        assert_eq!(mock::transact_as(my_eoa, my_id, &sync_fail_cd), Err(-57));
+        let cur_nick = mock::transact_as(my_eoa, my_id, &selector("nickname()")).unwrap();
+        assert_eq!(&cur_nick[64..69], b"Alice");
+
+        let sync_ok_cd = encode_abi_dynamic(
+            selector("setProfileAndSync(string,string,string,string,address,bytes)"),
+            vec![[0xFF; 32], [0xFF; 32], [0xFF; 32], [0xFF; 32], addr_w(ureg), [0xFF; 32]],
+            vec![
+                b"AlicePrime".to_vec(),
+                b"enc:fn".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+        );
+        mock::transact_as(my_eoa, my_id, &sync_ok_cd).unwrap();
+        let new_nick = mock::transact_as(my_eoa, my_id, &selector("nickname()")).unwrap();
+        assert_eq!(&new_nick[64..74], b"AlicePrime");
     }
 }

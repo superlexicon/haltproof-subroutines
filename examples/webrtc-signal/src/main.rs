@@ -216,6 +216,7 @@ hps_entry! {
     // v2: Discord-style Persistent Voice/Video Channels
     "createChannel(address,address,uint64,string,string)"                       => handle_create_channel,
     "joinChannel(uint64,address,bytes32,uint64)"                                => handle_join_channel,
+    "createOrJoinGuildChannel(address,address,uint64,string,string,bytes32,uint64,uint64)" => handle_create_or_join_guild_channel,
     "updateChannelMedia(uint64,address,uint64)"                                 => handle_update_channel_media,
     "leaveChannel(uint64,address)"                                              => handle_leave_channel,
     "postChannelSignal(uint64,address,address,uint64,bytes32,bytes)"            => handle_post_channel_signal,
@@ -1904,6 +1905,167 @@ fn handle_join_channel(r: &CalldataReader) -> Result<(), i32> {
     );
 
     ret::write_u64_word(ch.peer_count as u64);
+    Ok(())
+}
+
+/// Atomically leaves an optional previous channel (`prev_channel_id != 0`), finds an open channel
+/// matching `(guild_addr, kind, name)` (or creates one if absent), and joins `peer_identity` with
+/// `(dtls_fp, media_flags)` in one Wasmtime frame — returning `channel_id`.
+fn handle_create_or_join_guild_channel(r: &CalldataReader) -> Result<(), i32> {
+    let peer_identity = r.address(0).ok_or(ERR_BAD_ARGS)?;
+    let guild_addr = r.address(1).ok_or(ERR_BAD_ARGS)?;
+    let kind_arg = r.u64(2).ok_or(ERR_BAD_ARGS)?;
+    let name_bytes = r.dynamic_bytes(3).ok_or(ERR_BAD_ARGS)?;
+    let topic_bytes = r.dynamic_bytes(4).ok_or(ERR_BAD_ARGS)?;
+    let dtls_fp = r.bytes32(5).ok_or(ERR_BAD_ARGS)?;
+    let media_flags = (r.u64(6).unwrap_or(0) & 0xFF) as u8;
+    let prev_channel_id = r.u64(7).unwrap_or(0);
+
+    if name_bytes.is_empty() {
+        return Err(ERR_BAD_ARGS);
+    }
+    let caller = context::msg_sender();
+    if !is_authorized_for_identity(&caller, &peer_identity) {
+        return Err(ERR_UNAUTHORIZED_IDENTITY);
+    }
+
+    let blk = context::block_number();
+    let kind = normalize_channel_kind(kind_arg);
+    let nlen = name_bytes.len().min(MAX_CHANNEL_NAME_LEN);
+    let tlen = topic_bytes.len().min(MAX_CHANNEL_TOPIC_LEN);
+
+    if prev_channel_id != 0 {
+        if let Some(mut old_ch) = read_channel(prev_channel_id) {
+            if let Some(idx) = channel_contains_peer(&old_ch, &peer_identity) {
+                let mut j = idx;
+                while j + 1 < MAX_CHANNEL_PEERS {
+                    if j + 1 >= old_ch.peer_count {
+                        break;
+                    }
+                    old_ch.peers[j] = old_ch.peers[j + 1];
+                    j += 1;
+                }
+                old_ch.peer_count = old_ch.peer_count.saturating_sub(1);
+                old_ch.updated_blk = blk;
+                write_channel(&old_ch);
+                events::emit(
+                    &[
+                        EV_CHANNEL_PEER_UPDATED,
+                        u64_topic(prev_channel_id),
+                        addr_topic(&peer_identity),
+                        u64_topic(old_ch.peer_count as u64),
+                    ],
+                    &u64_word(0),
+                );
+            }
+        }
+    }
+
+    let total = storage::get_u64(KEY_TOTAL_CHANNELS);
+    let mut matched_id = 0u64;
+    let mut cid_scan = 1u64;
+    while cid_scan <= total {
+        if let Some(ch) = read_channel(cid_scan) {
+            if ch.status == CHANNEL_STATUS_OPEN
+                && ch.guild_addr == guild_addr
+                && ch.channel_kind == kind
+                && ch.name_len == nlen
+                && &ch.name[..nlen] == &name_bytes[..nlen]
+            {
+                matched_id = cid_scan;
+                break;
+            }
+        }
+        cid_scan += 1;
+    }
+
+    if matched_id == 0 {
+        let new_id = total.saturating_add(1);
+        storage::set_u64(KEY_TOTAL_CHANNELS, new_id);
+        let mut name = [0u8; MAX_CHANNEL_NAME_LEN];
+        name[..nlen].copy_from_slice(&name_bytes[..nlen]);
+        let mut topic = [0u8; MAX_CHANNEL_TOPIC_LEN];
+        topic[..tlen].copy_from_slice(&topic_bytes[..tlen]);
+        let mut ch = ChannelRecord {
+            channel_id: new_id,
+            creator: peer_identity,
+            guild_addr,
+            status: CHANNEL_STATUS_OPEN,
+            channel_kind: kind,
+            created_blk: blk,
+            updated_blk: blk,
+            name,
+            name_len: nlen,
+            topic,
+            topic_len: tlen,
+            peers: [ChannelPeer {
+                identity: [0u8; 20],
+                dtls_fp: [0u8; 32],
+                media_flags: 0,
+                joined_blk: 0,
+            }; MAX_CHANNEL_PEERS],
+            peer_count: 1,
+        };
+        ch.peers[0] = ChannelPeer {
+            identity: peer_identity,
+            dtls_fp,
+            media_flags,
+            joined_blk: blk,
+        };
+        write_channel(&ch);
+        events::emit(
+            &[
+                EV_CHANNEL_CREATED,
+                u64_topic(new_id),
+                addr_topic(&peer_identity),
+                addr_topic(&guild_addr),
+            ],
+            &u64_word(kind as u64),
+        );
+        events::emit(
+            &[
+                EV_CHANNEL_PEER_UPDATED,
+                u64_topic(new_id),
+                addr_topic(&peer_identity),
+                u64_topic(1),
+            ],
+            &u64_word(media_flags as u64),
+        );
+        ret::write_u64_word(new_id);
+        return Ok(());
+    }
+
+    let mut ch = read_channel(matched_id).ok_or(ERR_CHANNEL_NOT_FOUND)?;
+    if let Some(idx) = channel_contains_peer(&ch, &peer_identity) {
+        if dtls_fp != [0u8; 32] {
+            ch.peers[idx].dtls_fp = dtls_fp;
+        }
+        ch.peers[idx].media_flags = media_flags;
+        ch.peers[idx].joined_blk = blk;
+    } else {
+        if ch.peer_count >= MAX_CHANNEL_PEERS {
+            return Err(ERR_CHANNEL_FULL);
+        }
+        ch.peers[ch.peer_count] = ChannelPeer {
+            identity: peer_identity,
+            dtls_fp,
+            media_flags,
+            joined_blk: blk,
+        };
+        ch.peer_count += 1;
+    }
+    ch.updated_blk = blk;
+    write_channel(&ch);
+    events::emit(
+        &[
+            EV_CHANNEL_PEER_UPDATED,
+            u64_topic(matched_id),
+            addr_topic(&peer_identity),
+            u64_topic(ch.peer_count as u64),
+        ],
+        &u64_word(media_flags as u64),
+    );
+    ret::write_u64_word(matched_id);
     Ok(())
 }
 

@@ -22,11 +22,11 @@ use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::{event_topic, events, hps_entry, ret, selector, storage};
 
 pub const DEFAULT_PUSD_GRANT_UNITS: u64 = 250_000_000; // 25,000.0000 PUSD (4 decimals)
-pub const MAX_PUSD_GRANT_UNITS: u64 = 250_000_000;     // 25,000.0000 PUSD max per tx
+pub const MAX_PUSD_GRANT_UNITS: u64 = 2_500_000_000;   // 250,000.0000 PUSD max per tx
 pub const MAX_PUSD_BALANCE_UNITS: u64 = 5_000_000_000; // 500,000.0000 PUSD liquid cap
 
 pub const DEFAULT_ASSET_GRANT_UNITS: u64 = 500;
-pub const MAX_ASSET_GRANT_UNITS: u64 = 10_000;
+pub const MAX_ASSET_GRANT_UNITS: u64 = 50_000;
 pub const MAX_ASSET_BALANCE_UNITS: u64 = 100_000;
 
 const KEY_INIT: &[u8] = b"sf:init";

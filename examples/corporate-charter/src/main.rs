@@ -28,9 +28,10 @@ use hps_sdk::call::{self, CallEncoder};
 use hps_sdk::governance::{
     company_group_channel_hash, compute_sha_doc_hash, is_confusable_superlexicon_name,
     query_sovereign_charter, require_approved_hfs_code_hash, require_provisioned_or_valid_identity,
-    require_valid_authorization_hps, require_valid_identity, verify_and_consume_auth, ActionHasher,
-    AuthorizedModuleSpec, FunctionAuthRule, PolicySpec, ShareClassSpec, StageSpec,
-    ACTION_ACTIVATE_CHARTER, ACTION_ADD_DIRECTOR, ACTION_AUTHORIZE_MODULE, ACTION_DEFINE_ROLE,
+    require_valid_authorization_hps, require_valid_identity, verify_and_consume_auth,
+    verify_direct_single_actor_quorum, ActionHasher, AuthorizedModuleSpec, FunctionAuthRule,
+    PolicySpec, ShareClassSpec, StageSpec, ACTION_ACTIVATE_CHARTER, ACTION_ADD_DIRECTOR,
+    ACTION_AUTHORIZE_MODULE, ACTION_DEFINE_ROLE, ACTION_EXEC_CORP_IDENTITY,
     ACTION_GRANT_AUDITOR_KEY, ACTION_GRANT_ROLE, ACTION_REGISTER_SHARE_CLASS,
     ACTION_REMOVE_DIRECTOR, ACTION_REVOKE_ROLE, ACTION_ROTATE_AUDIT_KEY,
     ACTION_SET_ACCOUNTING_LEDGER, ACTION_SET_FUNCTION_AUTH, ACTION_SET_TREASURY,
@@ -48,8 +49,8 @@ use hps_sdk::governance::{
     POLICY_BOARD_RESOLUTION, POLICY_FIRST_SHAREHOLDER_RESOLUTION, POLICY_PRODUCT_MANAGEMENT,
     POLICY_SHAREHOLDER_SUPERMAJORITY, POLICY_SHARE_ISSUANCE_AUCTION,
     POLICY_SHARE_TRANSFER_AUCTION, POLICY_SUPER_GOVERNANCE, ROLE_BANK_ORACLE, ROLE_CEO,
-    ROLE_CHIEF_ACCOUNTANT, ROLE_COO, ROLE_CTO, ROLE_DIRECTOR, ROLE_PRODUCT_MANAGER,
-    ROLE_SHAREHOLDER, ROLE_TREASURY_MANAGER, SUBGROUP_ALL_MEMBERS,
+    ROLE_CHIEF_ACCOUNTANT, ROLE_COO, ROLE_CTO, ROLE_DATA_ROOM_ADMIN, ROLE_DIRECTOR,
+    ROLE_PRODUCT_MANAGER, ROLE_SHAREHOLDER, ROLE_TREASURY_MANAGER, SUBGROUP_ALL_MEMBERS,
 };
 use hps_sdk::keccak::keccak256;
 use hps_sdk::storage::KeyBuilder;
@@ -94,6 +95,11 @@ const COMPANY_SUBGROUP_MEMBER_REMOVED: [u8; 32] =
     event_topic("CompanySubgroupMemberRemoved(bytes32,address,address)");
 const COMPANY_GROUP_MESSAGE_POSTED: [u8; 32] =
     event_topic("CompanyGroupMessagePosted(bytes32,bytes32,address)");
+const CORP_IDENTITY_EXECUTED: [u8; 32] =
+    event_topic("CorporateIdentityExecuted(address,address,address,uint64)");
+
+const MAX_CORP_FWD_BUF: usize = 32768;
+static mut CORP_FWD_BUF: [u8; MAX_CORP_FWD_BUF] = [0u8; MAX_CORP_FWD_BUF];
 
 const KEY_CORP_IDENTITY: &[u8] = b"chr:corp_id";
 
@@ -219,6 +225,11 @@ hps_entry! {
     "treasuryAccount()"                                                         => handle_treasury_account,
     "bindCorporateIdentity(address)"                                            => handle_bind_corporate_identity,
     "corporateIdentity()"                                                       => handle_corporate_identity,
+    "executeAsCorporateIdentity(address,bytes,address)"                         => handle_execute_as_corporate_identity,
+    "executeBatchAsCorporateIdentity(bytes,address)"                            => handle_execute_batch_as_corporate_identity,
+    "hashExecuteAsCorporateIdentity(address,bytes)"                             => handle_hash_execute_as_corporate_identity,
+    "hashExecuteBatchAsCorporateIdentity(bytes)"                                => handle_hash_execute_batch_as_corporate_identity,
+    "setCorporateOfficerKeySeal(address,bytes)"                                 => handle_set_corporate_officer_key_seal,
     "setTreasuryAccount(address,address)"                                       => handle_set_treasury_account,
     "hashSetTreasuryAccount(address)"                                           => handle_hash_set_treasury_account,
     "accountingLedger()"                                                        => handle_accounting_ledger,
@@ -1456,6 +1467,17 @@ fn handle_activate_charter(args: &CalldataReader) -> Result<(), i32> {
     storage::set_u64(KEY_STATE, CHARTER_STATE_ACTIVE);
     storage::set_u64(KEY_ACTIVATED_BLOCK, now);
     storage::set_address(KEY_ACTIVATION_AUTH, &shareholder_auth);
+    if shareholder_auth == [0u8; 20] {
+        let (holder_common, _) = compute_converted_common_totals(&caller);
+        if holder_common > 0 {
+            storage::set_u64(sha_signed_charter_key(&caller).as_slice(), 1);
+            if is_role_defined(&ROLE_SHAREHOLDER)
+                && storage::get_u64(role_has_key(&ROLE_SHAREHOLDER, &caller).as_slice()) == 0
+            {
+                let _ = grant_role_internal(&ROLE_SHAREHOLDER, &caller);
+            }
+        }
+    }
     auto_provision_company_social_group();
 
     events::emit(
@@ -2581,6 +2603,272 @@ fn handle_bind_corporate_identity(args: &CalldataReader) -> Result<(), i32> {
 fn handle_corporate_identity(_args: &CalldataReader) -> Result<(), i32> {
     let cid = storage::get_address(KEY_CORP_IDENTITY).unwrap_or([0u8; 20]);
     ret::write_address(&cid);
+    Ok(())
+}
+
+fn compute_exec_corp_identity_hash(target: &[u8; 20], sub_cd: &[u8]) -> [u8; 32] {
+    ActionHasher::<160>::new(&context::self_address(), &ACTION_EXEC_CORP_IDENTITY)
+        .push_address(target)
+        .push_bytes_digest(sub_cd)
+        .finish()
+}
+
+fn compute_exec_batch_corp_identity_hash(packed_calls: &[u8]) -> [u8; 32] {
+    ActionHasher::<160>::new(&context::self_address(), &ACTION_EXEC_CORP_IDENTITY)
+        .push_address(&[0u8; 20])
+        .push_bytes_digest(packed_calls)
+        .finish()
+}
+
+fn get_explicit_target_function_auth(target_hps: &[u8; 20], fn_selector: &[u8; 4]) -> Option<[u8; 32]> {
+    let me = context::self_address();
+    if target_hps == &me || *target_hps == [0u8; 20] {
+        return None;
+    }
+    if let Some(p) = storage::get_bytes32(fn_auth_key(target_hps, fn_selector).as_slice()) {
+        if p != [0u8; 32] {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn is_local_active_director_or_officer(registry: &[u8; 20], actor: &[u8; 20]) -> bool {
+    if has_active_role(registry, &ROLE_DIRECTOR, actor) && has_director_consented(actor) {
+        return true;
+    }
+    let roles: [&[u8; 32]; 5] = [
+        &ROLE_CEO,
+        &ROLE_COO,
+        &ROLE_CTO,
+        &ROLE_TREASURY_MANAGER,
+        &ROLE_DATA_ROOM_ADMIN,
+    ];
+    let mut i = 0usize;
+    while i < roles.len() {
+        if has_active_role(registry, roles[i], actor) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn handle_hash_execute_as_corporate_identity(args: &CalldataReader) -> Result<(), i32> {
+    let target = args.address(0).ok_or(-3)?;
+    let sub_cd = args.dynamic_bytes(1).ok_or(-3)?;
+    ret::write_word(&compute_exec_corp_identity_hash(&target, sub_cd));
+    Ok(())
+}
+
+fn handle_hash_execute_batch_as_corporate_identity(args: &CalldataReader) -> Result<(), i32> {
+    let packed_calls = args.dynamic_bytes(0).ok_or(-3)?;
+    ret::write_word(&compute_exec_batch_corp_identity_hash(packed_calls));
+    Ok(())
+}
+
+/// Canonical corporate action gateway:
+/// Always invoked by a Director / Officer's personal `Persona` (`Identity` HFS) on `CorporateCharter`,
+/// optionally passing a finalized `Authorization` HFS (`authObj`, or `ZERO_ADDR` for 1-of-1 quorum /
+/// routine officer actions). `CorporateCharter` verifies governance authority and drives its bound
+/// `BODY_CORPORATE` `Identity` HFS (`corporateIdentity()`) to invoke `target` (`msg.sender == corpId`).
+fn handle_execute_as_corporate_identity(args: &CalldataReader) -> Result<(), i32> {
+    let (registry, caller) = ensure_initialized_and_valid_caller()?;
+    let corp_id = storage::get_address(KEY_CORP_IDENTITY).unwrap_or([0u8; 20]);
+    let me = context::self_address();
+    if corp_id == [0u8; 20] {
+        return Err(-61);
+    }
+    let target = args.address(0).ok_or(-3)?;
+    let sub_cd = args.dynamic_bytes(1).ok_or(-3)?;
+    let auth_obj = args.address(2).ok_or(-3)?;
+    if target == [0u8; 20] || target == me || target == corp_id || sub_cd.len() < 4 {
+        return Err(-59);
+    }
+    let sel = [sub_cd[0], sub_cd[1], sub_cd[2], sub_cd[3]];
+    let explicit_pol = get_explicit_target_function_auth(&target, &sel);
+
+    if auth_obj != [0u8; 20] {
+        let req_pol = explicit_pol.unwrap_or(POLICY_BOARD_RESOLUTION);
+        let action_hash = compute_exec_corp_identity_hash(&target, sub_cd);
+        verify_and_consume_auth(&registry, &auth_obj, &me, &req_pol, &action_hash, &caller)?;
+    } else if let Some(req_pol) = explicit_pol {
+        verify_direct_single_actor_quorum(&registry, &me, &req_pol, &caller)?;
+    } else if !is_local_active_director_or_officer(&registry, &caller) {
+        return Err(ERR_NOT_ACTIVE_DIRECTOR);
+    }
+
+    let pad = (32 - (sub_cd.len() % 32)) % 32;
+    let total_len = 4 + 64 + 32 + sub_cd.len() + pad;
+    if total_len > MAX_CORP_FWD_BUF {
+        return Err(-59);
+    }
+    let out_slice = unsafe {
+        CORP_FWD_BUF[..total_len].fill(0);
+        CORP_FWD_BUF[0..4].copy_from_slice(&const { selector("execute(address,bytes)") });
+        CORP_FWD_BUF[16..36].copy_from_slice(&target);
+        CORP_FWD_BUF[60..68].copy_from_slice(&64u64.to_be_bytes());
+        CORP_FWD_BUF[92..100].copy_from_slice(&(sub_cd.len() as u64).to_be_bytes());
+        CORP_FWD_BUF[100..100 + sub_cd.len()].copy_from_slice(sub_cd);
+        call::call_raw(&corp_id, &CORP_FWD_BUF[..total_len])?
+    };
+    ret::write(out_slice);
+    events::emit(
+        &[
+            CORP_IDENTITY_EXECUTED,
+            addr_topic(&corp_id),
+            addr_topic(&caller),
+            addr_topic(&auth_obj),
+        ],
+        &1u64.to_be_bytes(),
+    );
+    Ok(())
+}
+
+/// Atomic all-or-nothing batch execution gateway via `CorporateCharter -> corporateIdentity().executeBatch(...)`.
+fn handle_execute_batch_as_corporate_identity(args: &CalldataReader) -> Result<(), i32> {
+    let (registry, caller) = ensure_initialized_and_valid_caller()?;
+    let corp_id = storage::get_address(KEY_CORP_IDENTITY).unwrap_or([0u8; 20]);
+    let me = context::self_address();
+    if corp_id == [0u8; 20] {
+        return Err(-61);
+    }
+    let packed_calls = args.dynamic_bytes(0).ok_or(-3)?;
+    let auth_obj = args.address(1).ok_or(-3)?;
+    if packed_calls.len() < 2 {
+        return Err(-59);
+    }
+    let count = u16::from_be_bytes([packed_calls[0], packed_calls[1]]) as usize;
+    if count == 0 || count > 16 {
+        return Err(-59);
+    }
+
+    let mut scan = 2usize;
+    let mut idx = 0usize;
+    let mut needs_super = false;
+    let mut common_explicit_pol: Option<[u8; 32]> = None;
+    let mut mixed_explicit_pol = false;
+    let mut has_unmapped_call = false;
+
+    while idx < count {
+        if scan + 24 > packed_calls.len() {
+            return Err(-59);
+        }
+        let mut target = [0u8; 20];
+        target.copy_from_slice(&packed_calls[scan..scan + 20]);
+        let cd_len = u32::from_be_bytes([
+            packed_calls[scan + 20],
+            packed_calls[scan + 21],
+            packed_calls[scan + 22],
+            packed_calls[scan + 23],
+        ]) as usize;
+        if cd_len < 4
+            || scan + 24 + cd_len > packed_calls.len()
+            || target == [0u8; 20]
+            || target == me
+            || target == corp_id
+        {
+            return Err(-59);
+        }
+        let sel = [
+            packed_calls[scan + 24],
+            packed_calls[scan + 25],
+            packed_calls[scan + 26],
+            packed_calls[scan + 27],
+        ];
+        if let Some(pol) = get_explicit_target_function_auth(&target, &sel) {
+            if pol == POLICY_SHAREHOLDER_SUPERMAJORITY || pol == POLICY_SUPER_GOVERNANCE {
+                needs_super = true;
+            }
+            match common_explicit_pol {
+                None => common_explicit_pol = Some(pol),
+                Some(prev) if prev != pol => mixed_explicit_pol = true,
+                _ => {}
+            }
+            if auth_obj == [0u8; 20] {
+                verify_direct_single_actor_quorum(&registry, &me, &pol, &caller)?;
+            }
+        } else {
+            has_unmapped_call = true;
+        }
+        scan += 24 + cd_len;
+        idx += 1;
+    }
+    if scan != packed_calls.len() {
+        return Err(-59);
+    }
+
+    if auth_obj != [0u8; 20] {
+        let req_pol = if needs_super {
+            POLICY_SHAREHOLDER_SUPERMAJORITY
+        } else if !has_unmapped_call && !mixed_explicit_pol {
+            common_explicit_pol.unwrap_or(POLICY_BOARD_RESOLUTION)
+        } else {
+            POLICY_BOARD_RESOLUTION
+        };
+        let action_hash = compute_exec_batch_corp_identity_hash(packed_calls);
+        verify_and_consume_auth(&registry, &auth_obj, &me, &req_pol, &action_hash, &caller)?;
+    } else if has_unmapped_call && !is_local_active_director_or_officer(&registry, &caller) {
+        return Err(ERR_NOT_ACTIVE_DIRECTOR);
+    }
+
+    let pad = (32 - (packed_calls.len() % 32)) % 32;
+    let total_len = 4 + 32 + 32 + packed_calls.len() + pad;
+    if total_len > MAX_CORP_FWD_BUF {
+        return Err(-59);
+    }
+    let out_slice = unsafe {
+        CORP_FWD_BUF[..total_len].fill(0);
+        CORP_FWD_BUF[0..4].copy_from_slice(&const { selector("executeBatch(bytes)") });
+        CORP_FWD_BUF[28..36].copy_from_slice(&32u64.to_be_bytes());
+        CORP_FWD_BUF[60..68].copy_from_slice(&(packed_calls.len() as u64).to_be_bytes());
+        CORP_FWD_BUF[68..68 + packed_calls.len()].copy_from_slice(packed_calls);
+        call::call_raw(&corp_id, &CORP_FWD_BUF[..total_len])?
+    };
+    ret::write(out_slice);
+    events::emit(
+        &[
+            CORP_IDENTITY_EXECUTED,
+            addr_topic(&corp_id),
+            addr_topic(&caller),
+            addr_topic(&auth_obj),
+        ],
+        &(count as u64).to_be_bytes(),
+    );
+    Ok(())
+}
+
+/// Forward a PQ/ECIES corporate officer key envelope update through `CorporateCharter -> corporateIdentity()`.
+fn handle_set_corporate_officer_key_seal(args: &CalldataReader) -> Result<(), i32> {
+    let (registry, caller) = ensure_initialized_and_valid_caller()?;
+    if !is_local_active_director_or_officer(&registry, &caller) {
+        return Err(ERR_NOT_ACTIVE_DIRECTOR);
+    }
+    let corp_id = storage::get_address(KEY_CORP_IDENTITY).unwrap_or([0u8; 20]);
+    if corp_id == [0u8; 20] {
+        return Err(-61);
+    }
+    let officer_id = args.address(0).ok_or(-3)?;
+    let sealed_bytes = args.dynamic_bytes(1).ok_or(-3)?;
+    if officer_id == [0u8; 20] {
+        return Err(-59);
+    }
+    let pad = (32 - (sealed_bytes.len() % 32)) % 32;
+    let total_len = 4 + 64 + 32 + sealed_bytes.len() + pad;
+    if total_len > MAX_CORP_FWD_BUF {
+        return Err(-59);
+    }
+    let out_slice = unsafe {
+        CORP_FWD_BUF[..total_len].fill(0);
+        CORP_FWD_BUF[0..4]
+            .copy_from_slice(&const { selector("setCorporateOfficerKeySeal(address,bytes)") });
+        CORP_FWD_BUF[16..36].copy_from_slice(&officer_id);
+        CORP_FWD_BUF[60..68].copy_from_slice(&64u64.to_be_bytes());
+        CORP_FWD_BUF[92..100].copy_from_slice(&(sealed_bytes.len() as u64).to_be_bytes());
+        CORP_FWD_BUF[100..100 + sealed_bytes.len()].copy_from_slice(sealed_bytes);
+        call::call_raw(&corp_id, &CORP_FWD_BUF[..total_len])?
+    };
+    ret::write(out_slice);
     Ok(())
 }
 
@@ -5448,5 +5736,334 @@ mod tests {
             mock::transact_as(manogaran_id, slx_charter, q_revoked.as_slice()).unwrap()[31],
             0
         );
+    }
+
+    #[test]
+    fn test_zero_addr_ratification_and_execute_as_corporate_identity_gateway() {
+        mock::reset();
+        let reg_addr = [0x10; 20];
+        let charter_addr = [0x20; 20];
+        let corp_id = [0x21; 20];
+        let share_ledger = [0x30; 20];
+        let ext_target = [0x40; 20];
+        let founder_persona = [0xA1; 20];
+        let dir2_persona = [0xA2; 20];
+        let stranger_persona = [0xA9; 20];
+        let auth_board = [0xB1; 20];
+
+        mock::register_hps(reg_addr, |cd: &[u8]| -> i32 {
+            let sel = [cd[0], cd[1], cd[2], cd[3]];
+            if sel == selector("isValidIdentity(address)")
+                || sel == selector("isProvisionedOrValidIdentity(address)")
+            {
+                let mut a = [0u8; 20];
+                a.copy_from_slice(&cd[16..36]);
+                ret::write_bool(
+                    a == [0xA1; 20] || a == [0xA2; 20] || a == [0xA9; 20] || a == [0x21; 20],
+                );
+                return 0;
+            }
+            if sel == selector("isValidAuthorizationHps(address)") {
+                let mut a = [0u8; 20];
+                a.copy_from_slice(&cd[16..36]);
+                ret::write_bool(a == [0xB1; 20]);
+                return 0;
+            }
+            ret::write_bool(false);
+            0
+        });
+        mock::register_hps(share_ledger, |cd: &[u8]| -> i32 {
+            let sel = [cd[0], cd[1], cd[2], cd[3]];
+            if sel == selector("associatedCharter()") {
+                ret::write_address(&[0x20; 20]);
+                return 0;
+            }
+            if sel == selector("totalOutstanding()") {
+                ret::write_u64_word(1_000_000);
+                return 0;
+            }
+            if sel == selector("balanceOf(address)") {
+                let mut a = [0u8; 20];
+                a.copy_from_slice(&cd[16..36]);
+                ret::write_u64_word(if a == [0xA1; 20] { 1_000_000 } else { 0 });
+                return 0;
+            }
+            0
+        });
+        mock::register_hps(corp_id, |cd: &[u8]| -> i32 {
+            let sel = [cd[0], cd[1], cd[2], cd[3]];
+            if sel == selector("corporateCharter()") {
+                ret::write_address(&[0x20; 20]);
+                return 0;
+            }
+            // Strict corporate custody: ONLY CorporateCharter (`0x20`) may invoke `corp_id`!
+            if context::msg_sender() != [0x20; 20] {
+                return -21;
+            }
+            if sel == selector("execute(address,bytes)") {
+                let mut tgt = [0u8; 20];
+                tgt.copy_from_slice(&cd[16..36]);
+                let len = u64::from_be_bytes(cd[92..100].try_into().unwrap()) as usize;
+                let inner = &cd[100..100 + len];
+                match call::call_raw(&tgt, inner) {
+                    Ok(out) => {
+                        ret::write(out);
+                        return 0;
+                    }
+                    Err(e) => return e,
+                }
+            }
+            if sel == selector("executeBatch(bytes)") {
+                let len = u64::from_be_bytes(cd[60..68].try_into().unwrap()) as usize;
+                let packed = &cd[68..68 + len];
+                let cnt = u16::from_be_bytes([packed[0], packed[1]]) as usize;
+                let mut pos = 2usize;
+                for i in 0..cnt {
+                    let mut tgt = [0u8; 20];
+                    tgt.copy_from_slice(&packed[pos..pos + 20]);
+                    let len = u32::from_be_bytes(packed[pos + 20..pos + 24].try_into().unwrap())
+                        as usize;
+                    let sub = &packed[pos + 24..pos + 24 + len];
+                    pos += 24 + len;
+                    match call::call_raw(&tgt, sub) {
+                        Ok(out) => {
+                            if i + 1 == cnt {
+                                ret::write(out);
+                            }
+                        }
+                        Err(e) => return e,
+                    }
+                }
+                return 0;
+            }
+            ret::write_bool(true);
+            0
+        });
+        mock::register_hps(ext_target, |cd: &[u8]| -> i32 {
+            // Records `msg_sender()` + call counter so we verify `msg_sender() == corp_id` and rollback!
+            let sel = [cd[0], cd[1], cd[2], cd[3]];
+            if sel == [0x99, 0x99, 0x99, 0x99] {
+                return -77;
+            }
+            let c = storage::get_u64(b"cnt") + 1;
+            storage::set_u64(b"cnt", c);
+            storage::set_address(b"last_sender", &context::msg_sender());
+            ret::write_address(&context::msg_sender());
+            0
+        });
+        mock::register_hps(charter_addr, dispatch_calldata);
+
+        // Initialize CorporateCharter with `founder_persona` as sole 100% shareholder & sole director
+        let mut roles_blob = Vec::new();
+        roles_blob.extend_from_slice(&2u16.to_be_bytes());
+        roles_blob.extend_from_slice(&ROLE_DIRECTOR);
+        roles_blob.extend_from_slice(&1u16.to_be_bytes());
+        roles_blob.extend_from_slice(&founder_persona);
+        roles_blob.extend_from_slice(&ROLE_SHAREHOLDER);
+        roles_blob.extend_from_slice(&1u16.to_be_bytes());
+        roles_blob.extend_from_slice(&founder_persona);
+
+        let sh_spec = PolicySpec::new(100)
+            .add_stage(StageSpec::for_role(ROLE_SHAREHOLDER, 75, 50).unwrap())
+            .unwrap();
+        let board_spec = PolicySpec::new(100)
+            .add_stage(StageSpec::for_role(ROLE_DIRECTOR, ROLE_ALL_MEMBERS_WEIGHT, 50).unwrap())
+            .unwrap();
+        let mut policies_blob = Vec::new();
+        let pols = [
+            (POLICY_FIRST_SHAREHOLDER_RESOLUTION, &sh_spec),
+            (POLICY_SHAREHOLDER_SUPERMAJORITY, &sh_spec),
+            (POLICY_SUPER_GOVERNANCE, &sh_spec),
+            (POLICY_BOARD_RESOLUTION, &board_spec),
+        ];
+        policies_blob.extend_from_slice(&(pols.len() as u16).to_be_bytes());
+        for (pid, sp) in pols {
+            let mut enc = [0u8; 256];
+            let n = sp.encode(&mut enc).unwrap();
+            policies_blob.extend_from_slice(&[0u8; 20]);
+            policies_blob.extend_from_slice(&pid);
+            policies_blob.extend_from_slice(&(n as u16).to_be_bytes());
+            policies_blob.extend_from_slice(&enc[..n]);
+        }
+
+        let ext_restricted_sel = [0xDE, 0xAD, 0xBE, 0xEF];
+        let fn_rules = [
+            FunctionAuthRule::for_charter(SEL_ACTIVATE_CHARTER, POLICY_FIRST_SHAREHOLDER_RESOLUTION),
+            FunctionAuthRule::for_charter(SEL_ADD_DIRECTOR, POLICY_SHAREHOLDER_SUPERMAJORITY),
+            FunctionAuthRule::for_target(ext_target, ext_restricted_sel, POLICY_BOARD_RESOLUTION),
+        ];
+        let mut fn_auths_blob = Vec::new();
+        fn_auths_blob.extend_from_slice(&(fn_rules.len() as u16).to_be_bytes());
+        for r in &fn_rules {
+            fn_auths_blob.extend_from_slice(&r.encode());
+        }
+
+        let mut sc_blob = Vec::new();
+        sc_blob.extend_from_slice(&1u16.to_be_bytes());
+        sc_blob.extend_from_slice(
+            &ShareClassSpec {
+                ledger: share_ledger,
+                votes_per_share: 1,
+                conversion_numer: 1,
+                conversion_denom: 1,
+            }
+            .encode(),
+        );
+        let mods_blob = 0u16.to_be_bytes();
+
+        let mut init_cd = Vec::from(&selector(
+            "initializeWithGovernance(address,bytes,bytes,bytes,bytes,bytes)",
+        )[..]);
+        let mut head = [0u8; 32 * 6];
+        head[12..32].copy_from_slice(&reg_addr);
+        let mut tail = Vec::new();
+        for (i, b) in [
+            &roles_blob[..],
+            &policies_blob[..],
+            &fn_auths_blob[..],
+            &sc_blob[..],
+            &mods_blob[..],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let off = (32 * 6 + tail.len()) as u64;
+            head[(i + 1) * 32 + 24..(i + 1) * 32 + 32].copy_from_slice(&off.to_be_bytes());
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(b.len() as u64).to_be_bytes());
+            tail.extend_from_slice(&lw);
+            let pad = (b.len() + 31) & !31;
+            let st = tail.len();
+            tail.resize(st + pad, 0);
+            tail[st..st + b.len()].copy_from_slice(b);
+        }
+        init_cd.extend_from_slice(&head);
+        init_cd.extend_from_slice(&tail);
+        mock::transact_as(founder_persona, charter_addr, &init_cd).unwrap();
+
+        // Bind `corp_id` during PENDING_RATIFICATION
+        let bind_cd = CallEncoder::<64>::new(selector("bindCorporateIdentity(address)"))
+            .push_address(&corp_id);
+        mock::transact_as(founder_persona, charter_addr, bind_cd.as_slice()).unwrap();
+
+        // 1. Single-founder 1-tx Charter ratification via `ZERO_ADDR`!
+        let act_zero = CallEncoder::<64>::new(SEL_ACTIVATE_CHARTER).push_address(&[0u8; 20]);
+        assert!(mock::transact_as(stranger_persona, charter_addr, act_zero.as_slice()).is_err());
+        mock::transact_as(founder_persona, charter_addr, act_zero.as_slice()).unwrap();
+        assert_eq!(
+            mock::transact_as(founder_persona, charter_addr, &selector("isActive()")).unwrap()[31],
+            1
+        );
+        let sha_q = CallEncoder::<64>::new(selector("hasSignedShareholdersAgreement(address)"))
+            .push_address(&founder_persona);
+        assert_eq!(
+            mock::transact_as(founder_persona, charter_addr, sha_q.as_slice()).unwrap()[31],
+            1
+        );
+
+        // 2. Non-resolution corporate action: `founder_persona -> charter.executeAsCorporateIdentity -> corp_id -> ext_target`
+        let build_exec_corp = |tgt: [u8; 20], sub: &[u8], auth: [u8; 20]| -> Vec<u8> {
+            let mut out = Vec::from(&selector("executeAsCorporateIdentity(address,bytes,address)")[..]);
+            let mut h = [0u8; 96];
+            h[12..32].copy_from_slice(&tgt);
+            h[56..64].copy_from_slice(&96u64.to_be_bytes());
+            h[76..96].copy_from_slice(&auth);
+            out.extend_from_slice(&h);
+            let mut lw = [0u8; 32];
+            lw[24..32].copy_from_slice(&(sub.len() as u64).to_be_bytes());
+            out.extend_from_slice(&lw);
+            out.extend_from_slice(sub);
+            let pad = (32 - (sub.len() % 32)) % 32;
+            out.resize(out.len() + pad, 0);
+            out
+        };
+        let routine_cd = build_exec_corp(ext_target, &[1, 2, 3, 4], [0u8; 20]);
+        assert_eq!(
+            mock::transact_as(stranger_persona, charter_addr, &routine_cd),
+            Err(ERR_NOT_ACTIVE_DIRECTOR)
+        );
+        let res1 = mock::transact_as(founder_persona, charter_addr, &routine_cd).unwrap();
+        assert_eq!(&res1[12..32], &corp_id);
+
+        // 3. Explicit `POLICY_BOARD_RESOLUTION` action succeeds with `ZERO_ADDR` while `directorCount == 1`!
+        let restricted_zero = build_exec_corp(ext_target, &ext_restricted_sel, [0u8; 20]);
+        let res2 = mock::transact_as(founder_persona, charter_addr, &restricted_zero).unwrap();
+        assert_eq!(&res2[12..32], &corp_id);
+
+        // 4. Add 2nd director (`dir2_persona`) via 1-tx `ZERO_ADDR` 100% shareholder supermajority + consent:
+        //    now board has 2 directors (`ROLE_ALL_MEMBERS_WEIGHT`), so `ZERO_ADDR` MUST fail until a 2-of-2
+        //    Board Resolution `auth_board` is passed!
+        let add_d2 = CallEncoder::<96>::new(SEL_ADD_DIRECTOR)
+            .push_address(&dir2_persona)
+            .push_address(&[0u8; 20]);
+        mock::transact_as(founder_persona, charter_addr, add_d2.as_slice()).unwrap();
+        mock::transact_as(dir2_persona, charter_addr, &selector("consentToDirectorship()")).unwrap();
+
+        assert!(mock::transact_as(founder_persona, charter_addr, &restricted_zero).is_err());
+
+        // Compute `hashExecuteBatchAsCorporateIdentity` & consume finalized `auth_board`!
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&1u16.to_be_bytes());
+        packed.extend_from_slice(&ext_target);
+        packed.extend_from_slice(&4u32.to_be_bytes());
+        packed.extend_from_slice(&ext_restricted_sel);
+
+        let mut hash_cd = Vec::from(&selector("hashExecuteBatchAsCorporateIdentity(bytes)")[..]);
+        let mut off32 = [0u8; 32];
+        off32[31] = 32;
+        hash_cd.extend_from_slice(&off32);
+        let mut plw = [0u8; 32];
+        plw[24..32].copy_from_slice(&(packed.len() as u64).to_be_bytes());
+        hash_cd.extend_from_slice(&plw);
+        hash_cd.extend_from_slice(&packed);
+        let pad_p = (32 - (packed.len() % 32)) % 32;
+        hash_cd.resize(hash_cd.len() + pad_p, 0);
+        let expected_batch_hash: [u8; 32] = mock::transact_as(founder_persona, charter_addr, &hash_cd)
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        mock::register_hps(auth_board, |cd: &[u8]| -> i32 {
+            let sel = [cd[0], cd[1], cd[2], cd[3]];
+            if sel == selector("seedHash(bytes32)") {
+                storage::set(b"exp_hash", &cd[4..36]);
+                ret::write_bool(true);
+                return 0;
+            }
+            if sel == selector("consume(address,bytes32,bytes32,address)") {
+                if context::msg_sender() != [0x20; 20] || storage::get_u64(b"used") == 1 {
+                    return -65;
+                }
+                let exp_h = storage::get_bytes32(b"exp_hash").unwrap_or([0u8; 32]);
+                if &cd[16..36] != &[0x20; 20]
+                    || &cd[36..68] != &POLICY_BOARD_RESOLUTION
+                    || &cd[68..100] != &exp_h
+                {
+                    return -65;
+                }
+                storage::set_u64(b"used", 1);
+                ret::write_bool(true);
+                return 0;
+            }
+            0
+        });
+        let seed_cd = CallEncoder::<64>::new(selector("seedHash(bytes32)"))
+            .push_bytes32(&expected_batch_hash);
+        mock::transact_as(founder_persona, auth_board, seed_cd.as_slice()).unwrap();
+
+        let mut exec_batch_cd =
+            Vec::from(&selector("executeBatchAsCorporateIdentity(bytes,address)")[..]);
+        let mut bh = [0u8; 64];
+        bh[31] = 64;
+        bh[44..64].copy_from_slice(&auth_board);
+        exec_batch_cd.extend_from_slice(&bh);
+        exec_batch_cd.extend_from_slice(&plw);
+        exec_batch_cd.extend_from_slice(&packed);
+        exec_batch_cd.resize(exec_batch_cd.len() + pad_p, 0);
+
+        let res3 = mock::transact_as(dir2_persona, charter_addr, &exec_batch_cd).unwrap();
+        assert_eq!(&res3[12..32], &corp_id);
+        // Replay with already-consumed `auth_board` MUST fail!
+        assert!(mock::transact_as(dir2_persona, charter_addr, &exec_batch_cd).is_err());
     }
 }

@@ -72,6 +72,7 @@ hps_entry! {
     "getRecentMessages(bytes32,uint64)"                         => handle_get_recent_messages,
     "channelController(bytes32)"                                => handle_channel_controller,
     "openChannelOrTopic(bytes,string,string,bytes)"             => handle_open_channel_or_topic,
+    "openChannelAndPostTopicMessage(bytes,string,string,bytes,bytes)" => handle_open_channel_and_post_topic_message,
     "createTopic(bytes32,string)"                               => handle_create_topic,
     "rotateChannelKey(bytes32,bytes)"                           => handle_rotate_channel_key,
     "appendChannelEpochWraps(bytes32,uint64,bytes)"             => handle_append_channel_epoch_wraps,
@@ -887,12 +888,12 @@ fn append_topic_internal(
     Ok(tid)
 }
 
-fn handle_open_channel_or_topic(args: &CalldataReader) -> Result<(), i32> {
-    let members_packed = args.dynamic_bytes(0).ok_or(-3)?;
-    let chan_label = args.dynamic_bytes(1).ok_or(-3)?;
-    let topic_title = args.dynamic_bytes(2).ok_or(-3)?;
-    let wraps_packed = args.dynamic_bytes(3).ok_or(-3)?;
-
+fn open_channel_or_topic_internal(
+    members_packed: &[u8],
+    chan_label: &[u8],
+    topic_title: &[u8],
+    wraps_packed: &[u8],
+) -> Result<([u8; 32], usize, u32, u64), i32> {
     if chan_label.len() > MAX_CHAN_LABEL_LEN || topic_title.len() > MAX_TOPIC_TITLE_LEN {
         return Err(-1);
     }
@@ -912,26 +913,17 @@ fn handle_open_channel_or_topic(args: &CalldataReader) -> Result<(), i32> {
         return Err(ERR_NOT_CHANNEL_MEMBER);
     }
 
-    // Requirement #2: If an active channel with this exact roster already exists, reuse it
-    // automatically and create a NEW topic under it!
     if let Some(existing_cid) = lookup_active_channel_by_roster(&pk_hash, &id_hash) {
         let mut hdr = EciesChannelHdr::load(&existing_cid).ok_or(-1)?;
         if !hdr.has_member(&caller) {
             return Err(ERR_NOT_CHANNEL_MEMBER);
         }
         let new_tid = append_topic_internal(&existing_cid, &mut hdr, &caller, topic_title)?;
+        let cur_ep = hdr.current_epoch;
         hdr.save(&existing_cid);
-
-        let mut ret_56 = [0u8; 56];
-        ret_56[0..32].copy_from_slice(&existing_cid);
-        ret_56[32..40].copy_from_slice(&(new_tid as u64).to_be_bytes());
-        ret_56[40..48].copy_from_slice(&(hdr.current_epoch as u64).to_be_bytes());
-        ret_56[48..56].copy_from_slice(&0u64.to_be_bytes()); // createdNewChannel = 0
-        ret::write(&ret_56);
-        return Ok(());
+        return Ok((existing_cid, new_tid, cur_ep, 0));
     }
 
-    // Brand-new ECIES channel (`keyEpoch = 1`, `topicId = 0`)
     let seq = storage::get_u64(KEY_EC_SEQ) + 1;
     storage::set_u64(KEY_EC_SEQ, seq);
     let me = context::self_address();
@@ -975,13 +967,53 @@ fn handle_open_channel_or_topic(args: &CalldataReader) -> Result<(), i32> {
     }
 
     events::emit(&[ECIES_CHANNEL_CREATED, cid, pk_hash], &caller);
+    Ok((cid, tid0, 1, 1))
+}
 
+fn handle_open_channel_or_topic(args: &CalldataReader) -> Result<(), i32> {
+    let members_packed = args.dynamic_bytes(0).ok_or(-3)?;
+    let chan_label = args.dynamic_bytes(1).ok_or(-3)?;
+    let topic_title = args.dynamic_bytes(2).ok_or(-3)?;
+    let wraps_packed = args.dynamic_bytes(3).ok_or(-3)?;
+
+    let (cid, tid, epoch, created_flag) =
+        open_channel_or_topic_internal(members_packed, chan_label, topic_title, wraps_packed)?;
     let mut ret_56 = [0u8; 56];
     ret_56[0..32].copy_from_slice(&cid);
-    ret_56[32..40].copy_from_slice(&(tid0 as u64).to_be_bytes());
-    ret_56[40..48].copy_from_slice(&1u64.to_be_bytes());
-    ret_56[48..56].copy_from_slice(&1u64.to_be_bytes()); // createdNewChannel = 1
+    ret_56[32..40].copy_from_slice(&(tid as u64).to_be_bytes());
+    ret_56[40..48].copy_from_slice(&(epoch as u64).to_be_bytes());
+    ret_56[48..56].copy_from_slice(&created_flag.to_be_bytes());
     ret::write(&ret_56);
+    Ok(())
+}
+
+/// Atomically opens (or reuses) a channel/topic AND posts the first encrypted topic message
+/// in one Wasmtime frame so failed message posting never leaves an empty ghost DM channel.
+fn handle_open_channel_and_post_topic_message(args: &CalldataReader) -> Result<(), i32> {
+    let members_packed = args.dynamic_bytes(0).ok_or(-3)?;
+    let chan_label = args.dynamic_bytes(1).ok_or(-3)?;
+    let topic_title = args.dynamic_bytes(2).ok_or(-3)?;
+    let wraps_packed = args.dynamic_bytes(3).ok_or(-3)?;
+    let initial_ct = args.dynamic_bytes(4).ok_or(-3)?;
+
+    let caller = context::msg_sender();
+    let (cid, tid, epoch, created_flag) =
+        open_channel_or_topic_internal(members_packed, chan_label, topic_title, wraps_packed)?;
+    let mut msg_seq = 0u32;
+    if !initial_ct.is_empty() {
+        let mut hdr = EciesChannelHdr::load(&cid).ok_or(-1)?;
+        msg_seq =
+            append_topic_ciphertext_internal(&cid, &mut hdr, tid, epoch, &caller, initial_ct)?;
+        hdr.save(&cid);
+    }
+
+    let mut ret_64 = [0u8; 64];
+    ret_64[0..32].copy_from_slice(&cid);
+    ret_64[32..40].copy_from_slice(&(tid as u64).to_be_bytes());
+    ret_64[40..48].copy_from_slice(&(epoch as u64).to_be_bytes());
+    ret_64[48..56].copy_from_slice(&created_flag.to_be_bytes());
+    ret_64[56..64].copy_from_slice(&(msg_seq as u64).to_be_bytes());
+    ret::write(&ret_64);
     Ok(())
 }
 

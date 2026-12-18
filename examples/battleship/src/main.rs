@@ -1095,7 +1095,28 @@ fn join_and_deploy_common(
     identity_addr: [u8; 20],
     classes: [u64; 3],
 ) -> Result<i32, i32> {
-    let mut hdr = load_hdr(&bid).ok_or(-13)?;
+    let mut hdr = match load_hdr(&bid) {
+        Some(h) => h,
+        None => {
+            let blk = context::block_number();
+            let created = BattleHeader {
+                active: 1,
+                player_count: 0,
+                red_count: 0,
+                blue_count: 0,
+                grid_w: BASE_GRID_W,
+                grid_h: BASE_GRID_H,
+                shell_count: 0,
+                red_kills: 0,
+                blue_kills: 0,
+                last_resolved_block: blk,
+                total_shots_fired: 0,
+            };
+            save_hdr(&bid, &created);
+            events::emit(&[EV_BATTLE_CREATED, bid], &(BASE_GRID_W as u64).to_be_bytes());
+            created
+        }
+    };
     sync_pending_shells(&bid, &mut hdr);
 
     let caller = context::msg_sender();
