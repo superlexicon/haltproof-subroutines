@@ -53,7 +53,7 @@ pub const HFS_STATUS_PENDING: u8 = 1;
 pub const HFS_STATUS_WHITELISTED: u8 = 2;
 pub const HFS_STATUS_SPAM: u8 = 3;
 
-pub const IDENTITY_ABI_VERSION: u64 = 9;
+pub const IDENTITY_ABI_VERSION: u64 = 10;
 const MAX_PROFILE_FIELD_LEN: usize = 1024;
 const MAX_CORP_KEY_SEAL_LEN: usize = 2048;
 const MAX_HFS_LABEL_LEN: usize = 64;
@@ -236,6 +236,7 @@ hps_entry! {
     "passkeyPubKey()"                                                                 => handle_passkey_pubkey,
     "passkeyNonce()"                                                                  => handle_passkey_nonce,
     "initializeWithPasskeyAndMaster(address,string,string,bytes,bytes32,string,string,string,bytes,address,bytes)" => handle_initialize_with_passkey_and_master,
+    "initializeFullAndRegister(address,string,string,bytes,bytes32,bytes,string,string,string,bytes,address,bytes,address,bytes,address,address)" => handle_initialize_full_and_register,
     "enrollFirstPasskeyWithMaster(bytes,address,bytes)"                               => handle_enroll_first_passkey_with_master,
     "addPasskeyDual(uint64,bytes,address,bytes,bytes,bytes,bytes,bytes)"              => handle_add_passkey_dual,
     "removePasskeyDual(uint64,uint64,address,bytes,bytes32,bytes,bytes,bytes,bytes,bytes)" => handle_remove_passkey_dual,
@@ -3181,6 +3182,158 @@ fn handle_initialize_with_passkey_and_master(args: &CalldataReader) -> Result<()
     Ok(())
 }
 
+/// Single-transaction Natural-Person Persona initializer + post-quantum `ML-KEM-1024` key setup +
+/// optional Passkey/Master custody lock + synchronous HFS-to-HFS `IdentityRegistry` &
+/// `SandboxFaucet` registration:
+/// - Collapses the legacy 6-tx Persona onboarding sequence into a single atomic HFS execution
+///   after contract instantiation (`CREATE Identity` [+ optional `CREATE Authorization`]).
+/// - Stores `secp_pub64`, `ed_pub32`, AND `hybrid_kem_ek` (`1,600B`) atomically before locking
+///   `KEY_OWNER = self_addr` for Passkey custody (eliminating the `ERR_PASSKEY_CUSTODY_LOCKED`
+///   revert on `setHybridKemKey`).
+/// - Performs direct HFS-to-HFS `selfRegisterIdentity(reservation_sig)` on `unique_id_reg` (when
+///   non-zero) and `sealIdentity(self_addr, seal_auth_obj)` on `sandbox_faucet` (when both
+///   `sandbox_faucet` and `seal_auth_obj` are non-zero), so any nickname or registry rejection
+///   atomically rolls back the entire initialization.
+fn handle_initialize_full_and_register(args: &CalldataReader) -> Result<(), i32> {
+    if storage::get_u64(KEY_INIT) != 0 {
+        return Err(-22);
+    }
+    let owner_or_delegate = args.address(0).ok_or(-3)?;
+    let handle_str = args.dynamic_bytes(1).ok_or(-3)?;
+    let nick_str = args.dynamic_bytes(2).ok_or(-3)?;
+    let secp_pub64 = args.dynamic_bytes(3).ok_or(-3)?;
+    let ed_pub32 = args.bytes32(4).ok_or(-3)?;
+    let hybrid_kem_ek = args.dynamic_bytes(5).ok_or(-3)?;
+    let full_name = args.dynamic_bytes(6).ok_or(-3)?;
+    let billing_addr = args.dynamic_bytes(7).ok_or(-3)?;
+    let shipping_addr = args.dynamic_bytes(8).ok_or(-3)?;
+    let passkey_desc = args.dynamic_bytes(9).ok_or(-3)?;
+    let master_addr = args.address(10).ok_or(-3)?;
+    let master_wrapped60 = args.dynamic_bytes(11).ok_or(-3)?;
+    let unique_id_reg = args.address(12).ok_or(-3)?;
+    let reservation_sig = args.dynamic_bytes(13).ok_or(-3)?;
+    let sandbox_faucet = args.address(14).ok_or(-3)?;
+    let seal_auth_obj = args.address(15).ok_or(-3)?;
+
+    if handle_str.is_empty()
+        || handle_str.len() > 64
+        || nick_str.is_empty()
+        || nick_str.len() > 32
+        || reservation_sig.len() > 65
+    {
+        return Err(-23);
+    }
+    if !hybrid_kem_ek.is_empty()
+        && (hybrid_kem_ek.len() != HYBRID_KEM_EK_LEN || hybrid_kem_ek.iter().all(|&b| b == 0))
+    {
+        return Err(-23);
+    }
+    if !master_wrapped60.is_empty() && master_wrapped60.len() != PRF_WRAPPED_E2EE_LEN {
+        return Err(-23);
+    }
+
+    let self_addr = context::self_address();
+    if owner_or_delegate == self_addr
+        || unique_id_reg == self_addr
+        || sandbox_faucet == self_addr
+        || seal_auth_obj == self_addr
+    {
+        return Err(-23);
+    }
+    if passkey_desc.is_empty() {
+        if owner_or_delegate == [0u8; 20] || master_addr == self_addr {
+            return Err(-23);
+        }
+    } else if master_addr == [0u8; 20] || master_addr == self_addr {
+        return Err(-23);
+    }
+
+    let mut res_sig_buf = [0u8; 65];
+    let res_sig_len = reservation_sig.len();
+    if res_sig_len > 0 {
+        res_sig_buf[..res_sig_len].copy_from_slice(reservation_sig);
+    }
+
+    let parsed_slot0 = if !passkey_desc.is_empty() {
+        Some(PasskeySlotRec::parse_init_desc(passkey_desc, context::block_number())?)
+    } else {
+        None
+    };
+
+    let evt_actor = if parsed_slot0.is_some() {
+        &self_addr
+    } else {
+        &owner_or_delegate
+    };
+    store_validated_encryption_keys(evt_actor, secp_pub64, &ed_pub32)?;
+    if hybrid_kem_ek.len() == HYBRID_KEM_EK_LEN {
+        storage::set(KEY_HYBRID_KEM_EK, hybrid_kem_ek);
+    }
+    if !full_name.is_empty() || !billing_addr.is_empty() || !shipping_addr.is_empty() {
+        store_contact_fields_internal(evt_actor, full_name, billing_addr, shipping_addr)?;
+    }
+
+    storage::set(KEY_HANDLE, handle_str);
+    storage::set(KEY_NICKNAME, nick_str);
+    storage::set_u64(KEY_INIT, 1);
+
+    if let Some(slot0) = parsed_slot0 {
+        storage::set_address(KEY_OWNER, &self_addr);
+        slot0.save(0);
+        store_master_key_and_wrap(&master_addr, master_wrapped60)?;
+        if owner_or_delegate != [0u8; 20] {
+            let dk = delegate_key(&owner_or_delegate);
+            storage::set_u64(dk.as_slice(), 1);
+            events::emit(&[DELEGATE_UPDATED, addr_topic(&owner_or_delegate)], &[1u8]);
+        }
+        events::emit(&[IDENTITY_INITIALIZED, addr_topic(&self_addr)], handle_str);
+        events::emit(&[NICKNAME_UPDATED, addr_topic(&self_addr)], nick_str);
+        events::emit(
+            &[
+                PASSKEY_ADDED,
+                u64_topic_id(0),
+                slot0.cred_id_hash,
+                addr_topic(&owner_or_delegate),
+            ],
+            &[],
+        );
+    } else {
+        storage::set_address(KEY_OWNER, &owner_or_delegate);
+        if master_addr != [0u8; 20] {
+            store_master_key_and_wrap(&master_addr, master_wrapped60)?;
+        }
+        events::emit(&[IDENTITY_INITIALIZED, addr_topic(&owner_or_delegate)], handle_str);
+        events::emit(&[NICKNAME_UPDATED, addr_topic(&owner_or_delegate)], nick_str);
+    }
+
+    if unique_id_reg != [0u8; 20] {
+        guard_and_promote_outbound_hfs(&unique_id_reg)?;
+        let self_reg_cd = CallEncoder::<256>::new(const {
+            selector("selfRegisterIdentity(bytes)")
+        })
+        .push_u64(32)
+        .push_dynamic_bytes_tail(&res_sig_buf[..res_sig_len]);
+        let _ = call::call_raw(&unique_id_reg, self_reg_cd.as_slice())?;
+        promote_pending_hfs_if_any(&unique_id_reg);
+        events::emit(
+            &[EXECUTED_CALL, addr_topic(&unique_id_reg)],
+            &const { selector("selfRegisterIdentity(bytes)") },
+        );
+    }
+
+    if sandbox_faucet != [0u8; 20] && seal_auth_obj != [0u8; 20] {
+        let seal_cd = CallEncoder::<96>::new(const {
+            selector("sealIdentity(address,address)")
+        })
+        .push_address(&self_addr)
+        .push_address(&seal_auth_obj);
+        let _ = call::call_raw(&sandbox_faucet, seal_cd.as_slice())?;
+    }
+
+    ret::write_bool(true);
+    Ok(())
+}
+
 fn handle_enroll_first_passkey_with_master(args: &CalldataReader) -> Result<(), i32> {
     if storage::get_u64(KEY_INIT) != 1 {
         return Err(-20);
@@ -5057,6 +5210,270 @@ mod tests {
         assert_eq!(
             mock::transact_as(mano_id, corp_id, &bypass_cd),
             Err(ERR_CHARTER_BYPASS_FORBIDDEN)
+        );
+    }
+
+    #[test]
+    fn test_initialize_full_and_register_passkey_and_eoa_hfs_to_hfs() {
+        fn mock_unique_reg(cd: &[u8]) -> i32 {
+            if cd.len() < 4 || cd[0..4] != selector("selfRegisterIdentity(bytes)") {
+                return -2;
+            }
+            let caller = context::msg_sender();
+            // Verify caller is already active & nickname readable during synchronous subcall!
+            let is_act = call::static_call_raw(&caller, &selector("isActive()")).unwrap();
+            if is_act.len() < 32 || is_act[31] != 1 {
+                return -60;
+            }
+            let nick_raw = call::static_call_raw(&caller, &selector("nickname()")).unwrap();
+            if nick_raw.len() < 64 {
+                return -59;
+            }
+            let nlen = u64::from_be_bytes([
+                nick_raw[56], nick_raw[57], nick_raw[58], nick_raw[59],
+                nick_raw[60], nick_raw[61], nick_raw[62], nick_raw[63],
+            ]) as usize;
+            let nick_bytes = &nick_raw[64..64 + nlen];
+            let nhash = hps_sdk::crypto::keccak256_host(nick_bytes);
+            if storage::get_address(&nhash).unwrap_or([0u8; 20]) != [0u8; 20] {
+                return -57; // ERR_NICKNAME_TAKEN -> triggers full atomic rollback!
+            }
+            storage::set_address(&nhash, &caller);
+            ret::write_bool(true);
+            0
+        }
+
+        fn mock_faucet(cd: &[u8]) -> i32 {
+            if cd.len() < 68 || cd[0..4] != selector("sealIdentity(address,address)") {
+                return -2;
+            }
+            let mut subj = [0u8; 20];
+            subj.copy_from_slice(&cd[16..36]);
+            let mut auth = [0u8; 20];
+            auth.copy_from_slice(&cd[48..68]);
+            if subj != context::msg_sender() || auth == [0u8; 20] {
+                return -21;
+            }
+            storage::set_address(&subj, &auth);
+            ret::write_bool(true);
+            0
+        }
+
+        mock::reset();
+        let pk_id = [0x91u8; 20];
+        let eoa_id = [0x92u8; 20];
+        let dup_id = [0x93u8; 20];
+        let ureg = [0xA1u8; 20];
+        let faucet = [0xA2u8; 20];
+        let auth1 = [0xB1u8; 20];
+        let auth2 = [0xB2u8; 20];
+        let sess = [0xC1u8; 20];
+        let eoa_owner = [0xC2u8; 20];
+        let mk_addr = [0xD1u8; 20];
+
+        mock::register_hps(pk_id, dispatch_calldata);
+        mock::register_hps(eoa_id, dispatch_calldata);
+        mock::register_hps(dup_id, dispatch_calldata);
+        mock::register_hps(ureg, mock_unique_reg);
+        mock::register_hps(faucet, mock_faucet);
+
+        let encode_abi_dynamic =
+            |sel: [u8; 4], head_words: Vec<[u8; 32]>, tails: Vec<Vec<u8>>| -> Vec<u8> {
+                let mut out = Vec::from(&sel[..]);
+                let head_bytes = head_words.len() * 32;
+                let mut cur_tail_off = head_bytes;
+                let mut tail_idx = 0usize;
+                for w in &head_words {
+                    if w == &[0xFF; 32] {
+                        let mut ow = [0u8; 32];
+                        ow[24..32].copy_from_slice(&(cur_tail_off as u64).to_be_bytes());
+                        out.extend_from_slice(&ow);
+                        let t_len = tails[tail_idx].len();
+                        let pad = (32 - (t_len % 32)) % 32;
+                        cur_tail_off += 32 + t_len + pad;
+                        tail_idx += 1;
+                    } else {
+                        out.extend_from_slice(w);
+                    }
+                }
+                for t in &tails {
+                    let mut lw = [0u8; 32];
+                    lw[24..32].copy_from_slice(&(t.len() as u64).to_be_bytes());
+                    out.extend_from_slice(&lw);
+                    out.extend_from_slice(t);
+                    let pad = (32 - (t.len() % 32)) % 32;
+                    out.resize(out.len() + pad, 0);
+                }
+                out
+            };
+
+        let rp_hash = hps_sdk::crypto::sha256(b"superlexicon.com");
+        let (pk0, _) = hps_sdk::pq::slx_crypto::host_kernels::p256_keygen_and_sign_sha256(
+            &[0x19u8; 32],
+            b"0",
+        )
+        .unwrap();
+        let mut desc0 = Vec::new();
+        desc0.push(64u8);
+        desc0.extend_from_slice(&pk0);
+        desc0.extend_from_slice(&[0xCCu8; 32]);
+        desc0.extend_from_slice(&rp_hash);
+        desc0.push(0x05);
+        desc0.push(2);
+        desc0.push(7);
+        desc0.extend_from_slice(b"TouchID");
+        desc0.push(60);
+        desc0.extend_from_slice(&[0x55u8; 60]);
+
+        let secp64 = [0x42u8; 64];
+        let ed32 = ED25519_BASEPOINT_BYTES;
+        let kem1600 = [0x7Au8; HYBRID_KEM_EK_LEN];
+        let wrap60 = [0xABu8; PRF_WRAPPED_E2EE_LEN];
+        let addr_w = |a: [u8; 20]| {
+            let mut w = [0u8; 32];
+            w[12..32].copy_from_slice(&a);
+            w
+        };
+        let sel_init = selector(
+            "initializeFullAndRegister(address,string,string,bytes,bytes32,bytes,string,string,string,bytes,address,bytes,address,bytes,address,address)",
+        );
+
+        // 1. Passkey Persona single-call init + PQ KEM + Passkey lock + UniqueRegistry + SandboxFaucet
+        let pk_cd = encode_abi_dynamic(
+            sel_init,
+            vec![
+                addr_w(sess),
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                ed32,
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                addr_w(mk_addr),
+                [0xFF; 32],
+                addr_w(ureg),
+                [0xFF; 32],
+                addr_w(faucet),
+                addr_w(auth1),
+            ],
+            vec![
+                b"mano.pk10".to_vec(),
+                b"ManoPK10".to_vec(),
+                secp64.to_vec(),
+                kem1600.to_vec(),
+                b"enc:name".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                desc0.clone(),
+                wrap60.to_vec(),
+                Vec::new(),
+            ],
+        );
+        mock::transact_as(sess, pk_id, &pk_cd).unwrap();
+        assert_eq!(
+            mock::transact_as(sess, pk_id, &selector("hybridKemPubKey()")).unwrap(),
+            kem1600.to_vec()
+        );
+        assert_eq!(
+            &mock::transact_as(sess, pk_id, &selector("owner()")).unwrap()[12..32],
+            &pk_id
+        );
+        assert_eq!(
+            mock::transact_as(sess, pk_id, &selector("activePasskeyCount()")).unwrap()[31],
+            1
+        );
+        let mut is_dev_cd = Vec::from(&selector("isOwnerDevice(address)")[..]);
+        is_dev_cd.extend_from_slice(&addr_w(sess));
+        assert_eq!(
+            mock::transact_as(sess, pk_id, &is_dev_cd).unwrap()[31],
+            1
+        );
+
+        // 2. EOA Persona single-call init + PQ KEM + UniqueRegistry + SandboxFaucet
+        let eoa_cd = encode_abi_dynamic(
+            sel_init,
+            vec![
+                addr_w(eoa_owner),
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                ed32,
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                [0u8; 32],
+                [0xFF; 32],
+                addr_w(ureg),
+                [0xFF; 32],
+                addr_w(faucet),
+                addr_w(auth2),
+            ],
+            vec![
+                b"eoa.v10".to_vec(),
+                b"EoaV10".to_vec(),
+                secp64.to_vec(),
+                kem1600.to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+        );
+        mock::transact_as(eoa_owner, eoa_id, &eoa_cd).unwrap();
+        assert_eq!(
+            &mock::transact_as(eoa_owner, eoa_id, &selector("owner()")).unwrap()[12..32],
+            &eoa_owner
+        );
+        assert_eq!(
+            mock::transact_as(eoa_owner, eoa_id, &selector("hybridKemPubKey()")).unwrap(),
+            kem1600.to_vec()
+        );
+
+        // 3. Duplicate nickname rejection inside `uniqueIdReg` atomically rolls back `dup_id`!
+        let dup_cd = encode_abi_dynamic(
+            sel_init,
+            vec![
+                addr_w(sess),
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                ed32,
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                [0xFF; 32],
+                addr_w(mk_addr),
+                [0xFF; 32],
+                addr_w(ureg),
+                [0xFF; 32],
+                [0u8; 32],
+                [0u8; 32],
+            ],
+            vec![
+                b"dup.pk10".to_vec(),
+                b"ManoPK10".to_vec(),
+                secp64.to_vec(),
+                kem1600.to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                desc0,
+                wrap60.to_vec(),
+                Vec::new(),
+            ],
+        );
+        assert_eq!(mock::transact_as(sess, dup_id, &dup_cd), Err(-57));
+        assert_eq!(
+            mock::transact_as(sess, dup_id, &selector("isActive()")).unwrap()[31],
+            0
         );
     }
 }
